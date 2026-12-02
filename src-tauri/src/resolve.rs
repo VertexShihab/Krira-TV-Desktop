@@ -454,6 +454,285 @@ pub fn parse_tv_link_open(body: &str) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// DRM params carried in resolved stream URLs (ClearKey, Phase 2)
+// ---------------------------------------------------------------------------
+
+/// One ClearKey kid:key pair, lowercase hex, 32 chars each. Key
+/// material lives in memory only: it travels to the frontend with the
+/// resolve result (Tauri invoke, in-memory) and to the loopback proxy
+/// session, and is never written to disk, a log, or an error message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrmKeyPair {
+    pub kid: String,
+    pub key: String,
+}
+
+/// DRM material parsed out of a resolved stream URL. `scheme` is the
+/// lowercase `drmScheme` value (`clearkey`, `widevine`, ...); `keys`
+/// holds the `drmLicense` kid:key pairs for clearkey and is empty for
+/// anything else — the desktop has no Widevine CDM, so the frontend
+/// surfaces any non-clearkey scheme as an unsupported-stream state
+/// instead of attempting a license flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrmInfo {
+    pub scheme: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<DrmKeyPair>,
+}
+
+/// Minimal percent-decoding for URL param parsing (no external crate).
+/// `+` decodes to a space (form decoding), matching the probe helper.
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Param names (lowercase, after percent-decoding and stripping a
+/// leading `|`) that carry DRM directives in a resolved URL. They are
+/// player-side (ExoPlayer `|k=v&...` block, `%7C`-encoded in the raw
+/// query) and must be stripped before the URL is fetched — the
+/// upstream server ignores them, and the player must never see them
+/// as query params.
+const DRM_PARAM_NAMES: [&str; 4] = ["drmscheme", "drmlicense", "drmkey", "drmkeyid"];
+
+fn is_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse one `drmLicense` value (comma-separated `kid:key` pairs, hex)
+/// into key pairs. `None` when the shape is wrong.
+fn parse_drm_license(value: &str) -> Option<Vec<DrmKeyPair>> {
+    let mut out = Vec::new();
+    for pair in value.split(',') {
+        let pair = pair.trim();
+        let (kid, key) = pair.split_once(':')?;
+        let kid = kid.trim().to_ascii_lowercase();
+        let key = key.trim().to_ascii_lowercase();
+        if !is_hex32(&kid) || !is_hex32(&key) {
+            return None;
+        }
+        out.push(DrmKeyPair { kid, key });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Split at the first `|` separator (literal, or `%7C` percent-encoded,
+/// either case). Returns (before, after).
+fn split_first_pipe(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' {
+            return Some((&s[..i], &s[i + 1..]));
+        }
+        if bytes[i] == b'%' && i + 2 < bytes.len() && s[i + 1..i + 3].eq_ignore_ascii_case("7c") {
+            return Some((&s[..i], &s[i + 3..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a `&`-separated param block contains a DRM param name
+/// (percent-decoded, leading `|` stripped, case-insensitive).
+fn block_has_drm_params(block: &str) -> bool {
+    block.split('&').any(|pair| {
+        let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        let norm = percent_decode(k)
+            .trim_start_matches('|')
+            .to_ascii_lowercase();
+        DRM_PARAM_NAMES.contains(&norm.as_str())
+    })
+}
+
+/// Find the first `|` separator in a query-less URL whose tail parses
+/// as a param block containing a DRM param name. Returns (base, tail).
+/// A `|` that does not introduce DRM params is left alone — it may be
+/// data, not a separator.
+fn find_drm_pipe(s: &str) -> Option<(String, String)> {
+    let mut rest = s;
+    let mut offset = 0usize;
+    loop {
+        let (before, after) = split_first_pipe(rest)?;
+        let abs_idx = offset + before.len();
+        if block_has_drm_params(after) {
+            return Some((s[..abs_idx].to_string(), after.to_string()));
+        }
+        let sep_len = if rest[before.len()..].starts_with('|') {
+            1
+        } else {
+            3
+        };
+        offset = abs_idx + sep_len;
+        rest = &s[offset..];
+    }
+}
+
+/// Split a resolved stream URL into (clean URL, DRM info).
+///
+/// The DRM block arrives as an ExoPlayer-style `|k=v&k=v` suffix: on
+/// the observed streams it is the query string itself,
+/// `?%7CdrmScheme=clearkey&drmLicense=<kid:key>&User-Agent=...`
+/// (the `|` is `%7C`-encoded), but the parser also accepts the `|...`
+/// suffix on a bare URL and a `|` embedded in a param value, and
+/// matches param names case-insensitively with or without the leading
+/// `|`. Only the DRM params are removed; every other param (e.g.
+/// `User-Agent`) is kept byte-for-byte, so the cleaned URL fetches
+/// exactly what the raw URL fetched, minus player directives.
+///
+/// Returns `(url, None)` with the URL untouched when there is no DRM
+/// scheme, or when the scheme is `clearkey` but the license value does
+/// not parse as `hex(32):hex(32)` pairs — a malformed license behaves
+/// exactly like today's no-DRM path instead of changing the fetch.
+/// Keys are returned in memory only, never logged.
+pub fn extract_drm(url: &str) -> (String, Option<DrmInfo>) {
+    // Split off any fragment (kept verbatim on the cleaned URL).
+    let (head, frag) = match url.split_once('#') {
+        Some((u, f)) => (u, Some(format!("#{f}"))),
+        None => (url, None),
+    };
+    // (base, raw query pairs): the query is the text after the first
+    // `?`; without a `?`, the `|...` suffix (if any) is the param block.
+    let (base, raw_pairs): (String, Vec<String>) = match head.split_once('?') {
+        Some((b, q)) => (b.to_string(), q.split('&').map(|s| s.to_string()).collect()),
+        None => match find_drm_pipe(head) {
+            Some((b, block)) => (b, block.split('&').map(|s| s.to_string()).collect()),
+            None => return (url.to_string(), None),
+        },
+    };
+    // Walk the pairs (a queue: a value embedding a `|` separator
+    // re-queues its tail as fresh params), consuming DRM params and
+    // keeping everything else byte-for-byte.
+    let mut kept: Vec<String> = Vec::new();
+    let mut scheme: Option<String> = None;
+    let mut license: Option<String> = None;
+    let mut drm_key: Option<String> = None;
+    let mut drm_key_id: Option<String> = None;
+    let mut queue: std::collections::VecDeque<String> = raw_pairs.into();
+    while let Some(pair) = queue.pop_front() {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair.as_str(), None),
+        };
+        let key_norm = percent_decode(raw_key)
+            .trim_start_matches('|')
+            .to_ascii_lowercase();
+        if DRM_PARAM_NAMES.contains(&key_norm.as_str()) {
+            let val = raw_val.map(percent_decode).unwrap_or_default();
+            match key_norm.as_str() {
+                "drmscheme" => scheme = Some(val.trim().to_ascii_lowercase()),
+                "drmlicense" => license = Some(val.trim().to_string()),
+                "drmkey" => drm_key = Some(val.trim().to_string()),
+                "drmkeyid" => drm_key_id = Some(val.trim().to_string()),
+                _ => unreachable!(),
+            }
+            continue;
+        }
+        // A non-DRM pair whose value embeds a `|` separator
+        // (`token=abc|drmScheme=...`): keep the head as this pair's
+        // value and re-queue the tail as fresh params — but only when
+        // the tail actually carries DRM params, or a data `|` in an
+        // unrelated value would be mangled.
+        if let Some(v) = raw_val {
+            if let Some((h, t)) = split_first_pipe(v) {
+                if block_has_drm_params(t) {
+                    // Re-queue the tail params ahead of the rest, in
+                    // original order (push_front in reverse).
+                    for p in t
+                        .split('&')
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                    {
+                        queue.push_front(p);
+                    }
+                    if h.is_empty() {
+                        continue;
+                    }
+                    kept.push(format!("{raw_key}={h}"));
+                    continue;
+                }
+            }
+        }
+        kept.push(pair);
+    }
+    let Some(scheme) = scheme.filter(|s| !s.is_empty()) else {
+        return (url.to_string(), None);
+    };
+    let drm = match scheme.as_str() {
+        "clearkey" => {
+            let lic = license.or(drm_key);
+            let keys = match lic {
+                Some(l) => match parse_drm_license(&l).or_else(|| {
+                    // Bare key + explicit key id (`drmKey=<key>` with
+                    // `drmKeyId=<kid>`): the only other shape Krira's
+                    // reader accepts for a ClearKey pair.
+                    let kid = drm_key_id.as_deref().filter(|k| is_hex32(k))?;
+                    let key = l.trim().to_ascii_lowercase();
+                    if is_hex32(&key) {
+                        Some(vec![DrmKeyPair {
+                            kid: kid.to_string(),
+                            key,
+                        }])
+                    } else {
+                        None
+                    }
+                }) {
+                    Some(keys) => keys,
+                    None => return (url.to_string(), None),
+                },
+                None => return (url.to_string(), None),
+            };
+            DrmInfo { scheme, keys }
+        }
+        // Any other scheme (widevine, ...): the license value, if any,
+        // is a license URI, not key material — record the scheme only.
+        // The frontend surfaces this as an unsupported-stream state.
+        _ => DrmInfo {
+            scheme,
+            keys: Vec::new(),
+        },
+    };
+    let mut clean = base;
+    if !kept.is_empty() {
+        clean.push('?');
+        clean.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        clean.push_str(&f);
+    }
+    (clean, Some(drm))
+}
+
+// ---------------------------------------------------------------------------
 // M3U parsing (pure, unit-tested)
 // ---------------------------------------------------------------------------
 
@@ -1023,12 +1302,17 @@ fn id_matches(value: &serde_json::Value, wanted: &str) -> bool {
 
 /// What a resolve command returns to the frontend. `proxy_url` is the
 /// loopback token URL only — the resolved URL never leaves Rust.
+/// `drm` carries the ClearKey material parsed out of the resolved URL
+/// (in memory only, never on disk) so the player can feed it to EME;
+/// it is absent for clear streams, whose shape is unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolveResult {
     pub proxy_url: String,
     pub title: String,
     pub stream_type: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drm: Option<DrmInfo>,
 }
 
 async fn register_resolved(
@@ -1038,13 +1322,16 @@ async fn register_resolved(
     kind: StreamKind,
     title: String,
     stream_type: String,
+    drm: Option<DrmInfo>,
 ) -> ResolveResult {
-    let (proxy_url, _token) = hls::register_session(&state.proxy, url, headers, kind.clone());
+    let (proxy_url, _token) =
+        hls::register_session(&state.proxy, url, headers, kind.clone(), drm.clone());
     ResolveResult {
         proxy_url,
         title,
         stream_type,
         kind: kind.as_str().to_string(),
+        drm,
     }
 }
 
@@ -1137,10 +1424,13 @@ pub async fn resolve_stream(
     let mut guard = state.resolver.lock().await;
     maybe_refresh_dynamic_keys(&state.api.client, &cfg, &mut guard).await;
     let (url, headers) = resolve_token_to_url(&state.api.client, &cfg, &mut guard, &token).await?;
+    // A DRM block in the resolved URL is player-side: parse the key
+    // material out and strip it before the sniff + proxy fetch.
+    let (url, drm) = extract_drm(&url);
     let kind = sniff_kind(&state.api.client, &url, &headers, &stream_type).await;
     save_device_state(&state.cache_dir, &guard);
     drop(guard);
-    Ok(register_resolved(&state, url, headers, kind, title, stream_type).await)
+    Ok(register_resolved(&state, url, headers, kind, title, stream_type, drm).await)
 }
 
 /// Find a channel stream in the feed's categories
@@ -1236,10 +1526,13 @@ pub async fn resolve_channel(
         maybe_refresh_dynamic_keys(&state.api.client, &cfg, &mut guard).await;
         let (url, headers) =
             resolve_token_to_url(&state.api.client, &cfg, &mut guard, &token).await?;
+        // A DRM block in the resolved URL is player-side: parse the key
+        // material out and strip it before the sniff + proxy fetch.
+        let (url, drm) = extract_drm(&url);
         let kind = sniff_kind(&state.api.client, &url, &headers, &stream_type).await;
         save_device_state(&state.cache_dir, &guard);
         drop(guard);
-        return Ok(register_resolved(&state, url, headers, kind, title, stream_type).await);
+        return Ok(register_resolved(&state, url, headers, kind, title, stream_type, drm).await);
     }
     // 2. Playlist / M3U fallback.
     let source = feed.get("data").unwrap_or(&feed);
@@ -1332,8 +1625,11 @@ pub async fn resolve_channel(
         drop(guard);
         r?
     };
+    // A DRM block in the channel URL is player-side: parse the key
+    // material out and strip it before the sniff + proxy fetch.
+    let (url, drm) = extract_drm(&url);
     let kind = sniff_kind(&state.api.client, &url, &headers, "hls").await;
-    Ok(register_resolved(&state, url, headers, kind, title, "hls".to_string()).await)
+    Ok(register_resolved(&state, url, headers, kind, title, "hls".to_string(), drm).await)
 }
 
 /// Resolve one highlight to a loopback proxy URL. (Additive command —
@@ -1399,10 +1695,13 @@ pub async fn resolve_highlight(
     let mut guard = state.resolver.lock().await;
     maybe_refresh_dynamic_keys(&state.api.client, &cfg, &mut guard).await;
     let (url, headers) = resolve_token_to_url(&state.api.client, &cfg, &mut guard, &token).await?;
+    // A DRM block in the resolved URL is player-side: parse the key
+    // material out and strip it before the sniff + proxy fetch.
+    let (url, drm) = extract_drm(&url);
     let kind = sniff_kind(&state.api.client, &url, &headers, "mp4").await;
     save_device_state(&state.cache_dir, &guard);
     drop(guard);
-    Ok(register_resolved(&state, url, headers, kind, title, "mp4".to_string()).await)
+    Ok(register_resolved(&state, url, headers, kind, title, "mp4".to_string(), drm).await)
 }
 
 #[cfg(test)]
@@ -1586,6 +1885,125 @@ mod tests {
         assert!(parse_tv_link_open(&bad).is_err());
         let empty = serde_json::json!({"ok": true, "url": ""}).to_string();
         assert!(parse_tv_link_open(&empty).is_err());
+    }
+
+    #[test]
+    fn drm_url_extraction() {
+        // Synthetic fixtures only (fake hex kid/key, fake host).
+        let kid = "0123456789abcdef0123456789abcdef";
+        let key = "fedcba9876543210fedcba9876543210";
+        let pair = DrmKeyPair {
+            kid: kid.to_string(),
+            key: key.to_string(),
+        };
+        // Observed form: the query IS the `|...` block (`|` = %7C),
+        // plus an unrelated User-Agent param that must survive.
+        let url = format!(
+            "https://example.invalid/live/manifest.mpd?%7CdrmScheme=clearkey&drmLicense={kid}:{key}&User-Agent=Chrome%2F120"
+        );
+        let (clean, drm) = extract_drm(&url);
+        assert_eq!(
+            clean,
+            "https://example.invalid/live/manifest.mpd?User-Agent=Chrome%2F120"
+        );
+        assert_eq!(
+            drm,
+            Some(DrmInfo {
+                scheme: "clearkey".to_string(),
+                keys: vec![pair.clone()],
+            })
+        );
+        // No DRM params: untouched, None.
+        let plain = "https://example.invalid/live/manifest.mpd?token=abc&x=1";
+        assert_eq!(extract_drm(plain), (plain.to_string(), None));
+        // Widevine: scheme recorded, no keys, params stripped.
+        let wv = "https://example.invalid/live/manifest.mpd?%7CdrmScheme=widevine&drmLicense=https%3A%2F%2Fexample.invalid%2Flicense";
+        let (clean, drm) = extract_drm(wv);
+        assert_eq!(clean, "https://example.invalid/live/manifest.mpd");
+        assert_eq!(
+            drm,
+            Some(DrmInfo {
+                scheme: "widevine".to_string(),
+                keys: vec![],
+            })
+        );
+        // Bare `|...` suffix on a URL with no query string.
+        let bare = format!(
+            "https://example.invalid/live/manifest.mpd|drmScheme=clearkey&drmLicense={kid}:{key}"
+        );
+        let (clean, drm) = extract_drm(&bare);
+        assert_eq!(clean, "https://example.invalid/live/manifest.mpd");
+        assert_eq!(
+            drm,
+            Some(DrmInfo {
+                scheme: "clearkey".to_string(),
+                keys: vec![pair.clone()],
+            })
+        );
+        // `|` embedded in a param value.
+        let emb = format!(
+            "https://example.invalid/live/manifest.mpd?token=abc%7CdrmScheme=clearkey&drmLicense={kid}:{key}"
+        );
+        let (clean, drm) = extract_drm(&emb);
+        assert_eq!(clean, "https://example.invalid/live/manifest.mpd?token=abc");
+        assert_eq!(drm.as_ref().map(|d| d.keys.len()), Some(1));
+        // A `|` in an unrelated value, with no DRM tail, is data:
+        // the URL must survive byte-for-byte.
+        let data_pipe = "https://example.invalid/live/manifest.mpd?token=ab%7Ccd";
+        assert_eq!(extract_drm(data_pipe), (data_pipe.to_string(), None));
+        // Multiple comma-separated pairs, and case-insensitive
+        // scheme/keys (upper-case hex normalises to lower-case).
+        let kid2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let multi = format!(
+            "https://example.invalid/x.mpd?%7CDRMSCHEME=ClearKey&DRMLICENSE={}:{}%2C{}:{}",
+            kid.to_ascii_uppercase(),
+            key.to_ascii_uppercase(),
+            kid2,
+            key2
+        );
+        let (clean, drm) = extract_drm(&multi);
+        assert_eq!(clean, "https://example.invalid/x.mpd");
+        assert_eq!(
+            drm,
+            Some(DrmInfo {
+                scheme: "clearkey".to_string(),
+                keys: vec![
+                    pair.clone(),
+                    DrmKeyPair {
+                        kid: kid2.to_string(),
+                        key: key2.to_string(),
+                    }
+                ],
+            })
+        );
+        // Malformed license: URL untouched, no DRM (same as today's
+        // no-DRM path, never a changed fetch).
+        let badlic = "https://example.invalid/x.mpd?%7CdrmScheme=clearkey&drmLicense=nothex";
+        assert_eq!(extract_drm(badlic), (badlic.to_string(), None));
+        // Blank scheme: plain source, untouched.
+        let blanks = "https://example.invalid/x.mpd?%7CdrmScheme=&drmLicense=abc";
+        assert_eq!(extract_drm(blanks), (blanks.to_string(), None));
+        // Fragment is preserved on the cleaned URL.
+        let frag = format!(
+            "https://example.invalid/x.mpd?%7CdrmScheme=clearkey&drmLicense={kid}:{key}#frag"
+        );
+        let (clean, drm) = extract_drm(&frag);
+        assert_eq!(clean, "https://example.invalid/x.mpd#frag");
+        assert!(drm.is_some());
+        // Bare key + explicit key id fallback.
+        let bare_key = format!(
+            "https://example.invalid/x.mpd?%7CdrmScheme=clearkey&drmKey={key}&drmKeyId={kid}"
+        );
+        let (clean, drm) = extract_drm(&bare_key);
+        assert_eq!(clean, "https://example.invalid/x.mpd");
+        assert_eq!(
+            drm,
+            Some(DrmInfo {
+                scheme: "clearkey".to_string(),
+                keys: vec![pair],
+            })
+        );
     }
 
     #[test]
@@ -2169,7 +2587,7 @@ mod tests {
             resolve_token_to_url(&ctx.client, &ctx.cfg, &mut ctx.state, token).await?;
         let kind = sniff_kind(&ctx.client, &url, &headers, hint).await;
         let (proxy_url, _tok) =
-            hls::register_session(&ctx.proxy, url.clone(), headers.clone(), kind.clone());
+            hls::register_session(&ctx.proxy, url.clone(), headers.clone(), kind.clone(), None);
         Ok((proxy_url, kind, url, headers))
     }
 
@@ -3364,6 +3782,1180 @@ mod tests {
         assert!(done > 0, "no live DASH stream found to keyframe-probe");
     }
 
+    /// Box-level check of one channel DASH init: is the video sample
+    /// entry `avc1` (clear) or `encv` (encrypted), and is a `pssh`
+    /// box present? Decides whether a stream whose segments decode
+    /// clean in ffmpeg is clear-but-protection-signalled or actually
+    /// encrypted. Prints names/kinds/counts only, no URLs.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_dash_init_boxes() {
+        use crate::feeds::load_channels_feed_mirror;
+        let mut ctx = probe_setup().await;
+        let feed = load_channels_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror channels feed loads");
+        let channels = channels_with_tokens(&feed);
+        println!("channels with tokens: {}", channels.len());
+        // Prefer DAZN 1 (the clean-decode control), else any DASH channel.
+        let mut target: Option<(String, String, String, String)> = None;
+        'outer: for (name, streams) in &channels {
+            for (server, stype, token) in streams {
+                if server.to_ascii_lowercase().contains("dazn 1") {
+                    target = Some((name.clone(), server.clone(), stype.clone(), token.clone()));
+                    break 'outer;
+                }
+            }
+        }
+        if target.is_none() {
+            'outer2: for (name, streams) in &channels {
+                for (server, stype, token) in streams {
+                    let (_proxy_url, kind, _u, _h) =
+                        match resolve_for_probe(&mut ctx, token, stype).await {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                    if kind == StreamKind::Dash {
+                        target = Some((name.clone(), server.clone(), stype.clone(), token.clone()));
+                        break 'outer2;
+                    }
+                }
+            }
+        }
+        let (name, server, stype, token) = target.expect("a DASH channel exists");
+        println!("target channel: {name} / {server}");
+        let (proxy_url, kind, _u, _h) = resolve_for_probe(&mut ctx, &token, &stype)
+            .await
+            .expect("resolve works");
+        assert_eq!(kind, StreamKind::Dash, "target is DASH");
+        let (status, body) = proxy_get(&ctx.pclient, &proxy_url, None)
+            .await
+            .expect("MPD fetch");
+        assert_eq!(status, 200, "MPD HTTP {status}");
+        let mpd = String::from_utf8_lossy(&body).into_owned();
+        let has_cp = mpd.contains("ContentProtection");
+        println!("MPD has ContentProtection element: {has_cp}");
+        let reps = parse_mpd_video_reps(&mpd);
+        let rep = reps.first().expect("video rep");
+        let subst = |u: &str, n: u64, t: u64| {
+            u.replace("$Number$", &n.to_string())
+                .replace("$Time$", &t.to_string())
+                .replace("$RepresentationID$", &rep.id)
+                .replace("$Bandwidth$", &rep.bandwidth)
+        };
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        let mut n = rep.start_number;
+        let mut cur_t: Option<u64> = None;
+        for (t, d, r) in &rep.timeline {
+            let mut tt = *t;
+            if cur_t.is_some() && tt == 0 {
+                tt = cur_t.unwrap();
+            }
+            for _ in 0..=*r {
+                pairs.push((n, tt));
+                n += 1;
+                tt += *d;
+            }
+            cur_t = Some(tt);
+        }
+        let (num, tm) = *pairs.last().expect("timeline non-empty");
+        let mut init_bytes: Vec<u8> = Vec::new();
+        if !rep.init.is_empty() {
+            let u = subst(&rep.init, num, tm);
+            if let Ok((200, bytes)) = proxy_get(&ctx.pclient, &u, None).await {
+                init_bytes = bytes;
+            }
+        }
+        println!("init bytes={}", init_bytes.len());
+        // Minimal box scan: top-level types, stsd entry type, pssh count.
+        let mut off = 0usize;
+        let mut top: Vec<String> = Vec::new();
+        let mut pssh = 0usize;
+        let mut entry = String::new();
+        while off + 8 <= init_bytes.len() {
+            let size = u32::from_be_bytes(init_bytes[off..off + 4].try_into().unwrap()) as usize;
+            let typ = String::from_utf8_lossy(&init_bytes[off + 4..off + 8]).into_owned();
+            if size < 8 || off + size > init_bytes.len() {
+                break;
+            }
+            top.push(typ.clone());
+            let body = &init_bytes[off + 8..off + size];
+            if typ == "moov" {
+                // Find stsd entry type + pssh inside moov.
+                let mut j = 0usize;
+                while j + 8 <= body.len() {
+                    if &body[j + 4..j + 8] == b"pssh" {
+                        pssh += 1;
+                    }
+                    if &body[j + 4..j + 8] == b"stsd" && j + 16 <= body.len() {
+                        entry = String::from_utf8_lossy(&body[j + 16..j + 20]).into_owned();
+                    }
+                    j += 1;
+                }
+            }
+            off += size;
+        }
+        println!(
+            "init top boxes={top:?} pssh_in_moov={pssh} stsd_entry={entry} ffprobe={}",
+            {
+                let p = ctx.scratch.join("init-box-check.bin");
+                let _ = std::fs::write(&p, &init_bytes);
+                let d = ffprobe_streams(&p)
+                    .map(|v| codec_desc_plain(&v))
+                    .unwrap_or_default();
+                let _ = std::fs::remove_file(&p);
+                d
+            }
+        );
+    }
+
+    /// Worker A (2026-12-03): parse the pssh boxes of a LIVE event DASH
+    /// init segment. Resolves live-event tokens until a DASH stream is
+    /// found, fetches its init segment through the loopback proxy, and
+    /// fully parses every pssh box in memory: system IDs, Widevine key
+    /// IDs, and the PlayReady header object (incl. any LA_URL). Prints
+    /// only DRM metadata (system IDs, key IDs, license-server host/path)
+    /// — no stream URLs, no keys, no tokens. Nothing is written to disk.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_dash_pssh_parse() {
+        use crate::feeds::load_live_feed_mirror;
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        println!("live events with tokens: {}", events.len());
+        let mut init_bytes: Option<Vec<u8>> = None;
+        let mut mpd_text = String::new();
+        let mut found = String::new();
+        'outer: for (label, sport, streams) in &events {
+            for (server, stype, token) in streams {
+                let (proxy_url, kind, _u, _h) =
+                    match resolve_for_probe(&mut ctx, token, stype).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            println!("  resolve fail {label} / {server}: {e}");
+                            continue;
+                        }
+                    };
+                if kind != StreamKind::Dash {
+                    println!("  skip {label} / {server}: kind {}", kind.as_str());
+                    continue;
+                }
+                let (status, body) = proxy_get(&ctx.pclient, &proxy_url, None)
+                    .await
+                    .expect("MPD fetch");
+                if status != 200 {
+                    println!("  MPD HTTP {status} for {label} / {server}");
+                    continue;
+                }
+                let mpd = String::from_utf8_lossy(&body).into_owned();
+                let reps = parse_mpd_video_reps(&mpd);
+                let Some(rep) = reps.first() else {
+                    println!("  no video reps for {label} / {server}");
+                    continue;
+                };
+                // Live-edge segment number/time from the timeline.
+                let mut pairs: Vec<(u64, u64)> = Vec::new();
+                let mut n = rep.start_number;
+                let mut cur_t: Option<u64> = None;
+                for (t, d, r) in &rep.timeline {
+                    let mut tt = *t;
+                    if cur_t.is_some() && tt == 0 {
+                        tt = cur_t.unwrap();
+                    }
+                    for _ in 0..=*r {
+                        pairs.push((n, tt));
+                        n += 1;
+                        tt += *d;
+                    }
+                    cur_t = Some(tt);
+                }
+                let Some((num, tm)) = pairs.last().copied() else {
+                    continue;
+                };
+                let subst = |u: &str| {
+                    u.replace("$Number$", &num.to_string())
+                        .replace("$Time$", &tm.to_string())
+                        .replace("$RepresentationID$", &rep.id)
+                        .replace("$Bandwidth$", &rep.bandwidth)
+                };
+                if rep.init.is_empty() {
+                    println!("  no init template for {label} / {server}");
+                    continue;
+                }
+                match proxy_get(&ctx.pclient, &subst(&rep.init), None).await {
+                    Ok((200, bytes)) if !bytes.is_empty() => {
+                        init_bytes = Some(bytes);
+                        mpd_text = mpd;
+                        found = format!("{label} [{sport}] / {server} rep={}", rep.id);
+                        break 'outer;
+                    }
+                    Ok((s, _)) => println!("  init HTTP {s} for {label} / {server}"),
+                    Err(e) => println!("  init fetch fail for {label} / {server}: {e}"),
+                }
+            }
+        }
+        let init_bytes = init_bytes.expect("no live DASH init segment fetched");
+        println!("target: {found}");
+        println!("init bytes={}", init_bytes.len());
+
+        // --- MPD ContentProtection elements (structure only) ---
+        let mut rest = mpd_text.as_str();
+        let mut cp_count = 0;
+        while let Some(i) = rest.find("<ContentProtection") {
+            let seg = &rest[i..];
+            let end = seg.find('>').unwrap_or(seg.len());
+            let tag = &seg[..end];
+            let scheme = attr_values(tag, "schemeIdUri=\"")
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let value = attr_values(tag, "value=\"")
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let has_pssh =
+                seg[..seg.find("</ContentProtection>").unwrap_or(seg.len())].contains("cenc:pssh");
+            println!("  MPD ContentProtection #{cp_count}: scheme={scheme} value={value} has_cenc_pssh={has_pssh}");
+            cp_count += 1;
+            rest = &seg[end..];
+        }
+        println!("MPD ContentProtection elements: {cp_count}");
+
+        // --- pssh box scan over the whole init segment ---
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let fmt_uuid = |b: &[u8]| {
+            format!(
+                "{}-{}-{}-{}-{}",
+                hex(&b[0..4]),
+                hex(&b[4..6]),
+                hex(&b[6..8]),
+                hex(&b[8..10]),
+                hex(&b[10..16])
+            )
+        };
+        let mut off = 0usize;
+        let mut pssh_count = 0usize;
+        while off + 8 <= init_bytes.len() {
+            // Find next "pssh" box header by scanning for the type bytes.
+            let Some(rel) = init_bytes[off..].windows(4).position(|w| w == b"pssh") else {
+                break;
+            };
+            let typ_off = off + rel;
+            if typ_off < 4 {
+                off = typ_off + 4;
+                continue;
+            }
+            let size =
+                u32::from_be_bytes(init_bytes[typ_off - 4..typ_off].try_into().unwrap()) as usize;
+            if size < 32 || typ_off - 4 + size > init_bytes.len() {
+                off = typ_off + 4;
+                continue;
+            }
+            let body = &init_bytes[typ_off + 4..typ_off - 4 + size];
+            let version = body[0];
+            let system_id = &body[4..20];
+            let sys = fmt_uuid(system_id);
+            println!("pssh #{pssh_count}: size={size} version={version} system_id={sys}");
+            if version == 1 {
+                let kid_count = u32::from_be_bytes(body[20..24].try_into().unwrap());
+                println!("  version=1 kid_count={kid_count}");
+                for k in 0..kid_count as usize {
+                    let s = 24 + k * 16;
+                    if s + 16 <= body.len() {
+                        println!("  KID[{k}]={}", hex(&body[s..s + 16]));
+                    }
+                }
+                let data_off = 24 + kid_count as usize * 16;
+                if data_off + 4 <= body.len() {
+                    let dlen = u32::from_be_bytes(body[data_off..data_off + 4].try_into().unwrap())
+                        as usize;
+                    println!("  data_len={dlen}");
+                    parse_pssh_data(&body[data_off + 4..], &sys, dlen);
+                }
+            } else {
+                let dlen = u32::from_be_bytes(body[20..24].try_into().unwrap()) as usize;
+                println!("  version=0 data_len={dlen}");
+                if 24 + dlen <= body.len() {
+                    parse_pssh_data(&body[24..24 + dlen], &sys, dlen);
+                }
+            }
+            pssh_count += 1;
+            off = typ_off - 4 + size;
+        }
+        println!("pssh boxes in init segment: {pssh_count}");
+        assert!(pssh_count > 0, "expected at least one pssh box");
+    }
+
+    /// Parse the data payload of one pssh box. Widevine v0 data is a
+    /// protobuf (field 2 = key_id, 16 bytes); PlayReady data is a
+    /// PlayReady object (LE length + record count, record type 1 =
+    /// Rights Management header, UTF-16LE XML). Prints DRM metadata
+    /// only: key IDs and the PlayReady header XML with any LA_URL
+    /// reduced to host+path in the caller-facing report (the full XML
+    /// is printed here for the worker's own analysis; it contains no
+    /// content keys or tokens).
+    fn parse_pssh_data(data: &[u8], sys: &str, dlen: usize) {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let data = &data[..dlen.min(data.len())];
+        if sys == "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" {
+            // Widevine protobuf: scan fields, field 2 wire-type 2 = key_id.
+            let mut i = 0usize;
+            let mut kids = 0;
+            while i < data.len() {
+                let (tag, ni) = match read_varint(&data[i..]) {
+                    Some(v) => v,
+                    None => break,
+                };
+                i += ni;
+                let field = tag >> 3;
+                let wire = tag & 7;
+                match wire {
+                    0 => {
+                        let Some((_, n)) = read_varint(&data[i..]) else {
+                            break;
+                        };
+                        i += n;
+                    }
+                    2 => {
+                        let Some((len, n)) = read_varint(&data[i..]) else {
+                            break;
+                        };
+                        i += n;
+                        if i + len as usize > data.len() {
+                            break;
+                        }
+                        let val = &data[i..i + len as usize];
+                        if field == 2 && len == 16 {
+                            println!("  Widevine KID[{kids}]={}", hex(val));
+                            kids += 1;
+                        } else if field == 2 {
+                            println!("  Widevine field2 len={len} hex={}", hex(val));
+                        }
+                        i += len as usize;
+                    }
+                    5 => {
+                        i += 4;
+                    }
+                    1 => {
+                        i += 8;
+                    }
+                    _ => break,
+                }
+            }
+            if kids == 0 {
+                println!(
+                    "  Widevine: no 16-byte key_id field found in protobuf ({} bytes)",
+                    data.len()
+                );
+            }
+        } else if sys.starts_with("9a04f079-9840-4286-ab92-") {
+            // PlayReady object (note: these streams carry the
+            // non-standard system ID ...e65be0885f95, not the usual
+            // ...e65e5a9b98a9 — same value in MPD and init segment).
+            // PlayReady object: u32 LE total length, u16 LE record count.
+            if data.len() < 6 {
+                println!("  PlayReady: data too short ({} bytes)", data.len());
+                return;
+            }
+            let total = u32::from_le_bytes(data[0..4].try_into().unwrap());
+            let count = u16::from_le_bytes(data[4..6].try_into().unwrap());
+            println!("  PlayReady object: total_len={total} record_count={count}");
+            let mut p = 6usize;
+            for r in 0..count as usize {
+                if p + 4 > data.len() {
+                    println!("  PlayReady record {r}: truncated header");
+                    break;
+                }
+                let rtype = u16::from_le_bytes(data[p..p + 2].try_into().unwrap());
+                let rlen = u16::from_le_bytes(data[p + 2..p + 4].try_into().unwrap()) as usize;
+                println!("  PlayReady record {r}: type={rtype} len={rlen}");
+                let val = &data[p + 4..(p + 4 + rlen).min(data.len())];
+                if rtype == 1 {
+                    // UTF-16LE XML header.
+                    let units: Vec<u16> = val
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let xml = String::from_utf16_lossy(&units);
+                    println!("  PlayReady RM header XML:\n{xml}");
+                } else {
+                    println!(
+                        "  PlayReady record {r} raw hex (first 128 B): {}",
+                        hex(&val[..val.len().min(128)])
+                    );
+                }
+                p += 4 + rlen;
+            }
+        } else {
+            println!(
+                "  unknown system {sys}: data first 64 B hex={}",
+                hex(&data[..data.len().min(64)])
+            );
+        }
+    }
+
+    fn read_varint(b: &[u8]) -> Option<(u64, usize)> {
+        let mut v: u64 = 0;
+        for (i, &byte) in b.iter().take(10).enumerate() {
+            v |= ((byte & 0x7f) as u64) << (7 * i);
+            if byte & 0x80 == 0 {
+                return Some((v, i + 1));
+            }
+        }
+        None
+    }
+
+    /// Worker A (2026-12-03): dump the STRUCTURE of a tv_link `op=open`
+    /// response for a live DASH token — top-level keys, value types and
+    /// lengths only — to learn whether the backend supplies DRM fields
+    /// (drmScheme / drmLicense / drmKey / drmKeyId) alongside `url`.
+    /// Also reports whether the resolved URL itself carries drm query
+    /// params (names only). Prints no URLs, keys, tokens or blobs.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_dash_resolve_drm_fields() {
+        use crate::feeds::load_live_feed_mirror;
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        println!("live events with tokens: {}", events.len());
+        let mut done = 0;
+        // Known pssh KID (hex) from probe_dash_pssh_parse on the same
+        // event family — used only for boolean equality checks below.
+        let pssh_kid = "69a5aa835a061ce64a630d1046727e40";
+        let mut licenses: Vec<String> = Vec::new();
+        'outer: for (label, sport, streams) in &events {
+            for (server, stype, token) in streams {
+                // Resolve normally first (proves the token works + kind).
+                let (proxy_url, kind, url, _h) =
+                    match resolve_for_probe(&mut ctx, token, stype).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            println!("  resolve fail {label} / {server}: {e}");
+                            continue;
+                        }
+                    };
+                if kind != StreamKind::Dash {
+                    continue;
+                }
+                println!("target: {label} [{sport}] / {server} kind=dash");
+                // Resolved URL query params: names only, plus the DRM
+                // scheme value and the license URL's host+path only
+                // (never the full value: it may carry tokens).
+                let qparams: Vec<String> = url
+                    .split_once('?')
+                    .map(|(_, q)| {
+                        q.split('&')
+                            .filter_map(|p| p.split_once('=').map(|(k, _)| k.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                println!("  resolved url query param names: {qparams:?}");
+                println!("  resolved url host-present: {}", url.contains("://"));
+                if let Some((_, q)) = url.split_once('?') {
+                    for pair in q.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            let key = percent_decode(k);
+                            let key = key.trim_start_matches('|');
+                            if key == "drmScheme" {
+                                println!("  drmScheme value: {}", percent_decode(v));
+                            } else if key == "drmLicense" {
+                                let dec1 = percent_decode(v);
+                                licenses.push(dec1.clone());
+                                let is_kid_key = {
+                                    let parts: Vec<&str> = dec1.split(':').collect();
+                                    parts.len() == 2
+                                        && parts[0].len() == 32
+                                        && parts[1].len() == 32
+                                        && parts
+                                            .iter()
+                                            .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+                                };
+                                let kid_matches_pssh = dec1
+                                    .split(':')
+                                    .next()
+                                    .map(|kid| kid.eq_ignore_ascii_case(pssh_kid))
+                                    .unwrap_or(false);
+                                println!(
+                                    "  drmLicense: len={} shape_hexkid_hexkey={} kid_matches_pssh_kid={}",
+                                    dec1.len(),
+                                    is_kid_key,
+                                    kid_matches_pssh
+                                );
+                                let dec2 = percent_decode(&dec1);
+                                for (round, dec) in [("decode1", &dec1), ("decode2", &dec2)] {
+                                    let host_path = dec.split("://").nth(1).map(|rest| {
+                                        let (h, p) = match rest.split_once('/') {
+                                            Some((h, p)) => (h, format!("/{p}")),
+                                            None => (rest, String::new()),
+                                        };
+                                        let p =
+                                            p.split(['?', '#']).next().unwrap_or("").to_string();
+                                        format!("{h}{p}")
+                                    });
+                                    println!(
+                                        "  drmLicense {round}: len={} has_scheme={} host+path={}",
+                                        dec.len(),
+                                        dec.contains("://"),
+                                        host_path.unwrap_or_else(|| "-".to_string())
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = proxy_url;
+                // Raw tv_link open: fresh pass, then POST op=open, dump keys.
+                let pass = match tv_link_pass(&ctx.client, &ctx.cfg, &mut ctx.state, false).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        println!("  note: tv_link pass failed ({e}); skipping key dump");
+                        done += 1;
+                        if done >= 2 {
+                            break 'outer;
+                        }
+                        continue;
+                    }
+                };
+                let body = serde_json::json!({"op": "open", "app_key": APP_KEY, "pass": pass, "blob": token});
+                let mut raw: Option<String> = None;
+                for host in ctx.cfg.tv_link_hosts() {
+                    match post_json(&ctx.client, &host, &body)
+                        .timeout(std::time::Duration::from_secs(15))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(t) = resp.text().await {
+                                raw = Some(t);
+                                break;
+                            }
+                        }
+                        _ => continue,
+                    }
+                }
+                let raw = match raw {
+                    Some(t) => t,
+                    None => {
+                        println!("  note: raw tv_link re-open failed (transient); skipping key dump for this stream");
+                        done += 1;
+                        if done >= 2 {
+                            break 'outer;
+                        }
+                        continue;
+                    }
+                };
+                let v: serde_json::Value =
+                    serde_json::from_str(&raw).expect("open response is JSON");
+                let obj = v.as_object().expect("open response is an object");
+                println!("  tv_link open top-level keys ({}):", obj.len());
+                for (k, val) in obj {
+                    match val {
+                        serde_json::Value::String(s) => {
+                            let host_part = s
+                                .split("://")
+                                .nth(1)
+                                .map(|rest| {
+                                    rest.split(['/', '?', '#']).next().unwrap_or("").to_string()
+                                })
+                                .filter(|h| !h.is_empty());
+                            println!(
+                                "    {k}: string len={} url_host={}",
+                                s.len(),
+                                host_part.unwrap_or_else(|| "-".to_string())
+                            );
+                        }
+                        serde_json::Value::Bool(b) => println!("    {k}: bool {b}"),
+                        serde_json::Value::Number(n) => println!("    {k}: number {n}"),
+                        serde_json::Value::Null => println!("    {k}: null"),
+                        serde_json::Value::Array(a) => {
+                            println!("    {k}: array len={}", a.len())
+                        }
+                        serde_json::Value::Object(o) => {
+                            println!("    {k}: object keys={:?}", o.keys().collect::<Vec<_>>())
+                        }
+                    }
+                }
+                done += 1;
+                if done >= 2 {
+                    break 'outer;
+                }
+            }
+        }
+        assert!(done > 0, "no live DASH token resolved");
+        if licenses.len() > 1 {
+            println!(
+                "  drmLicense identical across {} streams: {}",
+                licenses.len(),
+                licenses.windows(2).all(|w| w[0] == w[1])
+            );
+        }
+    }
+
+    /// Worker (Phase 2, ignored, needs network): resolve live DASH
+    /// tokens, run `extract_drm` on each raw resolved URL, and prove
+    /// the cleaned URL still fetches an MPD through the loopback proxy
+    /// — with the ClearKey ContentProtection injected. Prints
+    /// counts/booleans only: no URLs, keys, tokens, or license values.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_drm_extract_live() {
+        use crate::feeds::load_live_feed_mirror;
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        let mut dash_total = 0usize;
+        let mut clearkey = 0usize;
+        let mut widevine = 0usize;
+        let mut cleaned_mpd_ok = 0usize;
+        let mut injected_ok = 0usize;
+        'outer: for (label, _sport, streams) in &events {
+            for (server, stype, token) in streams {
+                let (_proxy_url, kind, url, headers) =
+                    match resolve_for_probe(&mut ctx, token, stype).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            println!("  resolve fail {label} / {server}: {e}");
+                            continue;
+                        }
+                    };
+                if kind != StreamKind::Dash {
+                    continue;
+                }
+                dash_total += 1;
+                let (clean, drm) = extract_drm(&url);
+                // The cleaned URL must not carry DRM params any more.
+                assert!(
+                    !clean.to_ascii_lowercase().contains("drmscheme")
+                        && !clean.to_ascii_lowercase().contains("drmlicense"),
+                    "cleaned URL still carries DRM params"
+                );
+                match drm.as_ref().map(|d| d.scheme.as_str()) {
+                    Some("clearkey") => {
+                        clearkey += 1;
+                        let d = drm.as_ref().expect("clearkey drm");
+                        assert!(!d.keys.is_empty(), "clearkey with no keys");
+                        assert!(d
+                            .keys
+                            .iter()
+                            .all(|p| p.kid.len() == 32 && p.key.len() == 32));
+                    }
+                    Some("widevine") => widevine += 1,
+                    Some(other) => {
+                        println!("  unexpected scheme {other} for {label} / {server}")
+                    }
+                    None => println!("  no DRM params for {label} / {server}"),
+                }
+                // Cleaned URL through the proxy (with the drm
+                // attached): the MPD must still fetch, and carry the
+                // injected ClearKey ContentProtection.
+                let (proxy_url, _tok) = hls::register_session(
+                    &ctx.proxy,
+                    clean,
+                    headers.clone(),
+                    StreamKind::Dash,
+                    drm,
+                );
+                match proxy_get(&ctx.pclient, &proxy_url, None).await {
+                    Ok((200, body)) => {
+                        let mpd = String::from_utf8_lossy(&body).into_owned();
+                        if mpd.contains("<MPD") {
+                            cleaned_mpd_ok += 1;
+                            if mpd.contains("e2719d58-a985-b3c9-781a-b030af78d30e") {
+                                injected_ok += 1;
+                            }
+                        }
+                    }
+                    Ok((s, _)) => {
+                        println!("  cleaned MPD HTTP {s} for {label} / {server}")
+                    }
+                    Err(e) => {
+                        println!("  cleaned MPD fetch failed for {label} / {server}: {e}")
+                    }
+                }
+                if dash_total >= 3 {
+                    break 'outer;
+                }
+            }
+        }
+        println!("DASH={dash_total} clearkey={clearkey} widevine={widevine} cleaned_mpd_ok={cleaned_mpd_ok} injected_ok={injected_ok}");
+        assert!(dash_total > 0, "no live DASH stream resolved");
+        assert!(clearkey > 0, "no live DASH stream carried clearkey params");
+        assert_eq!(
+            cleaned_mpd_ok, clearkey,
+            "cleaned MPD fetch failed for a clearkey stream"
+        );
+        assert_eq!(
+            injected_ok, clearkey,
+            "ClearKey CP missing from a served clearkey MPD"
+        );
+    }
+
+    /// Save a small sample (init + first 8 live-edge segments of the
+    /// first live DASH stream's first video Representation) under
+    /// scratch-probe/sample/ WITHOUT deleting it, for offline
+    /// inspection (box parsing, GStreamer/decoder checks). Prints
+    /// only names, sizes, and ffprobe stream descriptions — no URLs.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_dash_save_sample() {
+        use crate::feeds::load_live_feed_mirror;
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        let mut target: Option<(String, String, String, String, String)> = None;
+        'outer: for (label, sport, streams) in &events {
+            for (server, stype, token) in streams {
+                let (proxy_url, kind, _u, _h) =
+                    match resolve_for_probe(&mut ctx, token, stype).await {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    };
+                if kind == StreamKind::Dash {
+                    target = Some((
+                        label.clone(),
+                        sport.clone(),
+                        server.clone(),
+                        token.clone(),
+                        proxy_url,
+                    ));
+                    break 'outer;
+                }
+            }
+        }
+        let (label, sport, server, _token, proxy_url) = target.expect("a live DASH stream exists");
+        println!("target: {label} ({sport}) / {server}");
+        let (status, body) = proxy_get(&ctx.pclient, &proxy_url, None)
+            .await
+            .expect("MPD fetch");
+        assert_eq!(status, 200, "MPD HTTP {status}");
+        let mpd = String::from_utf8_lossy(&body).into_owned();
+        let codecs = attr_values(&mpd, "codecs=\"");
+        println!("MPD codecs attrs: {codecs:?}");
+        let reps = parse_mpd_video_reps(&mpd);
+        let rep = reps.first().expect("video rep");
+        let subst = |u: &str, n: u64, t: u64| {
+            u.replace("$Number$", &n.to_string())
+                .replace("$Time$", &t.to_string())
+                .replace("$RepresentationID$", &rep.id)
+                .replace("$Bandwidth$", &rep.bandwidth)
+        };
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        let mut n = rep.start_number;
+        let mut cur_t: Option<u64> = None;
+        for (t, d, r) in &rep.timeline {
+            let mut tt = *t;
+            if cur_t.is_some() && tt == 0 {
+                tt = cur_t.unwrap();
+            }
+            for _ in 0..=*r {
+                pairs.push((n, tt));
+                n += 1;
+                tt += *d;
+            }
+            cur_t = Some(tt);
+        }
+        let take = pairs.len().min(8);
+        let cands = pairs[pairs.len() - take..].to_vec();
+        let dir = ctx.scratch.join("sample");
+        let _ = std::fs::create_dir_all(&dir);
+        if !rep.init.is_empty() {
+            let u = subst(&rep.init, cands[0].0, cands[0].1);
+            if let Ok((200, bytes)) = proxy_get(&ctx.pclient, &u, None).await {
+                let init_bytes = bytes;
+                let p = dir.join("init.mp4");
+                let _ = std::fs::write(&p, &init_bytes);
+                println!("saved init.mp4 bytes={}", init_bytes.len());
+            }
+        }
+        for (k, (num, tm)) in cands.iter().enumerate() {
+            let u = subst(&rep.media, *num, *tm);
+            if let Ok((200, bytes)) = proxy_get(&ctx.pclient, &u, None).await {
+                let p = dir.join(format!("seg{k}.m4s"));
+                let _ = std::fs::write(&p, &bytes);
+                println!("saved seg{k}.m4s bytes={}", bytes.len());
+            } else {
+                println!("seg{k}: fetch failed");
+            }
+        }
+        let desc = ffprobe_streams(&dir.join("init.mp4"))
+            .map(|v| codec_desc_plain(&v))
+            .unwrap_or_default();
+        println!("init ffprobe streams: {desc}");
+    }
+
+    /// Per-segment ffprobe show_frames detail: (key_frame, pts_time,
+    /// pict_type) per decoded frame of one init+segment file.
+    fn ffprobe_seg_frames(path: &std::path::Path) -> Option<Vec<(u8, f64, String)>> {
+        let out = std::process::Command::new("timeout")
+            .args([
+                "60",
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "frame=key_frame,pts_time,pict_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.split(',');
+            let kf: u8 = parts.next().unwrap_or("").trim().parse().ok()?;
+            let pts: f64 = parts.next().unwrap_or("").trim().parse().ok()?;
+            let pict = parts.next().unwrap_or("").trim().to_string();
+            rows.push((kf, pts, pict));
+        }
+        Some(rows)
+    }
+
+    /// Exact keyframe measurement (Worker A task 2): for each live DASH
+    /// stream probed (football match preferred), fetch init + the last
+    /// 24 segments and, PER SEGMENT, report decoded frames, keyframes,
+    /// whether the segment's first decoded frame is a keyframe, and the
+    /// pts of the first keyframe. Keyframe gaps are computed across the
+    /// concatenated keyframe pts list. Also reports MPD live attributes
+    /// (minimumBufferTime, timeShiftBufferDepth, suggestedPresentation-
+    /// Delay) and whether the audio init parses as an audio stream.
+    /// No URLs, hosts, or tokens are printed — names/kinds/counts only.
+    #[allow(clippy::type_complexity)]
+    #[tokio::test]
+    #[ignore]
+    async fn probe_dash_keyframes_exact() {
+        use crate::feeds::load_live_feed_mirror;
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        println!(
+            "mirror feed server_time_utc={}",
+            feed.get("server_time_utc")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        );
+        let events = live_events_with_tokens(&feed);
+        println!("live events with tokens: {}", events.len());
+        for (label, sport, streams) in &events {
+            println!("  event: {label} ({sport}) servers={}", streams.len());
+        }
+        // Prefer a football match (the reported failing match first),
+        // then any other live DASH stream. Probe at most 2 streams.
+        let mut ordered: Vec<(String, String, Vec<(String, String, String)>)> = Vec::new();
+        for ev in &events {
+            let l = ev.0.to_ascii_lowercase();
+            if l.contains("real sociedad") || l.contains("real madrid") {
+                ordered.push(ev.clone());
+            }
+        }
+        for ev in &events {
+            if !ordered.iter().any(|p| p.0 == ev.0) {
+                ordered.push(ev.clone());
+            }
+        }
+        let mut done = 0usize;
+        for (i, (label, sport, streams)) in ordered.iter().enumerate() {
+            if done >= 2 {
+                break;
+            }
+            for (j, (server, stype, token)) in streams.iter().enumerate() {
+                if done >= 2 {
+                    break;
+                }
+                let (proxy_url, kind, _u, _h) =
+                    match resolve_for_probe(&mut ctx, token, stype).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            println!("{label} / {server}: resolve failed: {e}");
+                            continue;
+                        }
+                    };
+                if kind != StreamKind::Dash {
+                    println!(
+                        "{label} / {server}: kind={} (not DASH, skip)",
+                        kind.as_str()
+                    );
+                    continue;
+                }
+                done += 1;
+                let tag = format!("kfx-{i}-{j}");
+                println!("=== {label} ({sport}) / {server} ===");
+                let (status, body) = match proxy_get(&ctx.pclient, &proxy_url, None).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        println!("MPD fetch failed: {e}");
+                        continue;
+                    }
+                };
+                if status != 200 {
+                    println!("MPD HTTP {status}");
+                    continue;
+                }
+                let mpd = String::from_utf8_lossy(&body).into_owned();
+                // MPD-level live attributes.
+                let mpd_open = mpd
+                    .find("<MPD")
+                    .map(|s| {
+                        let e = mpd[s..].find('>').unwrap_or(0);
+                        mpd[s..s + e].to_string()
+                    })
+                    .unwrap_or_default();
+                let attr = |n: &str| {
+                    attr_values(&mpd_open, &format!("{n}=\""))
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default()
+                };
+                println!(
+                    "MPD type={} minimumBufferTime={} timeShiftBufferDepth={} suggestedPresentationDelay={} availabilityStartTime={}",
+                    attr("type"),
+                    attr("minimumBufferTime"),
+                    attr("timeShiftBufferDepth"),
+                    attr("suggestedPresentationDelay"),
+                    attr("availabilityStartTime"),
+                );
+                let reps = parse_mpd_video_reps(&mpd);
+                println!(
+                    "video reps={} ids/bw/codecs: {}",
+                    reps.len(),
+                    reps.iter()
+                        .map(|r| format!("{}:{}", r.id, r.bandwidth))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                if reps.is_empty() {
+                    continue;
+                }
+                let rep = &reps[0];
+                let subst = |u: &str, n: u64, t: u64| {
+                    u.replace("$Number$", &n.to_string())
+                        .replace("$Time$", &t.to_string())
+                        .replace("$RepresentationID$", &rep.id)
+                        .replace("$Bandwidth$", &rep.bandwidth)
+                };
+                let mut pairs: Vec<(u64, u64)> = Vec::new();
+                let mut n = rep.start_number;
+                let mut cur_t: Option<u64> = None;
+                for (t, d, r) in &rep.timeline {
+                    let mut tt = *t;
+                    if cur_t.is_some() && tt == 0 {
+                        tt = cur_t.unwrap();
+                    }
+                    for _ in 0..=*r {
+                        pairs.push((n, tt));
+                        n += 1;
+                        tt += *d;
+                    }
+                    cur_t = Some(tt);
+                }
+                println!(
+                    "timeline entries={} expanded={} seg_d={:?} first_pair={:?} last_pair={:?} (seg = {}s at timescale {})",
+                    rep.timeline.len(),
+                    pairs.len(),
+                    rep.timeline.first().map(|(_, d, _)| *d),
+                    pairs.first(),
+                    pairs.last(),
+                    rep.timeline
+                        .first()
+                        .map(|(_, d, _)| *d as f64 / 25000.0)
+                        .unwrap_or(0.0),
+                    25000
+                );
+                let take = pairs.len().min(24);
+                let cands = pairs[pairs.len() - take..].to_vec();
+                // Init segment.
+                let mut init_bytes: Vec<u8> = Vec::new();
+                if !rep.init.is_empty() {
+                    let u = subst(&rep.init, cands[0].0, cands[0].1);
+                    if let Ok((200, bytes)) = proxy_get(&ctx.pclient, &u, None).await {
+                        init_bytes = bytes;
+                    }
+                }
+                println!("init bytes={}", init_bytes.len());
+                // Init-only parse: does ffprobe see streams in init alone?
+                let init_path = ctx.scratch.join(format!("{tag}-init-only.bin"));
+                if std::fs::write(&init_path, &init_bytes).is_ok() {
+                    let desc = ffprobe_streams(&init_path)
+                        .map(|v| codec_desc_plain(&v))
+                        .unwrap_or_else(|| "(ffprobe failed)".to_string());
+                    println!("init-only ffprobe streams: {desc}");
+                    let _ = std::fs::remove_file(&init_path);
+                }
+                // Audio init parse: first audio AdaptationSet's
+                // initialization template, fetched through the proxy
+                // like the video init (rewritten MPD carries proxy
+                // token URLs with $…$ placeholders).
+                let mut audio_init_desc = "(no audio AdaptationSet found)".to_string();
+                if let Some(a_start) = mpd.find("mimeType=\"audio") {
+                    let block = &mpd[a_start..];
+                    let block_end = block.find("</AdaptationSet>").unwrap_or(block.len());
+                    let ablock = &block[..block_end];
+                    let a_init = attr_values(ablock, "initialization=\"")
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    let a_rep_tag = ablock
+                        .find("<Representation")
+                        .map(|i| {
+                            let t = &ablock[i..];
+                            let e = t.find('>').unwrap_or(t.len());
+                            t[..e].to_string()
+                        })
+                        .unwrap_or_default();
+                    let a_id = attr_values(&a_rep_tag, "id=\"")
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    let a_bw = attr_values(&a_rep_tag, "bandwidth=\"")
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    if !a_init.is_empty() {
+                        let au = a_init
+                            .replace("$Number$", &cands[0].0.to_string())
+                            .replace("$Time$", &cands[0].1.to_string())
+                            .replace("$RepresentationID$", &a_id)
+                            .replace("$Bandwidth$", &a_bw);
+                        match proxy_get(&ctx.pclient, &au, None).await {
+                            Ok((200, bytes)) if !bytes.is_empty() => {
+                                let ap = ctx.scratch.join(format!("{tag}-audio-init.bin"));
+                                if std::fs::write(&ap, &bytes).is_ok() {
+                                    audio_init_desc = ffprobe_streams(&ap)
+                                        .map(|v| codec_desc_plain(&v))
+                                        .unwrap_or_else(|| "(ffprobe failed)".to_string());
+                                    let _ = std::fs::remove_file(&ap);
+                                }
+                                audio_init_desc = format!(
+                                    "audio init bytes={} streams: {audio_init_desc}",
+                                    bytes.len()
+                                );
+                            }
+                            Ok((s, _)) => {
+                                audio_init_desc = format!("audio init HTTP {s}");
+                            }
+                            Err(e) => {
+                                audio_init_desc = format!("audio init fetch failed: {e}");
+                            }
+                        }
+                    } else {
+                        audio_init_desc =
+                            "(audio AdaptationSet has no initialization template)".to_string();
+                    }
+                }
+                println!("audio: {audio_init_desc}");
+                // Per-segment detail.
+                let mut all_key_pts: Vec<f64> = Vec::new();
+                let mut segs_with_key = 0usize;
+                let mut segs_first_frame_key = 0usize;
+                let mut seg_rows: Vec<String> = Vec::new();
+                for (k, (num, tm)) in cands.iter().enumerate() {
+                    let u = subst(&rep.media, *num, *tm);
+                    let (st, bytes) = match proxy_get(&ctx.pclient, &u, None).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            seg_rows.push(format!("seg{k}: fetch failed: {e}"));
+                            continue;
+                        }
+                    };
+                    if st != 200 || bytes.is_empty() {
+                        seg_rows.push(format!("seg{k}: HTTP {st}"));
+                        continue;
+                    }
+                    let single = ctx.scratch.join(format!("{tag}-single{k}.mp4"));
+                    let mut buf = init_bytes.clone();
+                    buf.extend_from_slice(&bytes);
+                    if std::fs::write(&single, &buf).is_err() {
+                        continue;
+                    }
+                    let detail = ffprobe_seg_frames(&single);
+                    let _ = std::fs::remove_file(&single);
+                    match detail {
+                        Some(rows) => {
+                            let total = rows.len();
+                            let keys: Vec<f64> = rows
+                                .iter()
+                                .filter(|(kf, _, _)| *kf == 1)
+                                .map(|(_, pts, _)| *pts)
+                                .collect();
+                            let first_key = rows.iter().position(|(kf, _, _)| *kf == 1);
+                            if !keys.is_empty() {
+                                segs_with_key += 1;
+                            }
+                            if first_key == Some(0) {
+                                segs_first_frame_key += 1;
+                            }
+                            for pts in &keys {
+                                all_key_pts.push(*pts);
+                            }
+                            let first_pts = rows.first().map(|(_, p, _)| *p).unwrap_or(0.0);
+                            let last_pts = rows.last().map(|(_, p, _)| *p).unwrap_or(0.0);
+                            seg_rows.push(format!(
+                                "seg{k} n={num} bytes={} frames={} keys={} first_frame_key={} first_key_idx={:?} pts={:.3}..{:.3} pict={}",
+                                bytes.len(),
+                                total,
+                                keys.len(),
+                                first_key == Some(0),
+                                first_key,
+                                first_pts,
+                                last_pts,
+                                rows.iter()
+                                    .map(|(_, _, p)| p.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("")
+                            ));
+                        }
+                        None => seg_rows.push(format!("seg{k}: ffprobe failed")),
+                    }
+                }
+                for r in &seg_rows {
+                    println!("  {r}");
+                }
+                all_key_pts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let gaps: Vec<f64> = all_key_pts.windows(2).map(|w| w[1] - w[0]).collect();
+                println!(
+                    "KEYFRAME SUMMARY segs={} segs_with_keyframe={}/{} segs_starting_with_keyframe={}/{} total_keyframes_in_window={} first_key_pts={:?} gaps_s={:?}",
+                    cands.len(),
+                    segs_with_key,
+                    cands.len(),
+                    segs_first_frame_key,
+                    cands.len(),
+                    all_key_pts.len(),
+                    all_key_pts.first(),
+                    gaps.iter().map(|g| format!("{g:.2}")).collect::<Vec<_>>()
+                );
+                if !gaps.is_empty() {
+                    let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+                    let max = gaps.iter().cloned().fold(0.0f64, f64::max);
+                    println!(
+                        "keyframe gap mean={mean:.2}s max={max:.2}s n_gaps={}",
+                        gaps.len()
+                    );
+                }
+            }
+        }
+        println!("exact-keyframe streams probed: {done}");
+        assert!(done > 0, "no live DASH stream found to keyframe-probe");
+    }
+
     /// Per-frame detail of one file: (frames, keyframes, first pts,
     /// last pts) via ffprobe show_frames.
     fn ffprobe_frame_detail(path: &std::path::Path) -> Option<(u64, u64, f64, f64)> {
@@ -3668,5 +5260,1726 @@ mod tests {
         );
         assert!(!picked.is_empty(), "no live event with a token in the feed");
         assert!(!picked_ch.is_empty(), "no channel with a token in the feed");
+    }
+
+    /// Worker-B follow-up: time the manifest leg. The Chromium run
+    /// showed dash.js timing out the manifest load (~10 s per attempt,
+    /// error 25 after ~4 attempts) while the page's own fetch() of the
+    /// same proxy URL never completed in 45 s — so measure, for one
+    /// event DASH and the DAZN 1 control DASH: (a) direct upstream
+    /// manifest GET time, (b) proxy manifest GET time, repeated.
+    /// Distinguishes slow-upstream vs slow-proxy vs host-specific.
+    /// Only labels, statuses, byte counts and milliseconds are
+    /// printed — no URLs.
+    #[allow(clippy::type_complexity)]
+    #[tokio::test]
+    #[ignore]
+    async fn probe_proxy_mpd_timing() {
+        use crate::feeds::{load_channels_feed_mirror, load_live_feed_mirror};
+        use std::time::Instant;
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        let mut targets: Vec<(String, String, String, String, HashMap<String, String>)> =
+            Vec::new();
+        // Event DASH.
+        'outer: for (label, sport, streams) in &events {
+            for (server, stype, token) in streams {
+                match resolve_for_probe(&mut ctx, token, stype).await {
+                    Ok((proxy, StreamKind::Dash, url, headers)) => {
+                        targets.push((
+                            format!("event {label} ({sport})"),
+                            server.clone(),
+                            proxy,
+                            url,
+                            headers,
+                        ));
+                        break 'outer;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => continue,
+                }
+            }
+        }
+        // DAZN 1 control DASH.
+        let cfeed = load_channels_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror channels feed loads");
+        let channels = channels_with_tokens(&cfeed);
+        'ctrl: for (name, streams) in &channels {
+            if !name.to_ascii_lowercase().contains("dazn") {
+                continue;
+            }
+            for (server, stype, token) in streams {
+                match resolve_for_probe(&mut ctx, token, stype).await {
+                    Ok((proxy, StreamKind::Dash, url, headers)) => {
+                        targets.push((
+                            format!("control channel {name}"),
+                            server.clone(),
+                            proxy,
+                            url,
+                            headers,
+                        ));
+                        break 'ctrl;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => continue,
+                }
+            }
+        }
+        for (label, server, proxy_url, url, headers) in &targets {
+            println!("--- {label} / {server} ---");
+            for i in 0..2 {
+                let t = Instant::now();
+                let mut req = ctx.client.get(url);
+                for (k, v) in headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let r = req.send().await;
+                match r {
+                    Ok(resp) => {
+                        let st = resp.status().as_u16();
+                        let body = resp.bytes().await.unwrap_or_default();
+                        println!(
+                            "  direct upstream GET #{i}: HTTP {st} len={} in {} ms",
+                            body.len(),
+                            t.elapsed().as_millis()
+                        );
+                    }
+                    Err(_) => println!(
+                        "  direct upstream GET #{i}: request failed in {} ms",
+                        t.elapsed().as_millis()
+                    ),
+                }
+            }
+            for i in 0..3 {
+                let t = Instant::now();
+                match proxy_get(&ctx.pclient, proxy_url, None).await {
+                    Ok((st, body)) => println!(
+                        "  proxy manifest GET #{i}: HTTP {st} len={} in {} ms",
+                        body.len(),
+                        t.elapsed().as_millis()
+                    ),
+                    Err(e) => println!(
+                        "  proxy manifest GET #{i}: failed ({e}) in {} ms",
+                        t.elapsed().as_millis()
+                    ),
+                }
+            }
+        }
+        println!("RESULT: compare direct vs proxy milliseconds — if direct is fast and proxy is slow, the proxy is the bottleneck; if both are ~10 s+, the upstream host is slow and dash.js's ~10 s manifest timeout is what kills playback");
+    }
+
+    /// Sanitised first-bytes of a 403 body: printable chars only, and
+    /// anything URL-like redacted (a 403 body must never leak a stream
+    /// URL into the test output).
+    fn sanitised_head(body: &[u8], n: usize) -> String {
+        let s: String = body
+            .iter()
+            .take(n)
+            .map(|b| {
+                if b.is_ascii_graphic() || *b == b' ' {
+                    *b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        s.replace("http", "[url]")
+    }
+
+    /// Direct GET of a resolved URL with an explicit header set.
+    /// Returns (status, content-type, body length, sanitised head).
+    /// Never prints the URL (reqwest errors embed it, so errors are
+    /// reported as a bare "request failed" with no detail).
+    async fn direct_get(
+        client: &reqwest::Client,
+        url: &str,
+        headers: &[(&str, &str)],
+        range: Option<&str>,
+    ) -> (u16, String, usize, String) {
+        let mut req = client.get(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if let Some(r) = range {
+            req = req.header("Range", r);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let ctype = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let body = resp.bytes().await.unwrap_or_default();
+                let len = body.len();
+                let head = sanitised_head(&body, 120);
+                (status, ctype, len, head)
+            }
+            Err(_) => (0, "request failed".to_string(), 0, String::new()),
+        }
+    }
+
+    /// Worker-B task 2: HLS 403 matrix. Resolves live-event streams
+    /// until one sniffs as HLS, then fetches its playlist directly
+    /// with several header sets (proxy baseline, +Referer, +Origin,
+    /// Android UA, kitchen sink, Range) and again 60 s later, plus a
+    /// fresh re-resolve. A known-good channel HLS stream is the
+    /// control (same matrix, subset). No URL is printed anywhere —
+    /// only the event/server labels, the header-set name and the
+    /// status / content-type / body length / sanitised head.
+    #[allow(clippy::type_complexity)]
+    #[tokio::test]
+    #[ignore]
+    async fn probe_hls403_matrix() {
+        use crate::feeds::CHROME_UA;
+        use crate::feeds::{load_channels_feed_mirror, load_live_feed_mirror};
+        const ANDROID_UA: &str = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36";
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        println!("live events with tokens: {}", events.len());
+
+        // Find one event HLS stream (resolve + sniff, max 8 attempts).
+        let mut hls_target: Option<(String, String, String, HashMap<String, String>)> = None;
+        let mut hls_token: Option<String> = None;
+        let mut tried = 0;
+        'outer: for (label, sport, streams) in &events {
+            for (server, stype, token) in streams {
+                if tried >= 8 {
+                    break 'outer;
+                }
+                tried += 1;
+                match resolve_for_probe(&mut ctx, token, stype).await {
+                    Ok((_proxy, StreamKind::Hls, url, headers)) => {
+                        println!("HLS event found: {label} ({sport}) / {server}");
+                        hls_target = Some((label.clone(), server.clone(), url, headers));
+                        hls_token = Some(token.clone());
+                        break 'outer;
+                    }
+                    Ok((_p, kind, _u, _h)) => {
+                        println!("  skip {label} / {server}: kind={}", kind.as_str());
+                    }
+                    Err(e) => println!("  skip {label} / {server}: resolve failed: {e}"),
+                }
+            }
+        }
+        // Control: first channel that resolves to HLS.
+        let cfeed = load_channels_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror channels feed loads");
+        let channels = channels_with_tokens(&cfeed);
+        let mut control: Option<(String, String, String, HashMap<String, String>)> = None;
+        for (name, streams) in &channels {
+            for (server, stype, token) in streams {
+                match resolve_for_probe(&mut ctx, token, stype).await {
+                    Ok((_proxy, StreamKind::Hls, url, headers)) => {
+                        println!("HLS control found: channel {name} / {server}");
+                        control = Some((name.clone(), server.clone(), url, headers));
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => continue,
+                }
+            }
+            if control.is_some() {
+                break;
+            }
+        }
+
+        let Some((label, server, url, headers)) = hls_target.clone() else {
+            println!("RESULT: no live-event HLS stream found in this feed snapshot ({} events, {} resolve attempts) — matrix cannot run; this is a feed-content outcome, not a probe skip", events.len(), tried);
+            return;
+        };
+        // Upstream origin (host only is never printed; the origin is
+        // used as a header value, never logged).
+        let origin = url::Url::parse(&url)
+            .map(|u| format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")))
+            .unwrap_or_default();
+        let resolve_headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let same_host_as_control = match (&control, url::Url::parse(&url)) {
+            (Some((_, _, curl, _)), Ok(u)) => url::Url::parse(curl)
+                .map(|c| c.host_str() == u.host_str())
+                .unwrap_or(false),
+            _ => false,
+        };
+        println!("event HLS host == control HLS host: {same_host_as_control}");
+        println!(
+            "resolve returned {} extra header(s) for the event URL",
+            headers.len()
+        );
+
+        // (a) proxy path reproduction: playlist via the loopback proxy.
+        let (proxy_url, _, _, _) = resolve_for_probe(&mut ctx, hls_token.as_ref().unwrap(), "hls")
+            .await
+            .expect("re-resolve for proxy check");
+        let (ps, _) = proxy_get(&ctx.pclient, &proxy_url, None)
+            .await
+            .unwrap_or((0, vec![]));
+        println!("(a-proxy) playlist via loopback proxy, plain: HTTP {ps}");
+
+        // Header matrix, direct GETs. Baseline = resolve headers only
+        // (the reqwest client already sends the Chrome UA).
+        let sets: Vec<(String, Vec<(&str, &str)>, Option<&str>)> = vec![
+            {
+                let mut h = resolve_headers.clone();
+                let _ = &mut h;
+                (
+                    "A baseline (resolve headers + Chrome UA)".to_string(),
+                    h,
+                    None,
+                )
+            },
+            {
+                let mut h = resolve_headers.clone();
+                h.push(("Referer", &origin));
+                ("B +Referer=upstream-origin".to_string(), h, None)
+            },
+            {
+                let mut h = resolve_headers.clone();
+                h.push(("Origin", &origin));
+                ("C +Origin=upstream-origin".to_string(), h, None)
+            },
+            {
+                let mut h = resolve_headers.clone();
+                h.push(("User-Agent", ANDROID_UA));
+                ("D Android Chrome UA".to_string(), h, None)
+            },
+            {
+                let mut h = resolve_headers.clone();
+                h.push(("Referer", &origin));
+                h.push(("Origin", &origin));
+                h.push(("User-Agent", ANDROID_UA));
+                h.push(("Accept", "*/*"));
+                h.push(("Accept-Language", "en-US,en;q=0.9"));
+                (
+                    "E kitchen sink (Referer+Origin+Android UA+Accept)".to_string(),
+                    h,
+                    None,
+                )
+            },
+            {
+                let h = resolve_headers.clone();
+                (
+                    "F baseline + Range bytes=0-8191".to_string(),
+                    h,
+                    Some("bytes=0-8191"),
+                )
+            },
+        ];
+        println!("--- event {label} / {server} ---");
+        for (name, hdrs, range) in &sets {
+            let (st, ct, len, head) = direct_get(&ctx.client, &url, hdrs, *range).await;
+            println!("  {name}: HTTP {st} ctype={ct} body_len={len} head={head:?}");
+        }
+        // Control subset (A, B, D) — proves the method + client work.
+        if let Some((cname, cserver, curl, cheaders)) = &control {
+            println!("--- control channel {cname} / {cserver} ---");
+            let chead: Vec<(&str, &str)> = cheaders
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            for (name, mut hdrs, range) in [
+                ("A baseline".to_string(), chead.clone(), None),
+                (
+                    "B +Referer".to_string(),
+                    {
+                        let mut h = chead.clone();
+                        if let Ok(cu) = url::Url::parse(curl) {
+                            let o = format!("{}://{}", cu.scheme(), cu.host_str().unwrap_or(""));
+                            // Leak-free: origin string is a header value only.
+                            h.push(("Referer", Box::leak(o.into_boxed_str()) as &str));
+                        }
+                        h
+                    },
+                    None,
+                ),
+                (
+                    "D Android UA".to_string(),
+                    {
+                        let mut h = chead.clone();
+                        h.push(("User-Agent", ANDROID_UA));
+                        h
+                    },
+                    None,
+                ),
+            ] {
+                let _ = &mut hdrs;
+                let (st, ct, len, head) = direct_get(&ctx.client, curl, &hdrs, range).await;
+                println!("  {name}: HTTP {st} ctype={ct} body_len={len} head={head:?}");
+            }
+        } else {
+            println!("no HLS control channel resolved — control matrix skipped");
+        }
+        // (e) timing: 60 s later, same URL baseline + fresh re-resolve.
+        println!("waiting 60 s for the token-expiry check ...");
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let (st, ct, len, head) = direct_get(&ctx.client, &url, &resolve_headers, None).await;
+        println!("  A baseline @+60s, same URL: HTTP {st} ctype={ct} body_len={len} head={head:?}");
+        match resolve_token_to_url(
+            &ctx.client,
+            &ctx.cfg,
+            &mut ctx.state,
+            hls_token.as_ref().unwrap(),
+        )
+        .await
+        {
+            Ok((url2, headers2)) => {
+                let same_url = url2 == url;
+                println!(
+                    "  fresh re-resolve @+60s: same URL as before? {same_url}; extra headers={}",
+                    headers2.len()
+                );
+                let h2: Vec<(&str, &str)> = headers2
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let (st, ct, len, head) = direct_get(&ctx.client, &url2, &h2, None).await;
+                println!("  A baseline @+60s, fresh URL: HTTP {st} ctype={ct} body_len={len} head={head:?}");
+            }
+            Err(e) => println!("  fresh re-resolve @+60s failed: {e}"),
+        }
+        let _ = CHROME_UA;
+        println!("RESULT: matrix complete — see statuses above (200 in any row = header set that clears the 403)");
+    }
+
+    /// Worker-B task 1: Chromium MSE test. Resolves one live-event
+    /// DASH stream (and, as a control, one clean channel DASH stream),
+    /// serves each through the app's own loopback proxy, and plays it
+    /// in headless Chromium (/opt/meta-chromium/chrome) with the
+    /// vendored dash.js, logging every dash.js + video event in order.
+    /// The test page + dash.js copy live under /tmp (never the
+    /// workspace) and are deleted afterwards. No URL is printed: the
+    /// proxy URL is passed to Chrome as a query param of a file://
+    /// page and only the event log lines are printed.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_chromium_dash() {
+        use crate::feeds::{load_channels_feed_mirror, load_live_feed_mirror};
+        let mut ctx = probe_setup().await;
+        // Chromium engine: the VM's /opt/meta-chromium/chrome refuses
+        // to start outside the managed browser ("Hatch WebGL domain
+        // policy is required for browser startup"), so this probe uses
+        // Electron (same Chromium engine) extracted from the cached
+        // electron zip. Extract on demand if not already present.
+        let electron = "/tmp/electron-test/electron";
+        if !std::path::Path::new(electron).exists() {
+            println!("electron binary missing — extracting from ~/.cache/electron ...");
+            let _ = std::process::Command::new("bash")
+                .args(["-c", "mkdir -p /tmp/electron-test && cd /tmp/electron-test && unzip -q -o $(ls ~/.cache/electron/*/electron-v*-linux-x64.zip | sort -V | tail -1)"])
+                .output();
+        }
+        if !std::path::Path::new(electron).exists() {
+            println!("RESULT: no usable Chromium engine on this VM (meta-chromium refuses to start outside the managed browser; no electron binary could be extracted) — Chromium MSE test cannot run");
+            return;
+        }
+        let ver = std::process::Command::new(electron)
+            .args(["--no-sandbox", "--version"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        println!("chromium engine: electron {ver} (Chromium-based, same MSE/dash.js stack as WebView2's Chromium)");
+
+        // Resolve one live-event DASH stream (max 8 attempts).
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        println!("live events with tokens: {}", events.len());
+        let mut event_dash: Option<(String, String, String)> = None;
+        let mut tried = 0;
+        'outer: for (label, sport, streams) in &events {
+            for (server, stype, token) in streams {
+                if tried >= 8 {
+                    break 'outer;
+                }
+                tried += 1;
+                match resolve_for_probe(&mut ctx, token, stype).await {
+                    Ok((proxy, StreamKind::Dash, _u, _h)) => {
+                        println!("event DASH found: {label} ({sport}) / {server}");
+                        event_dash = Some((label.clone(), server.clone(), proxy));
+                        break 'outer;
+                    }
+                    Ok((_p, kind, _u, _h)) => {
+                        println!("  skip {label} / {server}: kind={}", kind.as_str());
+                    }
+                    Err(e) => println!("  skip {label} / {server}: resolve failed: {e}"),
+                }
+            }
+        }
+        // Control: a channel DASH stream (DAZN 1 decoded clean in the
+        // ffmpeg probe, so it is the known-good DASH control).
+        let cfeed = load_channels_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror channels feed loads");
+        let channels = channels_with_tokens(&cfeed);
+        let mut control_dash: Option<(String, String, String)> = None;
+        for (name, streams) in &channels {
+            let lname = name.to_ascii_lowercase();
+            if !lname.contains("dazn") {
+                continue;
+            }
+            for (server, stype, token) in streams {
+                match resolve_for_probe(&mut ctx, token, stype).await {
+                    Ok((proxy, StreamKind::Dash, _u, _h)) => {
+                        println!("control DASH found: channel {name} / {server}");
+                        control_dash = Some((name.clone(), server.clone(), proxy));
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => continue,
+                }
+            }
+            if control_dash.is_some() {
+                break;
+            }
+        }
+
+        let dir = std::path::Path::new("/tmp/krira-chrome-test");
+        let _ = std::fs::create_dir_all(dir);
+        // Vendored dash.js, copied (same file the app ships).
+        let dash_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("src")
+            .join("vendor")
+            .join("dash.all.min.js");
+        let dash_dst = dir.join("dash.all.min.js");
+        std::fs::copy(&dash_src, &dash_dst).expect("copy vendored dash.js");
+        let page = dir.join("test.html");
+        let html = r#"<!doctype html><meta charset="utf-8"><title>RUNNING</title>
+<video id="v" muted autoplay playsinline style="width:640px;height:360px;background:#000"></video>
+<pre id="log"></pre>
+<script src="dash.all.min.js"></script>
+<script>
+const logEl = document.getElementById('log');
+const lines = [];
+function log(msg){ const t = (performance.now()/1000).toFixed(2); lines.push(t+'s '+msg); logEl.textContent = lines.join('\n'); }
+const q = new URLSearchParams(location.search);
+const src = q.get('src');
+const v = document.getElementById('v');
+log('dashjs present=' + !!window.dashjs + ' supportsMediaSource=' + (window.dashjs && dashjs.supportsMediaSource ? dashjs.supportsMediaSource() : 'n/a'));
+try { log('dashjs version=' + (window.dashjs && (dashjs.Version || (dashjs.MediaPlayer && dashjs.MediaPlayer().create().getVersion ? dashjs.MediaPlayer().create().getVersion() : 'n/a')))); } catch(e){ log('version probe failed: '+e.message); }
+log('MSE supported codecs: avc1.64001F=' + (window.MediaSource && MediaSource.isTypeSupported('video/mp4; codecs="avc1.64001F"')));
+['error','stalled','waiting','playing','pause','loadedmetadata','canplay','suspend','abort','emptied'].forEach(ev => v.addEventListener(ev, () => {
+  let extra = '';
+  if (ev === 'error' && v.error) extra = ' code=' + v.error.code + ' msg=' + (v.error.message || '');
+  log('video.' + ev + ' readyState=' + v.readyState + ' currentTime=' + v.currentTime.toFixed(2) + extra);
+}));
+let lastTime = -1;
+v.addEventListener('timeupdate', () => { if (Math.abs(v.currentTime - lastTime) >= 2) { lastTime = v.currentTime; log('video.timeupdate currentTime=' + v.currentTime.toFixed(2) + ' videoWidth=' + v.videoWidth); } });
+const player = dashjs.MediaPlayer().create();
+const EV = dashjs.MediaPlayer.events;
+Object.keys(EV).forEach(k => { try { player.on(EV[k], (e) => {
+  let d = '';
+  if (e && e.error) { const er = e.error; d = ' error=' + (er.code || er.message || JSON.stringify(er).slice(0,300)) + ' full=' + JSON.stringify(er).slice(0,500); }
+  if (e && e.data) d += ' data=' + String(e.data).slice(0,120);
+  log('dash.' + k + d);
+}); } catch(err){} });
+player.initialize(v, src, false);
+v.play().catch(e => log('play() rejected: ' + e.message));
+// Diagnostic: fetch the same proxy manifest directly (loopback URL
+// only — no upstream URL involved) with timing, to separate
+// "manifest never arrives / arrives slowly" from "dash.js cannot
+// parse it". Runs in parallel with dash.js's own manifest load.
+(function(){ const t0 = performance.now(); fetch(src).then(async r => { const t = await r.text(); log('fetch-manifest status=' + r.status + ' ctype=' + r.headers.get('content-type') + ' len=' + t.length + ' ms=' + Math.round(performance.now()-t0) + ' head=' + t.slice(0,220).replace(/\s+/g,' ')); }).catch(e => log('fetch-manifest failed: ' + e.message)); })();
+setTimeout(() => { log('END readyState=' + v.readyState + ' currentTime=' + v.currentTime.toFixed(2) + ' videoWidth=' + v.videoWidth + ' paused=' + v.paused); document.title = 'DONE'; }, 45000);
+</script>"#;
+        std::fs::write(&page, html).expect("write test page");
+
+        for (role, target) in [
+            ("EVENT-DASH", event_dash.clone()),
+            ("CONTROL-DASH", control_dash.clone()),
+        ] {
+            let Some((label, server, proxy_url)) = target else {
+                println!("--- {role}: none found, skipped ---");
+                continue;
+            };
+            println!("--- {role}: {label} / {server} ---");
+            // Electron runner: a minimal app (written by this test)
+            // that loads the page, waits 50 s, then dumps #log.
+            let app_dir = dir.join("electron-app");
+            let _ = std::fs::create_dir_all(&app_dir);
+            std::fs::write(
+                app_dir.join("package.json"),
+                "{\"name\":\"krira-chrome-probe\",\"main\":\"main.js\"}",
+            )
+            .expect("write electron package.json");
+            std::fs::write(
+                app_dir.join("main.js"),
+                r#"const { app, BrowserWindow } = require('electron');
+app.commandLine.appendSwitch('no-sandbox');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.commandLine.appendSwitch('mute-audio');
+app.whenReady().then(async () => {
+  const page = process.argv[process.argv.length - 1];
+  const win = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { autoplayPolicy: 'no-user-gesture-required' } });
+  win.webContents.on('console-message', (e, level, msg) => { console.log('[page-console]', msg); });
+  win.webContents.on('did-fail-load', (e, code, desc) => console.log('[load-failed]', code, desc));
+  await win.loadURL(page);
+  console.log('[loaded]');
+  await new Promise(r => setTimeout(r, 50000));
+  try {
+    const log = await win.webContents.executeJavaScript("document.getElementById('log') ? document.getElementById('log').textContent : '(no log element)'");
+    console.log('=== PAGE LOG ===\n' + log + '\n=== END LOG ===');
+    console.log('[title]', await win.webContents.executeJavaScript('document.title'));
+  } catch (e) { console.log('[read-log failed]', e.message); }
+  app.quit();
+});
+"#,
+            )
+            .expect("write electron main.js");
+            let page_url = format!(
+                "file://{}?src={}",
+                page.display(),
+                url::form_urlencoded::byte_serialize(proxy_url.as_bytes()).collect::<String>()
+            );
+            let out = std::process::Command::new("timeout")
+                .args(["120", "/tmp/electron-test/electron"])
+                .args(["--headless", "--no-sandbox"])
+                .arg(app_dir.to_string_lossy().to_string())
+                .arg(&page_url)
+                .output();
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+                    if stdout.trim().is_empty() {
+                        println!(
+                            "  (electron produced no stdout; stderr tail: {})",
+                            String::from_utf8_lossy(&o.stderr)
+                                .lines()
+                                .last()
+                                .unwrap_or("")
+                        );
+                    } else {
+                        for line in stdout.lines() {
+                            println!("  {line}");
+                        }
+                    }
+                }
+                Err(e) => println!("  electron launch failed: {e}"),
+            }
+        }
+        let _ = std::fs::remove_file(&page);
+        let _ = std::fs::remove_file(&dash_dst);
+        println!(
+            "RESULT: Chromium MSE runs above — compare EVENT-DASH vs CONTROL-DASH event sequences"
+        );
+    }
+
+    /// Worker C prototype: re-package one live DASH event stream.
+    /// Fetches init + ~28 segments through the app's own loopback
+    /// proxy, then with ffmpeg (a) remuxes to HLS (copy), (b)
+    /// re-encodes to HLS (libx264, 2 s GOP), (c) re-encodes to HLS
+    /// starting at the first source keyframe ("clean start"), (d)
+    /// remuxes to a static DASH MPD (copy). Outputs land in
+    /// scratch-probe/repack/ and are played back in headless Chromium
+    /// (hls.js / dash.js test pages served from the same dir by an
+    /// external loopback server on $REPACK_PORT). A live phase then
+    /// runs ffmpeg continuously against the live MPD through the
+    /// proxy and plays the resulting live HLS. Raw segments +
+    /// combined inputs are deleted before returning; no stream URL is
+    /// printed or stored anywhere.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_dash_repackage() {
+        use crate::feeds::load_live_feed_mirror;
+        use std::time::{Duration, Instant};
+
+        /// Sample /proc/<pid>/stat CPU% (of one core) until stopped.
+        fn start_sampler(
+            pid: u32,
+        ) -> (
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::thread::JoinHandle<Vec<f64>>,
+        ) {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop2 = std::sync::Arc::clone(&stop);
+            let h = std::thread::spawn(move || {
+                let mut samples: Vec<f64> = Vec::new();
+                let mut prev: Option<(u64, Instant)> = None;
+                while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                        if let Some(close) = stat.rfind(')') {
+                            let f: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+                            if f.len() > 12 {
+                                let ticks: u64 =
+                                    f[11].parse().unwrap_or(0) + f[12].parse().unwrap_or(0);
+                                let now = Instant::now();
+                                if let Some((pt, pnow)) = prev {
+                                    let dt = now.duration_since(pnow).as_secs_f64();
+                                    if dt > 0.0 {
+                                        samples.push(
+                                            (ticks.saturating_sub(pt)) as f64 / 100.0 / dt * 100.0,
+                                        );
+                                    }
+                                }
+                                prev = Some((ticks, now));
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                samples
+            });
+            (stop, h)
+        }
+
+        fn finish_sampler(
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            h: std::thread::JoinHandle<Vec<f64>>,
+        ) -> (f64, f64) {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let samples = h.join().unwrap_or_default();
+            let avg = if samples.is_empty() {
+                0.0
+            } else {
+                samples.iter().sum::<f64>() / samples.len() as f64
+            };
+            let max = samples.iter().cloned().fold(0.0f64, f64::max);
+            (avg, max)
+        }
+
+        /// Run ffmpeg under `timeout 600`. Returns (ok, wall_s,
+        /// avg_cpu_pct, max_cpu_pct, stderr tail).
+        fn run_ffmpeg(
+            args: &[String],
+            dir: Option<&std::path::Path>,
+        ) -> (bool, f64, f64, f64, String) {
+            let wall = Instant::now();
+            let mut cmd = std::process::Command::new("timeout");
+            cmd.arg("600").arg("ffmpeg").args(args);
+            if let Some(d) = dir {
+                cmd.current_dir(d);
+            }
+            let child = cmd
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("ffmpeg spawns");
+            // The sampler must watch ffmpeg itself, not the `timeout`
+            // wrapper (which burns ~0 CPU): resolve the wrapper's child.
+            std::thread::sleep(Duration::from_millis(300));
+            let pid = {
+                let p = child.id();
+                std::fs::read_to_string(format!("/proc/{p}/task/{p}/children"))
+                    .ok()
+                    .and_then(|c| {
+                        c.split_whitespace()
+                            .next()
+                            .and_then(|s| s.parse::<u32>().ok())
+                    })
+                    .unwrap_or(p)
+            };
+            let (stop, h) = start_sampler(pid);
+            let out = child.wait_with_output().expect("ffmpeg waits");
+            let (avg, max) = finish_sampler(stop, h);
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            let tail: Vec<&str> = err.lines().rev().take(4).collect();
+            (
+                out.status.success(),
+                wall.elapsed().as_secs_f64(),
+                avg,
+                max,
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+            )
+        }
+
+        /// Keyframe (sync sample) timestamps via packet flags — no
+        /// decoding, so it works even when the bitstream is
+        /// undecodable from a cold start. Returns (first_kf_s, total).
+        fn sync_sample_info(path: &std::path::Path) -> Option<(f64, u64)> {
+            let out = std::process::Command::new("timeout")
+                .args([
+                    "180",
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "packet=pts_time,flags",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(path)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut first: Option<f64> = None;
+            let mut keys = 0u64;
+            for line in text.lines() {
+                let mut it = line.split(',');
+                let (Some(t), Some(f)) = (it.next(), it.next()) else {
+                    continue;
+                };
+                if f.trim().contains('K') {
+                    keys += 1;
+                    if first.is_none() {
+                        first = t.trim().parse().ok();
+                    }
+                }
+            }
+            Some((first.unwrap_or(-1.0), keys))
+        }
+
+        /// First keyframe timestamp (s) + total keyframes in a file.
+        fn keyframe_info(path: &std::path::Path) -> Option<(f64, u64)> {
+            let out = std::process::Command::new("timeout")
+                .args([
+                    "180",
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "frame=key_frame,best_effort_timestamp_time",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(path)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut first: Option<f64> = None;
+            let mut keys = 0u64;
+            for line in text.lines() {
+                let mut it = line.split(',');
+                let (Some(t), Some(k)) = (it.next(), it.next()) else {
+                    continue;
+                };
+                if k.trim() == "1" {
+                    keys += 1;
+                    if first.is_none() {
+                        first = t.trim().parse().ok();
+                    }
+                }
+            }
+            Some((first.unwrap_or(-1.0), keys))
+        }
+
+        /// Container start_time (s), for re-basing output timestamps.
+        fn start_time(path: &std::path::Path) -> f64 {
+            let out = std::process::Command::new("timeout")
+                .args([
+                    "60",
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=start_time",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(path)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse()
+                    .unwrap_or(0.0),
+                _ => 0.0,
+            }
+        }
+
+        /// First audio AdaptationSet's SegmentTemplate rep (if any).
+        fn parse_mpd_audio_rep(mpd: &str) -> Option<DashRep> {
+            let mut rest = mpd;
+            while let Some(start) = rest.find("<AdaptationSet") {
+                let seg = &rest[start..];
+                let Some(tag_end) = seg.find('>') else { break };
+                let open_tag = &seg[..tag_end];
+                let mime = attr_values(open_tag, "mimeType=\"")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let ctype = attr_values(open_tag, "contentType=\"")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let is_audio = mime.contains("audio") || ctype == "audio";
+                let Some(close_rel) = seg.find("</AdaptationSet>") else {
+                    break;
+                };
+                let block = &seg[..close_rel];
+                rest = &seg[close_rel + "</AdaptationSet>".len()..];
+                if !is_audio {
+                    continue;
+                }
+                let tpl = block.find("<SegmentTemplate").map(|i| {
+                    let t = &block[i..];
+                    let end = t.find('>').unwrap_or(t.len());
+                    t[..end].to_string()
+                })?;
+                let media = attr_values(&tpl, "media=\"").into_iter().next()?;
+                let init = attr_values(&tpl, "initialization=\"")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let start_number: u64 = attr_values(&tpl, "startNumber=\"")
+                    .into_iter()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1);
+                let mut timeline = Vec::new();
+                if let Some(tl_start) = block.find("<SegmentTimeline") {
+                    let tl_seg = &block[tl_start..];
+                    let tl_end = tl_seg.find("</SegmentTimeline>").unwrap_or(tl_seg.len());
+                    let tl_body = &tl_seg[..tl_end];
+                    let mut r = tl_body;
+                    while let Some(si) = r.find("<S ") {
+                        let sseg = &r[si..];
+                        let send = sseg.find('>').unwrap_or(sseg.len());
+                        let stag = &sseg[..send];
+                        let t: u64 = attr_values(stag, "t=\"")
+                            .into_iter()
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let d: u64 = attr_values(stag, "d=\"")
+                            .into_iter()
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let rr: i64 = attr_values(stag, "r=\"")
+                            .into_iter()
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        timeline.push((t, d, rr));
+                        r = &sseg[send..];
+                    }
+                }
+                return Some(DashRep {
+                    id: String::new(),
+                    bandwidth: String::new(),
+                    media,
+                    init,
+                    start_number,
+                    timeline,
+                });
+            }
+            None
+        }
+
+        /// Electron binary + probe app (both under scratch-probe, so
+        /// they survive a VM restart unlike /tmp). Returns
+        /// (electron_bin, app_dir).
+        fn find_electron() -> Option<(String, String)> {
+            let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("scratch-probe");
+            let bin = base.join("electron").join("electron");
+            let app_dir = base.join("electron-app");
+            if bin.exists() && app_dir.join("main.js").exists() {
+                Some((
+                    bin.to_string_lossy().into_owned(),
+                    app_dir.to_string_lossy().into_owned(),
+                ))
+            } else {
+                None
+            }
+        }
+
+        /// One Electron run: loads `url`, captures two screenshots
+        /// (at ~20s/~35s, if paths given) and returns the page log
+        /// (between the === PAGE LOG === markers) at ~50s. NOTE:
+        /// capturePage on a hidden headless window returns a 0x0
+        /// image, so screenshots here are best-effort only — the
+        /// canvas hash logged by the page is the frame-change proof.
+        fn electron_run(
+            electron: &str,
+            app_dir: &str,
+            url: &str,
+            profile: &str,
+            shot_a: Option<&std::path::Path>,
+            shot_b: Option<&std::path::Path>,
+        ) -> Option<String> {
+            let mut cmd = std::process::Command::new("timeout");
+            cmd.args([
+                "150",
+                electron,
+                "--headless",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                &format!("--user-data-dir={profile}"),
+                app_dir,
+                url,
+            ]);
+            if let Some(p) = shot_a {
+                cmd.arg(p.to_string_lossy().into_owned());
+            }
+            if let Some(p) = shot_b {
+                cmd.arg(p.to_string_lossy().into_owned());
+            }
+            let out = cmd.output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let start = text.find("=== PAGE LOG ===")?;
+            let rest = &text[start + "=== PAGE LOG ===".len()..];
+            let end = rest.find("=== END LOG ===")?;
+            Some(rest[..end].trim().to_string())
+        }
+
+        const HLS_PAGE: &str = r##"<!doctype html><meta charset="utf-8"><title>RUNNING</title>
+<video id="v" muted autoplay playsinline style="width:640px;height:360px;background:#000"></video>
+<pre id="log"></pre>
+<script src="hls.min.js"></script>
+<script>
+const logEl=document.getElementById('log');const lines=[];
+function log(m){const t=(performance.now()/1000).toFixed(2);lines.push(t+'s '+m);logEl.textContent=lines.join('\n');}
+const q=new URLSearchParams(location.search);const src=q.get('src');
+const v=document.getElementById('v');
+log('hlsjs present='+!!window.Hls+' isSupported='+(window.Hls?Hls.isSupported():'n/a'));
+log('MSE avc1.64001F='+(window.MediaSource&&MediaSource.isTypeSupported('video/mp4; codecs="avc1.64001F"')));
+['error','stalled','waiting','playing','pause','loadedmetadata','canplay','suspend','abort','emptied'].forEach(ev=>v.addEventListener(ev,()=>{let e='';if(ev==='error'&&v.error)e=' code='+v.error.code;log('video.'+ev+' readyState='+v.readyState+' currentTime='+v.currentTime.toFixed(2)+' vw='+v.videoWidth+e);}));
+let lastTime=-1;let frags=0;
+function canvasHash(){try{const c=document.createElement('canvas');c.width=64;c.height=36;const x=c.getContext('2d');x.drawImage(v,0,0,64,36);const d=x.getImageData(0,0,64,36).data;let m=0,s=0;for(let i=0;i<d.length;i+=4){const l=(d[i]+d[i+1]+d[i+2])/3;m+=l;s+=l*l;}const n=d.length/4;const mean=m/n;return 'mean='+mean.toFixed(1)+' sd='+Math.sqrt(Math.max(0,s/n-mean*mean)).toFixed(1);}catch(e){return 'canvas-err:'+e.message;}}
+setTimeout(()=>log('canvas@15s '+canvasHash()),15000);
+setTimeout(()=>log('canvas@30s '+canvasHash()),30000);
+v.addEventListener('timeupdate',()=>{if(Math.abs(v.currentTime-lastTime)>=2){lastTime=v.currentTime;log('video.timeupdate currentTime='+v.currentTime.toFixed(2)+' vw='+v.videoWidth);}});
+if(window.Hls&&Hls.isSupported()){
+  const h=new Hls({maxBufferLength:30});
+  h.on(Hls.Events.MANIFEST_PARSED,()=>log('hls.MANIFEST_PARSED levels='+h.levels.length));
+  h.on(Hls.Events.LEVEL_LOADED,(e,d)=>log('hls.LEVEL_LOADED totalduration='+(d.details?d.details.totalduration:'?')));
+  h.on(Hls.Events.FRAG_LOADED,()=>{frags++;if(frags%5===1)log('hls.FRAG_LOADED n='+frags);});
+  h.on(Hls.Events.ERROR,(e,d)=>log('hls.ERROR type='+d.type+' details='+d.details+' fatal='+d.fatal));
+  h.loadSource(src);h.attachMedia(v);
+  v.play().catch(e=>log('play() rejected: '+e.message));
+}else{log('HLS NOT SUPPORTED, trying native');v.src=src;v.play().catch(e=>log('play() rejected: '+e.message));}
+setTimeout(()=>{log('END readyState='+v.readyState+' currentTime='+v.currentTime.toFixed(2)+' vw='+v.videoWidth+' paused='+v.paused+' frags='+frags+' canvas@45s '+canvasHash());document.title='DONE';},45000);
+</script>"##;
+
+        const DASH_PAGE: &str = r##"<!doctype html><meta charset="utf-8"><title>RUNNING</title>
+<video id="v" muted autoplay playsinline style="width:640px;height:360px;background:#000"></video>
+<pre id="log"></pre>
+<script src="dash.all.min.js"></script>
+<script>
+const logEl=document.getElementById('log');const lines=[];
+function log(m){const t=(performance.now()/1000).toFixed(2);lines.push(t+'s '+m);logEl.textContent=lines.join('\n');}
+const q=new URLSearchParams(location.search);const src=q.get('src');
+const v=document.getElementById('v');
+log('dashjs present='+!!window.dashjs);
+log('MSE avc1.64001F='+(window.MediaSource&&MediaSource.isTypeSupported('video/mp4; codecs="avc1.64001F"')));
+['error','stalled','waiting','playing','pause','loadedmetadata','canplay','suspend','abort','emptied'].forEach(ev=>v.addEventListener(ev,()=>{let e='';if(ev==='error'&&v.error)e=' code='+v.error.code;log('video.'+ev+' readyState='+v.readyState+' currentTime='+v.currentTime.toFixed(2)+' vw='+v.videoWidth+e);}));
+let lastTime=-1;
+function canvasHash(){try{const c=document.createElement('canvas');c.width=64;c.height=36;const x=c.getContext('2d');x.drawImage(v,0,0,64,36);const d=x.getImageData(0,0,64,36).data;let m=0,s=0;for(let i=0;i<d.length;i+=4){const l=(d[i]+d[i+1]+d[i+2])/3;m+=l;s+=l*l;}const n=d.length/4;const mean=m/n;return 'mean='+mean.toFixed(1)+' sd='+Math.sqrt(Math.max(0,s/n-mean*mean)).toFixed(1);}catch(e){return 'canvas-err:'+e.message;}}
+setTimeout(()=>log('canvas@15s '+canvasHash()),15000);
+setTimeout(()=>log('canvas@30s '+canvasHash()),30000);
+v.addEventListener('timeupdate',()=>{if(Math.abs(v.currentTime-lastTime)>=2){lastTime=v.currentTime;log('video.timeupdate currentTime='+v.currentTime.toFixed(2)+' vw='+v.videoWidth);}});
+const player=dashjs.MediaPlayer().create();
+const EV=dashjs.MediaPlayer.events;
+Object.keys(EV).forEach(k=>{try{player.on(EV[k],(e)=>{let d='';if(e&&e.error){const er=e.error;d=' error='+(er.code||er.message||JSON.stringify(er).slice(0,200));}log('dash.'+k+d);});}catch(err){}});
+player.initialize(v,src,false);
+v.play().catch(e=>log('play() rejected: '+e.message));
+setTimeout(()=>{log('END readyState='+v.readyState+' currentTime='+v.currentTime.toFixed(2)+' vw='+v.videoWidth+' paused='+v.paused+' canvas@45s '+canvasHash());document.title='DONE';},45000);
+</script>"##;
+
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        println!("live events with tokens: {}", events.len());
+        let mut chosen: Option<(String, String, String)> = None;
+        'outer: for (label, _sport, streams) in &events {
+            for (server, stype, token) in streams {
+                match resolve_for_probe(&mut ctx, token, stype).await {
+                    Ok((proxy_url, StreamKind::Dash, _u, _h)) => {
+                        chosen = Some((label.clone(), server.clone(), proxy_url));
+                        break 'outer;
+                    }
+                    Ok((_p, kind, _u, _h)) => {
+                        println!(
+                            "{label} / {server}: kind={} (not DASH, skip)",
+                            kind.as_str()
+                        )
+                    }
+                    Err(e) => println!("{label} / {server}: resolve failed: {e}"),
+                }
+            }
+        }
+        let (label, server, proxy_url) = chosen.expect("no live DASH event stream resolved");
+        println!("REPACK source: {label} / {server}");
+
+        let (status, body) = proxy_get(&ctx.pclient, &proxy_url, None)
+            .await
+            .expect("MPD fetch");
+        assert_eq!(status, 200, "MPD HTTP {status}");
+        let mpd = String::from_utf8_lossy(&body).into_owned();
+        let reps = parse_mpd_video_reps(&mpd);
+        assert!(!reps.is_empty(), "no video reps parsed");
+        // Highest-bandwidth rep at or under 3 Mbps, else the lowest.
+        let mut order: Vec<usize> = (0..reps.len()).collect();
+        order.sort_by_key(|&i| reps[i].bandwidth.parse::<u64>().unwrap_or(0));
+        let rep_idx = order
+            .iter()
+            .rev()
+            .find(|&&i| reps[i].bandwidth.parse::<u64>().unwrap_or(u64::MAX) <= 3_000_000)
+            .copied()
+            .or(order.first().copied())
+            .unwrap();
+        let rep = &reps[rep_idx];
+        let audio_rep = parse_mpd_audio_rep(&mpd);
+        println!(
+            "video reps={} picked id={} bw={} timeline_entries={} audio={}",
+            reps.len(),
+            rep.id,
+            rep.bandwidth,
+            rep.timeline.len(),
+            audio_rep.is_some()
+        );
+        let subst = |u: &str, n: u64, t: u64, r: &DashRep| {
+            u.replace("$Number$", &n.to_string())
+                .replace("$Time$", &t.to_string())
+                .replace("$RepresentationID$", &r.id)
+                .replace("$Bandwidth$", &r.bandwidth)
+        };
+        // Candidate (number, time) pairs: last 30 timeline segments,
+        // dropping the final 2 (live edge may still be written).
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        if !rep.timeline.is_empty() {
+            let mut n = rep.start_number;
+            let mut cur_t: Option<u64> = None;
+            for (t, d, r) in &rep.timeline {
+                let mut tt = *t;
+                if tt == 0 {
+                    if let Some(prev_t) = cur_t {
+                        tt = prev_t;
+                    }
+                }
+                for _ in 0..=*r {
+                    pairs.push((n, tt));
+                    n += 1;
+                    tt += *d;
+                }
+                cur_t = Some(tt);
+            }
+        }
+        if pairs.is_empty() {
+            for k in 0..90u64 {
+                pairs.push((rep.start_number + k, 0));
+            }
+        }
+        let take = pairs.len().min(90);
+        let mut candidates = pairs[pairs.len() - take..].to_vec();
+        if candidates.len() > 2 {
+            candidates.truncate(candidates.len() - 2);
+        }
+        println!(
+            "fetching {} video segments (numbers {}..{})",
+            candidates.len(),
+            candidates.first().map(|(n, _)| *n).unwrap_or(0),
+            candidates.last().map(|(n, _)| *n).unwrap_or(0)
+        );
+
+        let outdir = ctx.scratch.join("repack");
+        let _ = std::fs::create_dir_all(&outdir);
+        let mut seg_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut init_path: Option<std::path::PathBuf> = None;
+        if !rep.init.is_empty() {
+            let u = subst(&rep.init, candidates[0].0, candidates[0].1, rep);
+            if let Ok((200, bytes)) = proxy_get(&ctx.pclient, &u, None).await {
+                if !bytes.is_empty() {
+                    let p = outdir.join("v-init.bin");
+                    if std::fs::write(&p, &bytes).is_ok() {
+                        init_path = Some(p);
+                    }
+                }
+            }
+        }
+        for (i, (n, t)) in candidates.iter().enumerate() {
+            let u = subst(&rep.media, *n, *t, rep);
+            if let Ok((200, bytes)) = proxy_get(&ctx.pclient, &u, None).await {
+                if !bytes.is_empty() {
+                    let p = outdir.join(format!("v-seg{i:02}.m4s"));
+                    if std::fs::write(&p, &bytes).is_ok() {
+                        seg_paths.push(p);
+                    }
+                }
+            }
+        }
+        println!(
+            "video segments fetched: {}/{}",
+            seg_paths.len(),
+            candidates.len()
+        );
+        assert!(seg_paths.len() >= 10, "too few video segments fetched");
+
+        // Audio, same segment numbers, best effort.
+        let mut aseg_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut ainit_path: Option<std::path::PathBuf> = None;
+        if let Some(arep) = &audio_rep {
+            if !arep.init.is_empty() {
+                let u = subst(&arep.init, candidates[0].0, candidates[0].1, arep);
+                if let Ok((200, bytes)) = proxy_get(&ctx.pclient, &u, None).await {
+                    if !bytes.is_empty() {
+                        let p = outdir.join("a-init.bin");
+                        if std::fs::write(&p, &bytes).is_ok() {
+                            ainit_path = Some(p);
+                        }
+                    }
+                }
+            }
+            for (i, (n, t)) in candidates.iter().enumerate() {
+                let u = subst(&arep.media, *n, *t, arep);
+                if let Ok((200, bytes)) = proxy_get(&ctx.pclient, &u, None).await {
+                    if !bytes.is_empty() {
+                        let p = outdir.join(format!("a-seg{i:02}.m4s"));
+                        if std::fs::write(&p, &bytes).is_ok() {
+                            aseg_paths.push(p);
+                        }
+                    }
+                }
+            }
+            println!(
+                "audio segments fetched: {}/{}",
+                aseg_paths.len(),
+                candidates.len()
+            );
+        }
+        let has_audio = ainit_path.is_some() && !aseg_paths.is_empty();
+
+        // Combined inputs (init + segments appended, as in the decode probe).
+        let combined_v = outdir.join("combined_v.mp4");
+        {
+            let mut buf: Vec<u8> = Vec::new();
+            if let Some(p) = &init_path {
+                buf.extend_from_slice(&std::fs::read(p).unwrap_or_default());
+            }
+            for p in &seg_paths {
+                buf.extend_from_slice(&std::fs::read(p).unwrap_or_default());
+            }
+            std::fs::write(&combined_v, &buf).expect("write combined video");
+            println!("combined video bytes={}", buf.len());
+        }
+        let combined_a = outdir.join("combined_a.mp4");
+        if has_audio {
+            let mut buf: Vec<u8> = Vec::new();
+            if let Some(p) = &ainit_path {
+                buf.extend_from_slice(&std::fs::read(p).unwrap_or_default());
+            }
+            for p in &aseg_paths {
+                buf.extend_from_slice(&std::fs::read(p).unwrap_or_default());
+            }
+            std::fs::write(&combined_a, &buf).expect("write combined audio");
+        }
+        if let Some(v) = ffprobe_streams(&combined_v) {
+            println!("source video: {}", codec_desc_plain(&v));
+        }
+        // Sync samples (packet flags) are ground truth for keyframes —
+        // decode-based counting sees nothing when the window starts
+        // mid-GOP. The re-encode-clean job seeks to this timestamp.
+        let (first_kf, total_kf) = sync_sample_info(&combined_v).unwrap_or((-1.0, 0));
+        let (dec_first_kf, dec_total_kf) = keyframe_info(&combined_v).unwrap_or((-1.0, 0));
+        let src_frames = ffprobe_count(&combined_v)
+            .and_then(|v| frames_and_codec(&v).0)
+            .unwrap_or(0);
+        println!(
+            "source decode: frames={src_frames} (expected ~{}) sync_samples={total_kf} first_sync_at={first_kf:.2}s decoded_keyframes={dec_total_kf} first_dec_kf_at={dec_first_kf:.2}s",
+            seg_paths.len() * 50
+        );
+        let t0 = start_time(&combined_v);
+        let offset = if t0 > 1.0 {
+            format!("{:.3}", -t0)
+        } else {
+            "0".to_string()
+        };
+        println!("source start_time={t0:.3}s output_ts_offset={offset}");
+
+        let s = |x: &str| x.to_string();
+        let inputs_v: Vec<String> = vec![s("-i"), combined_v.to_string_lossy().into_owned()];
+        let inputs_a: Vec<String> = if has_audio {
+            vec![s("-i"), combined_a.to_string_lossy().into_owned()]
+        } else {
+            vec![]
+        };
+        let maps: Vec<String> = if has_audio {
+            vec![s("-map"), s("0:v:0"), s("-map"), s("1:a:0")]
+        } else {
+            vec![s("-map"), s("0:v:0")]
+        };
+        let args_for = |job: &str| -> Vec<String> {
+            let mut a: Vec<String> = vec![s("-y"), s("-v"), s("error")];
+            a.extend(inputs_v.clone());
+            a.extend(inputs_a.clone());
+            match job {
+                "remux-hls" => {
+                    a.extend(maps.clone());
+                    a.extend([s("-c"), s("copy"), s("-output_ts_offset"), offset.clone()]);
+                    a.extend([
+                        s("-f"),
+                        s("hls"),
+                        s("-hls_time"),
+                        s("2"),
+                        s("-hls_list_size"),
+                        s("0"),
+                        s("-hls_segment_filename"),
+                        outdir
+                            .join("remux_seg_%03d.ts")
+                            .to_string_lossy()
+                            .into_owned(),
+                        outdir.join("remux.m3u8").to_string_lossy().into_owned(),
+                    ]);
+                }
+                "reenc-hls" => {
+                    // Lenient decode: the source window starts mid-GOP
+                    // with broken references; without error concealment
+                    // the decoder aborts (error rate > max) and the
+                    // encode produces nothing.
+                    a.insert(3, s("-err_detect"));
+                    a.insert(4, s("ignore_err"));
+                    a.insert(5, s("-ec"));
+                    a.insert(6, s("guess_mvs+deblock"));
+                    a.extend(maps.clone());
+                    a.extend([
+                        s("-c:v"),
+                        s("libx264"),
+                        s("-preset"),
+                        s("veryfast"),
+                        s("-crf"),
+                        s("23"),
+                        s("-g"),
+                        s("50"),
+                        s("-keyint_min"),
+                        s("50"),
+                        s("-sc_threshold"),
+                        s("0"),
+                        s("-pix_fmt"),
+                        s("yuv420p"),
+                    ]);
+                    if has_audio {
+                        a.extend([s("-c:a"), s("aac"), s("-b:a"), s("128k")]);
+                    }
+                    a.extend([s("-output_ts_offset"), offset.clone()]);
+                    a.extend([
+                        s("-f"),
+                        s("hls"),
+                        s("-hls_time"),
+                        s("2"),
+                        s("-hls_list_size"),
+                        s("0"),
+                        s("-hls_segment_filename"),
+                        outdir
+                            .join("reenc_seg_%03d.ts")
+                            .to_string_lossy()
+                            .into_owned(),
+                        outdir.join("reenc.m3u8").to_string_lossy().into_owned(),
+                    ]);
+                }
+                "reenc-clean-hls" => {
+                    // Start the encode at the first source keyframe so
+                    // the output is clean from its first frame. The
+                    // keyframe timestamp comes from packet flags
+                    // (sync samples), not decode. Lenient flags stay
+                    // on: open-GOP frames after the IDR can still
+                    // reference the previous GOP.
+                    a.insert(3, s("-ss"));
+                    a.insert(4, format!("{first_kf:.3}"));
+                    a.insert(5, s("-err_detect"));
+                    a.insert(6, s("ignore_err"));
+                    a.insert(7, s("-ec"));
+                    a.insert(8, s("guess_mvs+deblock"));
+                    a.extend(maps.clone());
+                    a.extend([
+                        s("-c:v"),
+                        s("libx264"),
+                        s("-preset"),
+                        s("veryfast"),
+                        s("-crf"),
+                        s("23"),
+                        s("-g"),
+                        s("50"),
+                        s("-keyint_min"),
+                        s("50"),
+                        s("-sc_threshold"),
+                        s("0"),
+                        s("-pix_fmt"),
+                        s("yuv420p"),
+                    ]);
+                    if has_audio {
+                        a.extend([s("-c:a"), s("aac"), s("-b:a"), s("128k")]);
+                    }
+                    a.extend([
+                        s("-f"),
+                        s("hls"),
+                        s("-hls_time"),
+                        s("2"),
+                        s("-hls_list_size"),
+                        s("0"),
+                        s("-hls_segment_filename"),
+                        outdir
+                            .join("reenc2_seg_%03d.ts")
+                            .to_string_lossy()
+                            .into_owned(),
+                        outdir.join("reenc2.m3u8").to_string_lossy().into_owned(),
+                    ]);
+                }
+                "remux-dash" => {
+                    a.extend(maps.clone());
+                    a.extend([s("-c"), s("copy"), s("-output_ts_offset"), offset.clone()]);
+                    a.extend([
+                        s("-f"),
+                        s("dash"),
+                        s("-seg_duration"),
+                        s("2"),
+                        s("-use_template"),
+                        s("1"),
+                        s("-use_timeline"),
+                        s("1"),
+                        s("-init_seg_name"),
+                        s("remuxdash_init.mp4"),
+                        s("-media_seg_name"),
+                        s("remuxdash_$Number$.m4s"),
+                        outdir.join("remuxdash.mpd").to_string_lossy().into_owned(),
+                    ]);
+                }
+                _ => unreachable!(),
+            }
+            a
+        };
+
+        for job in ["remux-hls", "reenc-hls", "reenc-clean-hls", "remux-dash"] {
+            if job == "reenc-clean-hls" && first_kf < 0.0 {
+                println!("{job}: SKIPPED (no keyframe found in source window)");
+                continue;
+            }
+            let args = args_for(job);
+            // remux-dash uses relative segment names: run it with the
+            // output dir as cwd so its segments land next to the MPD.
+            let dir = if job == "remux-dash" {
+                Some(outdir.as_path())
+            } else {
+                None
+            };
+            let (ok, wall, avg, max, tail) = run_ffmpeg(&args, dir);
+            println!("{job}: ok={ok} wall={wall:.1}s avg_cpu={avg:.0}% max_cpu={max:.0}%");
+            if !ok {
+                println!("{job} stderr tail:\n{tail}");
+            }
+        }
+
+        // Output inventory + decode checks.
+        let count_matching = |prefix: &str, suffix: &str| -> usize {
+            std::fs::read_dir(&outdir)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| {
+                            let n = e.file_name().to_string_lossy().into_owned();
+                            n.starts_with(prefix) && n.ends_with(suffix)
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        println!(
+            "outputs: remux segs={} reenc segs={} reenc2 segs={} dash segs={}",
+            count_matching("remux_seg_", ".ts"),
+            count_matching("reenc_seg_", ".ts"),
+            count_matching("reenc2_seg_", ".ts"),
+            count_matching("remuxdash_", ".m4s")
+        );
+        for (name, m3u8) in [
+            ("remux", outdir.join("remux.m3u8")),
+            ("reenc", outdir.join("reenc.m3u8")),
+            ("reenc2", outdir.join("reenc2.m3u8")),
+        ] {
+            if m3u8.exists() {
+                let frames = ffprobe_count(&m3u8).and_then(|v| frames_and_codec(&v).0);
+                println!("{name}.m3u8 decode frames={frames:?}");
+            } else {
+                println!("{name}.m3u8 MISSING");
+            }
+        }
+        let first_ts = |prefix: &str| -> Option<std::path::PathBuf> {
+            std::fs::read_dir(&outdir)
+                .ok()?
+                .filter_map(|e| e.ok())
+                .find_map(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if n.starts_with(prefix) && n.ends_with(".ts") {
+                        Some(e.path())
+                    } else {
+                        None
+                    }
+                })
+        };
+        for (name, prefix) in [
+            ("remux", "remux_seg_"),
+            ("reenc", "reenc_seg_"),
+            ("reenc2", "reenc2_seg_"),
+        ] {
+            if let Some(p) = first_ts(prefix) {
+                let (fk, tk) = keyframe_info(&p).unwrap_or((-1.0, 0));
+                let (tot, _) = ffprobe_frame_kinds(&p).unwrap_or((0, 0));
+                println!("{name} first seg: frames={tot} keyframes={tk} first_kf_at={fk:.2}s");
+            }
+        }
+
+        // --- Playback in headless Electron (needs $REPACK_PORT server) ---
+        let electron = find_electron();
+        let port = std::env::var("REPACK_PORT").ok();
+        if electron.is_none() || port.is_none() {
+            println!(
+                "PLAYBACK SKIPPED: electron_found={} REPACK_PORT={port:?} (extract Electron to scratch-probe/electron/ + app to scratch-probe/electron-app/, start a loopback server on scratch-probe/repack/ and set REPACK_PORT to enable)",
+                electron.is_some()
+            );
+        } else {
+            let (electron, electron_app) = electron.unwrap();
+            let port = port.unwrap();
+            println!("electron: {electron} app: {electron_app}");
+            let vendor = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("src")
+                .join("vendor");
+            let _ = std::fs::copy(vendor.join("hls.min.js"), outdir.join("hls.min.js"));
+            let _ = std::fs::copy(
+                vendor.join("dash.all.min.js"),
+                outdir.join("dash.all.min.js"),
+            );
+            std::fs::write(outdir.join("hls-test.html"), HLS_PAGE).expect("write hls page");
+            std::fs::write(outdir.join("dash-test.html"), DASH_PAGE).expect("write dash page");
+            let base = format!("http://127.0.0.1:{port}");
+            let mut jobs: Vec<(&str, &str, &str, Option<&str>)> = vec![
+                ("remux-hls", "hls-test.html", "remux.m3u8", Some("remux")),
+                ("reenc-hls", "hls-test.html", "reenc.m3u8", Some("reenc")),
+            ];
+            if outdir.join("reenc2.m3u8").exists() {
+                jobs.push(("reenc2-hls", "hls-test.html", "reenc2.m3u8", Some("reenc2")));
+            }
+            jobs.push((
+                "remux-dash",
+                "dash-test.html",
+                "remuxdash.mpd",
+                Some("remuxdash"),
+            ));
+            for (idx, (name, page, src, shot_prefix)) in jobs.iter().enumerate() {
+                let url = format!("{base}/{page}?src={src}");
+                println!("--- PLAY {name} ---");
+                let (shot_a, shot_b) = match shot_prefix {
+                    Some(prefix) => (
+                        Some(outdir.join(format!("{prefix}_shot_a.png"))),
+                        Some(outdir.join(format!("{prefix}_shot_b.png"))),
+                    ),
+                    None => (None, None),
+                };
+                match electron_run(
+                    &electron,
+                    &electron_app,
+                    &url,
+                    &format!("/tmp/krira-repack-electron/play-{idx}"),
+                    shot_a.as_deref(),
+                    shot_b.as_deref(),
+                ) {
+                    Some(log) => {
+                        for line in log.lines() {
+                            println!("  {name} {line}");
+                        }
+                    }
+                    None => println!("  {name}: electron run failed (no page log)"),
+                }
+                if let (Some(a), Some(b)) = (&shot_a, &shot_b) {
+                    let sz =
+                        |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    println!("  {name} screenshots: a_bytes={} b_bytes={}", sz(a), sz(b));
+                }
+            }
+
+            // --- LIVE phase: continuous transcode of the live MPD ---
+            // Round-1 finding: the proxy's rewritten MPD is not valid
+            // XML — template URLs carry raw `&` (`?token=…&n=$Number$…`)
+            // and ffmpeg's XML parser rejects the manifest outright
+            // ("missing root node"). Workaround inside this probe only:
+            // fetch the MPD, escape bare `&` to `&amp;`, serve the
+            // fixed snapshot from the loopback server and point ffmpeg
+            // at that. Segment URLs still go through the proxy, so the
+            // upstream URL never leaves Rust memory.
+            let live_dir = outdir.join("live");
+            let _ = std::fs::create_dir_all(&live_dir);
+            let live_m3u8 = live_dir.join("live.m3u8");
+            let fixed_mpd = live_dir.join("fixed.mpd");
+            let mut live_input: Option<String> = None;
+            if let Ok((200, mpd_bytes)) = proxy_get(&ctx.pclient, &proxy_url, None).await {
+                let raw = String::from_utf8_lossy(&mpd_bytes).into_owned();
+                // Escape bare & (not already part of an entity).
+                let mut fixed = String::with_capacity(raw.len() + 64);
+                let mut rest = raw.as_str();
+                while let Some(idx) = rest.find('&') {
+                    fixed.push_str(&rest[..idx]);
+                    let after = &rest[idx + 1..];
+                    let is_entity = after.starts_with("amp;")
+                        || after.starts_with("lt;")
+                        || after.starts_with("gt;")
+                        || after.starts_with("quot;")
+                        || after.starts_with("apos;")
+                        || (after.starts_with('#')
+                            && after[1..]
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .count()
+                                > 0
+                            && after[1..].chars().find(|c| !c.is_ascii_digit()) == Some(';'));
+                    fixed.push_str(if is_entity { "&" } else { "&amp;" });
+                    rest = after;
+                }
+                fixed.push_str(rest);
+                if std::fs::write(&fixed_mpd, &fixed).is_ok() {
+                    println!("LIVE: fixed MPD snapshot written (raw & escaped)");
+                    live_input = Some(format!("{base}/live/fixed.mpd"));
+                }
+            }
+            let Some(live_input) = live_input else {
+                println!("LIVE SKIPPED: could not fetch/fix the MPD snapshot");
+                // Fall through to cleanup below.
+                for p in seg_paths.iter().chain(aseg_paths.iter()) {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = &init_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = &ainit_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = std::fs::remove_file(&combined_v);
+                let _ = std::fs::remove_file(&combined_a);
+                println!("REPACK done: outputs in {}", outdir.display());
+                return;
+            };
+            let live_log_file =
+                std::fs::File::create(live_dir.join("ffmpeg.log")).expect("live log file");
+            let t_live = Instant::now();
+            let mut live_child = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-v",
+                    "info",
+                    "-err_detect",
+                    "ignore_err",
+                    "-ec",
+                    "guess_mvs+deblock",
+                    "-i",
+                    &live_input,
+                    "-map",
+                    "0:v:0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "23",
+                    "-g",
+                    "50",
+                    "-keyint_min",
+                    "50",
+                    "-sc_threshold",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "hls",
+                    "-hls_time",
+                    "2",
+                    "-hls_list_size",
+                    "6",
+                    "-hls_flags",
+                    "delete_segments+append_list",
+                    "-hls_segment_filename",
+                    &live_dir.join("live_seg_%03d.ts").to_string_lossy(),
+                    &live_m3u8.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::from(live_log_file))
+                .spawn()
+                .expect("live ffmpeg spawns");
+            let (stop, sampler_h) = start_sampler(live_child.id());
+            let mut first_segs: Option<f64> = None;
+            for _ in 0..75 {
+                if let Ok(pl) = std::fs::read_to_string(&live_m3u8) {
+                    if pl.matches("#EXTINF").count() >= 3 {
+                        first_segs = Some(t_live.elapsed().as_secs_f64());
+                        break;
+                    }
+                }
+                if let Ok(Some(_)) = live_child.try_wait() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            println!(
+                "LIVE transcode: first 3 segments after {} (ffmpeg exited early: {})",
+                first_segs
+                    .map(|s| format!("{s:.1}s"))
+                    .unwrap_or_else(|| "NEVER".to_string()),
+                matches!(live_child.try_wait(), Ok(Some(_)))
+            );
+            if first_segs.is_some() {
+                let live_url = format!("{base}/hls-test.html?src=live/live.m3u8");
+                println!("--- PLAY live-hls ---");
+                let a = outdir.join("live_shot_a.png");
+                let b = outdir.join("live_shot_b.png");
+                match electron_run(
+                    &electron,
+                    &electron_app,
+                    &live_url,
+                    "/tmp/krira-repack-electron/live",
+                    Some(&a),
+                    Some(&b),
+                ) {
+                    Some(log) => {
+                        for line in log.lines() {
+                            println!("  live {line}");
+                        }
+                    }
+                    None => println!("  live: electron run failed (no page log)"),
+                }
+                let sz = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                println!("  live screenshots: a_bytes={} b_bytes={}", sz(&a), sz(&b));
+            }
+            let _ = live_child.kill();
+            let _ = live_child.wait();
+            let (avg, max) = finish_sampler(stop, sampler_h);
+            println!(
+                "LIVE transcode: wall={:.1}s avg_cpu={avg:.0}% max_cpu={max:.0}%",
+                t_live.elapsed().as_secs_f64()
+            );
+            if let Ok(log) = std::fs::read_to_string(live_dir.join("ffmpeg.log")) {
+                let tail: Vec<&str> = log.lines().rev().take(6).collect();
+                println!(
+                    "LIVE ffmpeg stderr tail:\n{}",
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                );
+            }
+        }
+
+        // Clean up raw media: segments + combined inputs. The
+        // re-packaged HLS/DASH outputs stay for the playback harness.
+        for p in seg_paths.iter().chain(aseg_paths.iter()) {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = &init_path {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = &ainit_path {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_file(&combined_v);
+        let _ = std::fs::remove_file(&combined_a);
+        println!("REPACK done: outputs in {}", outdir.display());
     }
 }

@@ -40,7 +40,18 @@
     check: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 12.5 5 5 10-11"/></svg>',
   };
 
-  const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+  // 16 raw bytes, hex-encoded, as unpadded base64url — the JWK form
+  // dash.js wants for ClearKey kid -> key pairs.
+  function hexToB64url(hex) {
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+    let bin = '';
+    bytes.forEach((b) => { bin += String.fromCharCode(b); });
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  const ERR_TITLE_DEFAULT = 'This stream could not be played';
+  const ERR_BODY_DEFAULT = 'The stream may be offline right now. Try another stream, or pick a different match or channel.';
   const IDLE_MS = 1800;
   const PREFS_KEY = 'krira.player.prefs';
 
@@ -71,7 +82,7 @@
     title: $('p-title'), sub: $('p-sub'), liveBadge: $('p-live'),
     spinner: $('p-spinner'), toastEl: $('p-toast'),
     flashL: $('p-flash-l'), flashR: $('p-flash-r'),
-    error: $('playerError'), btnRetry: $('btnRetry'), btnBackToList: $('btnBackToList'),
+    error: $('playerError'), errTitle: $('errTitle'), errBody: $('errBody'), btnRetry: $('btnRetry'), btnBackToList: $('btnBackToList'),
     back: $('p-back'), playBtn: $('p-play'), back10: $('p-back10'), fwd10: $('p-fwd10'),
     muteBtn: $('p-mute'), vol: $('p-vol'),
     audioBtn: $('p-audio'), settingsBtn: $('p-settings'), fullBtn: $('p-full'),
@@ -202,8 +213,17 @@
   /* ------------------------------ loading ------------------------------ */
 
   P._showError = function () {
+    P._showErrorWith(ERR_TITLE_DEFAULT, ERR_BODY_DEFAULT);
+  };
+
+  // Error overlay with a specific title/body (DRM states, EME
+  // missing). The generic _showError restores the default text, so a
+  // stale specific message never survives a later generic failure.
+  P._showErrorWith = function (title, body) {
     if (els.root.hidden) return; // closed already — nothing to report on
     els.spinner.classList.remove('on');
+    if (els.errTitle) els.errTitle.textContent = title;
+    if (els.errBody) els.errBody.textContent = body;
     els.error.classList.remove('hidden');
   };
 
@@ -263,8 +283,10 @@
     if (!url) { P._showError(); return; }
     // The backend sniffs the resolved URL's kind: live events are
     // DASH, channels HLS, highlights MP4. Each gets its own engine.
+    // `resolved.drm` (when present) is the ClearKey material parsed
+    // out of the stream URL — per-stream, memory only, never logged.
     const kind = (resolved.kind || '').toLowerCase();
-    if (kind === 'dash') P._attachDash(url, gen);
+    if (kind === 'dash') P._attachDash(url, gen, resolved.drm);
     else if (kind === 'mp4') P._attachMp4(url, gen);
     else P._attachHls(url, gen);
   };
@@ -307,7 +329,15 @@
   // DASH via dash.js (vendored src/vendor/dash.all.min.js). Live events
   // resolve to DASH MPDs; the proxy rewrites the manifest so every
   // segment goes through the loopback token URLs, exactly like HLS.
-  P._attachDash = function (url, gen) {
+  // DRM: `drm` is the resolve result's key material. For clearkey the
+  // kid:key pairs are handed to dash.js as protection data
+  // (org.w3.clearkey, hex -> base64url) so EME acquires the license
+  // locally with no network license request; the proxy also injects a
+  // ClearKey ContentProtection element into the MPD, or dash.js would
+  // never offer ClearKey as a candidate (the streams advertise
+  // Widevine + PlayReady only). Any other scheme has no CDM in this
+  // build and is reported as such — no license flow is attempted.
+  P._attachDash = function (url, gen, drm) {
     const v = els.video;
     P.levels = null;
     P._renderMenu();
@@ -315,8 +345,50 @@
       P._showError();
       return;
     }
+    const drmScheme = drm && drm.scheme ? String(drm.scheme).toLowerCase() : '';
+    let clearkeys = null;
+    if (drmScheme && drmScheme !== 'clearkey') {
+      const name = drmScheme === 'widevine' ? 'Widevine' : drmScheme;
+      P._showErrorWith(
+        'This stream needs ' + name + ' DRM',
+        'This build has no ' + name + ' CDM, so the protected stream cannot be played here. Try another stream.'
+      );
+      return;
+    }
+    if (drmScheme === 'clearkey') {
+      clearkeys = {};
+      let haveKeys = false;
+      (drm.keys || []).forEach((pair) => {
+        if (pair && /^[0-9a-fA-F]{32}$/.test(pair.kid || '') && /^[0-9a-fA-F]{32}$/.test(pair.key || '')) {
+          clearkeys[hexToB64url(pair.kid)] = hexToB64url(pair.key);
+          haveKeys = true;
+        }
+      });
+      if (!haveKeys) {
+        P._showErrorWith(
+          'Protected stream, no keys',
+          'The stream is ClearKey-protected but no usable key arrived with it. Try another stream.'
+        );
+        return;
+      }
+      // EME is the gate: without requestMediaKeySystemAccess there is
+      // no key session at all (WebKitGTK builds without EME hit this).
+      if (typeof navigator.requestMediaKeySystemAccess !== 'function') {
+        P._showErrorWith(
+          'Protected playback is unavailable here',
+          'This browser has no Encrypted Media Extensions (EME) support, so the ClearKey-protected stream cannot be decrypted.'
+        );
+        return;
+      }
+    }
     const player = dashjs.MediaPlayer().create();
     P.dash = player;
+    if (clearkeys) {
+      // priority 0 puts ClearKey first in dash.js's key-system order:
+      // without it the player would try Widevine (no CDM, no license
+      // server) before ever reaching the local keys.
+      player.setProtectionData({ 'org.w3.clearkey': { clearkeys: clearkeys, priority: 0 } });
+    }
     player.initialize(v, url, false);
     player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
       if (gen !== P._gen) return;
@@ -328,6 +400,17 @@
       v.play().catch(() => P._autoplayBlocked());
     });
     player.on(dashjs.MediaPlayer.events.QUALITY_CHANGE_RENDERED, () => P._paintQuality());
+    if (dashjs.MediaPlayer.events.KEY_SYSTEM_SELECTED) {
+      player.on(dashjs.MediaPlayer.events.KEY_SYSTEM_SELECTED, (e) => {
+        if (e && e.error) {
+          const detail = (e.error && (e.error.message || e.error.code)) || e.error;
+          P._showErrorWith(
+            'Protected playback failed',
+            'The browser refused the key system' + (detail ? ': ' + detail : '') + '. Try another stream.'
+          );
+        }
+      });
+    }
     player.on(dashjs.MediaPlayer.events.ERROR, (e) => {
       // dash.js recovers from most errors itself; the 20 s stall timer
       // is the backstop that surfaces a dead stream.

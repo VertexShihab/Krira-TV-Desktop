@@ -120,7 +120,7 @@
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.1.0</span></p>
+          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.1.1</span></p>
           <p class="muted">Desktop port of the Krira TV Android app. Live events, channels, highlights and scores, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
@@ -165,8 +165,8 @@
     <div class="p-flash right" id="p-flash-r"></div>
 
     <div id="playerError" class="player-overlay error hidden">
-      <div class="err-title">This stream could not be played</div>
-      <div class="err-body">The stream may be offline right now. Try another stream, or pick a different match or channel.</div>
+      <div class="err-title" id="errTitle">This stream could not be played</div>
+      <div class="err-body" id="errBody">The stream may be offline right now. Try another stream, or pick a different match or channel.</div>
       <div class="err-actions">
         <button id="btnRetry" class="btn primary" type="button">Retry this stream</button>
         <button id="btnBackToList" class="btn" type="button">Back</button>

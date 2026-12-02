@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::resolve::DrmInfo;
+
 /// Stream kind, sniffed from the resolved URL (`resolve.rs`) and used
 /// by the frontend to pick hls.js / dash.js / a plain `<video>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,11 +50,16 @@ impl StreamKind {
 
 /// One playback session: the resolved manifest / media URL plus the
 /// headers the resolve step said to send (e.g. from iptv resolve).
+/// `drm` is the ClearKey material parsed out of the resolved URL
+/// (memory only, never logged): when present, the proxy injects a
+/// ClearKey `ContentProtection` element into the served MPD so dash.js
+/// selects the ClearKey key system for the locally supplied keys.
 #[derive(Debug, Clone)]
 pub struct Session {
     pub upstream: String,
     pub headers: HashMap<String, String>,
     pub kind: StreamKind,
+    pub drm: Option<DrmInfo>,
 }
 
 /// One sub-resource inside a playlist / manifest: a concrete URL or a
@@ -112,12 +119,16 @@ pub fn proxy_base(state: &ProxyState) -> String {
 
 /// Register a resolved URL as a new playback session. Returns
 /// `(proxy_url, token)`; the proxy URL is loopback-only and contains
-/// no part of the upstream URL.
+/// no part of the upstream URL. `drm` is the key material parsed out
+/// of the resolved URL (memory only); it is kept on the session so the
+/// MPD served for it can advertise ClearKey (see
+/// `inject_clearkey_protection`).
 pub fn register_session(
     state: &ProxyState,
     upstream: String,
     headers: HashMap<String, String>,
     kind: StreamKind,
+    drm: Option<DrmInfo>,
 ) -> (String, String) {
     let token = random_token();
     let mut sessions = state.sessions.lock().unwrap();
@@ -128,6 +139,7 @@ pub fn register_session(
             upstream,
             headers,
             kind,
+            drm,
         },
     );
     order.push_back(token.clone());
@@ -424,6 +436,59 @@ fn rewrite_attributes(
     out
 }
 
+/// ClearKey `ContentProtection` element (EME ClearKey system ID
+/// `e2719d58-a985-b3c9-781a-b030af78d30e`) injected into encrypted
+/// AdaptationSets. dash.js only offers a key system as a candidate
+/// when the manifest advertises its schemeIdUri — these streams
+/// advertise Widevine + PlayReady but the keys are ClearKey, so the
+/// MPD as served must advertise ClearKey too, or dash.js would try
+/// Widevine (no CDM, no license server) and never reach the locally
+/// supplied keys. The Widevine/PlayReady elements are kept: with
+/// protection data present, dash.js tries the ClearKey candidate
+/// first (and the non-standard PlayReady UUID never matches dash.js's
+/// PlayReady system anyway).
+const CLEARKEY_CONTENT_PROTECTION: &str =
+    "<ContentProtection schemeIdUri=\"urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e\"/>";
+
+/// Insert a ClearKey `ContentProtection` element into every
+/// `<AdaptationSet>` block that already contains a `ContentProtection`
+/// element (i.e. every encrypted set, video and audio). Sets without
+/// one are clear and left alone, and a set that already advertises
+/// ClearKey is left alone (idempotent). Single left-to-right scan,
+/// like `rewrite_mpd`'s BaseURL pass.
+pub fn inject_clearkey_protection(mpd: &str) -> String {
+    let mut scanned = String::with_capacity(mpd.len() + 256);
+    let mut rest = mpd;
+    while let Some(start) = rest.find("<AdaptationSet") {
+        let Some(tag_end) = rest[start..].find('>') else {
+            break;
+        };
+        let tag = &rest[start..start + tag_end];
+        let self_closing = tag.trim_end().ends_with('/');
+        let content_start = start + tag_end + 1;
+        if self_closing {
+            scanned.push_str(&rest[..content_start]);
+            rest = &rest[content_start..];
+            continue;
+        }
+        let Some(close_rel) = rest[content_start..].find("</AdaptationSet>") else {
+            break;
+        };
+        let content_end = content_start + close_rel;
+        let block = &rest[content_start..content_end];
+        let needs_it = block.contains("<ContentProtection")
+            && !block.contains("e2719d58-a985-b3c9-781a-b030af78d30e")
+            && !block.contains("1077efec-c0b2-4d02-acee-3c1e52e2fb4b");
+        scanned.push_str(&rest[..content_start]);
+        if needs_it {
+            scanned.push_str(CLEARKEY_CONTENT_PROTECTION);
+        }
+        rest = &rest[content_start..];
+    }
+    scanned.push_str(rest);
+    scanned
+}
+
 // ---------------------------------------------------------------------------
 // Loopback proxy server
 // ---------------------------------------------------------------------------
@@ -524,6 +589,13 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
     };
     let Some(target) = target else {
         return respond(&mut stream, 404, "text/plain", b"unknown token").await;
+    };
+    // The session's DRM material (looked up by master token, so
+    // variant manifests fetched as sub-resources get it too): it
+    // decides whether the served MPD advertises ClearKey.
+    let drm = {
+        let sessions = state.sessions.lock().unwrap();
+        sessions.get(&target.master).and_then(|s| s.drm.clone())
     };
 
     let mut req = state.client.get(&target.upstream);
@@ -645,12 +717,20 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
                 }
                 url
             };
-            let rewritten = rewrite_mpd(
+            let mut rewritten = rewrite_mpd(
                 &text,
                 &target.upstream,
                 &mut proxy_url_for,
                 &mut proxy_url_for_template,
             );
+            // ClearKey session: advertise the ClearKey key system in
+            // the manifest, or dash.js never offers it as a candidate
+            // (the streams advertise Widevine + PlayReady only).
+            if let Some(d) = &drm {
+                if d.scheme == "clearkey" && !d.keys.is_empty() {
+                    rewritten = inject_clearkey_protection(&rewritten);
+                }
+            }
             return respond(
                 &mut stream,
                 200,
@@ -870,6 +950,42 @@ mod tests {
     }
 
     #[test]
+    fn clearkey_protection_injection_targets_encrypted_sets_only() {
+        let mpd = r#"<?xml version="1.0"?><MPD><Period>
+<AdaptationSet mimeType="video/mp4"><ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/><ContentProtection schemeIdUri="urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95" value="MSPR 2.0"/><Representation id="v1"/></AdaptationSet>
+<AdaptationSet mimeType="audio/mp4"><ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/><Representation id="a1"/></AdaptationSet>
+<AdaptationSet mimeType="text/vtt"><Representation id="t1"/></AdaptationSet>
+</Period></MPD>"#;
+        let out = inject_clearkey_protection(mpd);
+        // Both encrypted sets gain exactly one ClearKey element, right
+        // after their opening tag; the clear text set is untouched.
+        assert_eq!(
+            out.matches("e2719d58-a985-b3c9-781a-b030af78d30e").count(),
+            2,
+            "{out}"
+        );
+        assert!(
+            out.contains("<AdaptationSet mimeType=\"video/mp4\"><ContentProtection schemeIdUri=\"urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e\"/>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("<AdaptationSet mimeType=\"audio/mp4\"><ContentProtection schemeIdUri=\"urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e\"/>"),
+            "{out}"
+        );
+        // The Widevine / PlayReady elements survive untouched.
+        assert!(
+            out.contains("urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"),
+            "{out}"
+        );
+        assert!(out.contains("e65be0885f95"), "{out}");
+        // Idempotent: a second pass changes nothing.
+        assert_eq!(inject_clearkey_protection(&out), out);
+        // A manifest with no ContentProtection at all is unchanged.
+        let clear = "<MPD><Period><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"v1\"/></AdaptationSet></Period></MPD>";
+        assert_eq!(inject_clearkey_protection(clear), clear);
+    }
+
+    #[test]
     fn template_substitution_uses_query_params() {
         let mut params = HashMap::new();
         params.insert("n".to_string(), "123".to_string());
@@ -910,8 +1026,13 @@ mod tests {
     fn registered_sessions_never_leak_the_upstream_url() {
         let state = ProxyState::new();
         let upstream = "https://secret-cdn.example/private/stream.m3u8?auth=XYZ".to_string();
-        let (proxy_url, token) =
-            register_session(&state, upstream.clone(), HashMap::new(), StreamKind::Hls);
+        let (proxy_url, token) = register_session(
+            &state,
+            upstream.clone(),
+            HashMap::new(),
+            StreamKind::Hls,
+            None,
+        );
         assert!(proxy_url.starts_with("http://127.0.0.1:"));
         assert!(proxy_url.contains(&format!("token={token}")));
         assert!(!proxy_url.contains("secret-cdn.example"), "{proxy_url}");
@@ -942,6 +1063,7 @@ mod tests {
                 format!("https://example.invalid/{i}.m3u8"),
                 HashMap::new(),
                 StreamKind::Hls,
+                None,
             );
             let _ = url;
             if i == 0 {
@@ -995,6 +1117,7 @@ mod tests {
             format!("http://127.0.0.1:{upstream_port}/master.m3u8"),
             HashMap::new(),
             StreamKind::Hls,
+            None,
         );
         assert!(
             proxy_url.starts_with(&format!("http://127.0.0.1:{port}/hls?token=")),
