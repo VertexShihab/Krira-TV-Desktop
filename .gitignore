@@ -1,0 +1,13 @@
+# Build output — must never be pushed (project dir is ~4.6 GB mostly target/)
+src-tauri/target/
+target/
+
+# Dependencies
+node_modules/
+
+# OS / editor artefacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

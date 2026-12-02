@@ -1,0 +1,38 @@
+[package]
+name = "krira-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Krira TV for Windows/Linux — Tauri v2 port of the Krira TV Android app (v6.4.3). Live events, channels, highlights and scores, HLS playback through a loopback proxy."
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# system-proxy: honour HTTP(S)_PROXY / NO_PROXY from the environment —
+# without it requests fail on networks that require an egress proxy
+# (this VM routes through one; a plain Windows PC has no proxy set, so
+# this is a no-op there). rustls-tls-native-roots: trust the OS cert
+# store (and SSL_CERT_FILE), so a MITM egress CA is trusted here while
+# normal public CAs are trusted on the user's PC.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+url = "2"
+# Crypto for the feed/token envelope (AES-256-CBC + SHA-256, AES-GCM for
+# the k.php dynamic keys) and HMAC-SHA-256 signing of resolve requests.
+aes = "0.8"
+aes-gcm = "0.10"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

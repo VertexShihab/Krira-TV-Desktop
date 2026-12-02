@@ -1,0 +1,2164 @@
+//! Krira TV data layer: encrypted CDN feeds + disk cache + commands.
+//!
+//! Data sources (verified live 2026-12-02):
+//!
+//! * Feeds live on a jsDelivr GitHub CDN under two repos (primary, then
+//!   mirror on failure). Each file is raw base64 text (the `{"data": ...}`
+//!   envelope form is also accepted): base64-decode, then AES-256-CBC
+//!   with key = SHA-256 of the feed key, IV = the first 16 bytes of the
+//!   decoded blob, the rest is PKCS7 ciphertext. The decrypted body is
+//!   JSON. The same construction decrypts the live scores endpoint on
+//!   the API host.
+//! * `001_config.json` carries the runtime config nested under
+//!   `config`: `api_base_url`, `api_backup_url`, `tv_link_url`,
+//!   `use_v2_keys`, `enc_dynamic_part` / `enc_dynamic_parts`,
+//!   `secure_live_base`, `primary_origin`, `backup_edge`.
+//!
+//! The disk cache stores **decrypted JSON only, never a resolved stream
+//! URL** (stream URLs only ever exist in Rust memory, inside the proxy
+//! sessions in `hls.rs`). Cached entries are trusted for one hour.
+//!
+//! Live facts worth knowing (2026-12-03, Step 0): the primary repo's
+//! `live.json` currently lists live events whose stream tokens are all
+//! empty, while the mirror repo's `live.json` carries non-empty tokens
+//! for every live stream — but only when fetched from a host serving
+//! the current commit: `cdn.jsdelivr.net` served a mirror copy ~3 h
+//! stale while `fastly.jsdelivr.net` and `raw.githubusercontent.com`
+//! served the current one. Feeds are therefore fetched from every CDN
+//! host with the newest copy winning (`fetch_feed_freshest`), and the
+//! primary + mirror feeds are merged (`merge_live_feeds` /
+//! `merge_channels_feeds`) so the list and the resolver agree on
+//! which streams have tokens.
+
+use aes::Aes256;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::State;
+
+/// Feed key (native `getFeedKey`). Rust-source constant only.
+pub const FEED_KEY: &[u8] = b"Mb0nSp0rts_F33d!K3y@2026";
+/// App key sent to the backend (`app_key=001`).
+pub const APP_KEY: &str = "001";
+/// jsDelivr GitHub CDN base. Feed URLs are `{CDN_BASE}<repo>@main<path>`.
+pub const CDN_BASE: &str = "https://cdn.jsdelivr.net/gh/";
+/// Primary feed repo (the app's `data_repo`).
+pub const FEED_PRIMARY_REPO: &str = "ayanjuwel/love_my_bou";
+/// Mirror feed repo (the app's `config_mirror_org`).
+pub const FEED_MIRROR_REPO: &str = "timehelp101/suuuuuuuui";
+/// API hosts used only when the CDN config cannot be fetched at all.
+pub const FALLBACK_API_BASE: &str = "https://messiout.top/";
+pub const FALLBACK_API_BACKUP: &str = "https://socmyenjoy.com/";
+/// Browser user agent used for feed / API / tv_link requests. The tv_link
+/// host Cloudflare-blocks non-browser agents (HTTP 403 code 1010).
+pub const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+/// How long a cached feed is trusted before a refetch (seconds).
+pub const CACHE_TTL_SECS: u64 = 3600;
+
+const CONFIG_CACHE_FILE: &str = "config_cache.json";
+const LIVE_CACHE_FILE: &str = "live_cache.json";
+const LIVE_MIRROR_CACHE_FILE: &str = "live_mirror_cache.json";
+const CHANNELS_CACHE_FILE: &str = "channels_cache.json";
+const CHANNELS_MIRROR_CACHE_FILE: &str = "channels_mirror_cache.json";
+const HIGHLIGHTS_CACHE_FILE: &str = "highlights_cache.json";
+const SCORES_CACHE_FILE: &str = "scores_cache.json";
+
+/// One HTTP client shared by feeds + resolve (30 s timeout, system proxy).
+pub struct ApiClient {
+    pub client: reqwest::Client,
+}
+
+impl ApiClient {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent(CHROME_UA)
+            .build()
+            .expect("reqwest client builds");
+        Self { client }
+    }
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Feed decryption (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Decrypt one feed body into JSON.
+///
+/// The body is raw base64 text; a `{"data": "<base64>"}` envelope is
+/// also accepted. Construction: base64-decode, key = SHA-256 of the feed
+/// key, IV = first 16 bytes of the decoded blob, the rest is AES-256-CBC
+/// / PKCS7 ciphertext. Errors name the failed step and never include any
+/// part of the body.
+pub fn decrypt_feed(body: &str) -> Result<serde_json::Value, String> {
+    let blob_b64 = match serde_json::from_str::<serde_json::Value>(body.trim()) {
+        Ok(v) => match v.get("data").and_then(|d| d.as_str()) {
+            Some(d) => d.to_string(),
+            None => body.trim().to_string(),
+        },
+        Err(_) => body.trim().to_string(),
+    };
+    let raw = B64
+        .decode(blob_b64.as_bytes())
+        .map_err(|e| format!("feed base64 decode failed: {e}"))?;
+    if raw.len() <= 16 {
+        return Err("feed blob too short (no IV + ciphertext)".to_string());
+    }
+    let key = Sha256::digest(FEED_KEY);
+    let (iv, ciphertext) = raw.split_at(16);
+    let decryptor = cbc::Decryptor::<Aes256>::new(key.as_slice().into(), iv.into());
+    let buf = ciphertext.to_vec();
+    let plain = decryptor
+        .decrypt_padded_vec_mut::<Pkcs7>(&buf)
+        .map_err(|e| format!("feed AES-CBC decrypt failed: {e}"))?;
+    let text = String::from_utf8(plain).map_err(|e| format!("feed plaintext is not UTF-8: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("feed plaintext is not JSON: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Runtime config (from the decrypted 001_config.json)
+// ---------------------------------------------------------------------------
+
+/// The runtime values the resolve chain needs, read from the decrypted
+/// `001_config.json` (`config` object). Defaults keep the app working
+/// when the config fetch fails.
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub api_base_url: String,
+    pub api_backup_url: String,
+    /// Comma-separated tv_link host URLs (may be empty).
+    pub tv_link_url: String,
+    pub use_v2_keys: bool,
+    pub enc_dynamic_part: String,
+    pub enc_dynamic_parts: Vec<String>,
+    pub secure_live_base: String,
+    pub primary_origin: String,
+    pub backup_edge: String,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            api_base_url: FALLBACK_API_BASE.to_string(),
+            api_backup_url: FALLBACK_API_BACKUP.to_string(),
+            tv_link_url: String::new(),
+            use_v2_keys: false,
+            enc_dynamic_part: String::new(),
+            enc_dynamic_parts: Vec::new(),
+            secure_live_base: String::new(),
+            primary_origin: String::new(),
+            backup_edge: String::new(),
+        }
+    }
+}
+
+fn cfg_str(cfg: &serde_json::Value, key: &str) -> String {
+    cfg.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn cfg_bool(cfg: &serde_json::Value, key: &str) -> bool {
+    match cfg.get(key) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s == "1" || s.eq_ignore_ascii_case("true"),
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    }
+}
+
+/// Parse the decrypted `001_config.json` value into a `RuntimeConfig`.
+/// The config object is nested under the top-level `config` key.
+pub fn parse_runtime_config(feed: &serde_json::Value) -> RuntimeConfig {
+    let mut out = RuntimeConfig::default();
+    let cfg = match feed.get("config") {
+        Some(c) => c,
+        None => return out,
+    };
+    let base = cfg_str(cfg, "api_base_url");
+    if !base.is_empty() {
+        out.api_base_url = base;
+    }
+    let backup = cfg_str(cfg, "api_backup_url");
+    if !backup.is_empty() {
+        out.api_backup_url = backup;
+    }
+    out.tv_link_url = cfg_str(cfg, "tv_link_url");
+    out.use_v2_keys = cfg_bool(cfg, "use_v2_keys");
+    out.enc_dynamic_part = cfg_str(cfg, "enc_dynamic_part");
+    // `enc_dynamic_parts` may be a comma-separated string or an array.
+    match cfg.get("enc_dynamic_parts") {
+        Some(serde_json::Value::String(s)) => {
+            out.enc_dynamic_parts = s
+                .split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+        }
+        Some(serde_json::Value::Array(a)) => {
+            out.enc_dynamic_parts = a
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|p| !p.is_empty())
+                .collect();
+        }
+        _ => {}
+    }
+    out.secure_live_base = cfg_str(cfg, "secure_live_base");
+    out.primary_origin = cfg_str(cfg, "primary_origin");
+    out.backup_edge = cfg_str(cfg, "backup_edge");
+    out
+}
+
+impl RuntimeConfig {
+    /// tv_link hosts, comma-split, https only, good URL first is handled
+    /// by the caller (see `resolve.rs`).
+    pub fn tv_link_hosts(&self) -> Vec<String> {
+        self.tv_link_url
+            .split(',')
+            .map(|u| u.trim().to_string())
+            .filter(|u| u.starts_with("https://"))
+            .collect()
+    }
+
+    /// Edge host for the iptv `/v1/iptv/resolve` attempt: the config's
+    /// `primary_origin` when set, else the API base.
+    pub fn edge_host(&self) -> String {
+        if !self.primary_origin.is_empty() {
+            self.primary_origin.trim_end_matches('/').to_string()
+        } else {
+            self.api_base_url.trim_end_matches('/').to_string()
+        }
+    }
+
+    /// VPS host for the signed iptv `/api/iptv_resolve.php` attempt.
+    pub fn vps_host(&self) -> String {
+        self.api_base_url.trim_end_matches('/').to_string()
+    }
+
+    /// All dynamic-part candidates for local token decryption, in dex
+    /// order: the list, then the single value.
+    pub fn dynamic_parts(&self) -> Vec<String> {
+        let mut parts = self.enc_dynamic_parts.clone();
+        if !self.enc_dynamic_part.is_empty() {
+            parts.push(self.enc_dynamic_part.clone());
+        }
+        parts
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache helpers
+// ---------------------------------------------------------------------------
+
+fn read_cache(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> {
+    let text = std::fs::read_to_string(cache_dir.join(file)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let fetched_at = value.get("fetched_at")?.as_u64()?;
+    let data = value.get("data")?.clone();
+    Some((data, fetched_at))
+}
+
+fn write_cache(cache_dir: &Path, file: &str, data: &serde_json::Value) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let envelope = serde_json::json!({"fetched_at": now_secs(), "data": data});
+    let _ = std::fs::write(
+        cache_dir.join(file),
+        serde_json::to_string(&envelope).unwrap_or_default(),
+    );
+}
+
+fn cache_is_fresh(fetched_at: u64) -> bool {
+    now_secs().saturating_sub(fetched_at) < CACHE_TTL_SECS
+}
+
+/// Fetch one feed file from the CDN (primary repo, mirror on failure),
+/// decrypt it, and return the JSON. `cache_file` is `None` for
+/// uncached fetches (scores via VPS).
+async fn fetch_feed(client: &reqwest::Client, path: &str) -> Result<serde_json::Value, String> {
+    let mut last_err = String::new();
+    for repo in [FEED_PRIMARY_REPO, FEED_MIRROR_REPO] {
+        match fetch_feed_from_repo(client, repo, path).await {
+            Ok(json) => return Ok(json),
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Fetch + decrypt one feed file from ONE repo (no fallback).
+async fn fetch_feed_from_repo(
+    client: &reqwest::Client,
+    repo: &str,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    let url = format!("{CDN_BASE}{repo}@main{path}");
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                return Err(format!("feed {path} HTTP {} from {repo}", resp.status()));
+            }
+            match resp.text().await {
+                Ok(body) => decrypt_feed(&body)
+                    .map_err(|e| format!("feed {path} decrypt failed ({repo}): {e}")),
+                Err(e) => Err(format!("feed {path} read failed ({repo}): {e}")),
+            }
+        }
+        Err(e) => Err(format!("feed {path} request failed ({repo}): {e}")),
+    }
+}
+
+/// CDN hosts that serve the same GitHub repo files. Step 0 (2026-12-03)
+/// proved jsDelivr's `cdn.jsdelivr.net` edge can serve a mirror copy
+/// ~3 h stale while `fastly.jsdelivr.net` and `raw.githubusercontent.com`
+/// serve the current commit — so freshness-critical feeds are fetched
+/// from every host and the newest copy wins (see
+/// `fetch_feed_freshest`). `statically.io` is not listed: it was
+/// unreachable from this VM.
+const CDN_HOSTS: [(&str, &str); 3] = [
+    ("fastly", "https://fastly.jsdelivr.net/gh/"),
+    ("raw", "https://raw.githubusercontent.com/"),
+    ("jsdelivr", "https://cdn.jsdelivr.net/gh/"),
+];
+
+/// Fetch + decrypt one feed file from ONE repo on ONE CDN host.
+async fn fetch_feed_from_repo_host(
+    client: &reqwest::Client,
+    host_name: &str,
+    repo: &str,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    let base = CDN_HOSTS
+        .iter()
+        .find(|(name, _)| *name == host_name)
+        .map(|(_, base)| *base)
+        .ok_or_else(|| format!("unknown CDN host {host_name}"))?;
+    // raw.githubusercontent uses `{repo}/main{path}`; the jsDelivr
+    // hosts use `{repo}@main{path}`.
+    let url = if host_name == "raw" {
+        format!("{base}{repo}/main{path}")
+    } else {
+        format!("{base}{repo}@main{path}")
+    };
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("feed {path} request failed ({repo} via {host_name}): {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "feed {path} HTTP {} from {repo} via {host_name}",
+            resp.status()
+        ));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("feed {path} read failed ({repo} via {host_name}): {e}"))?;
+    decrypt_feed(&body)
+        .map_err(|e| format!("feed {path} decrypt failed ({repo} via {host_name}): {e}"))
+}
+
+/// The feed's own timestamp, for freshness comparison. Feeds carry
+/// `server_time_utc` as `"YYYY-MM-DD HH:MM:SS"`, which compares
+/// correctly as a plain string; a missing timestamp sorts oldest.
+fn feed_server_time(feed: &serde_json::Value) -> &str {
+    feed.get("server_time_utc")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+/// Fetch one repo's feed file from every CDN host concurrently and
+/// return the newest copy by `server_time_utc` (first host wins ties).
+/// A host that fails or returns undecryptable data is ignored; all
+/// hosts failing is an error naming the last failure.
+async fn fetch_feed_freshest(
+    client: &reqwest::Client,
+    repo: &str,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    let (fastly, raw, jsdelivr) = tokio::join!(
+        fetch_feed_from_repo_host(client, "fastly", repo, path),
+        fetch_feed_from_repo_host(client, "raw", repo, path),
+        fetch_feed_from_repo_host(client, "jsdelivr", repo, path),
+    );
+    let mut best: Option<serde_json::Value> = None;
+    let mut last_err = String::new();
+    for r in [fastly, raw, jsdelivr] {
+        match r {
+            Ok(feed) => {
+                let newer = match &best {
+                    None => true,
+                    Some(b) => feed_server_time(&feed) > feed_server_time(b),
+                };
+                if newer {
+                    best = Some(feed);
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    best.ok_or_else(|| format!("all CDN hosts failed for {path} ({repo}): {last_err}"))
+}
+
+/// Live feed from the mirror repo only, uncached. Used by
+/// `resolve_stream` when the primary feed lists a live event's stream
+/// without a token: the primary repo's live tokens are currently all
+/// empty while the mirror's are populated (same events, same ids).
+pub async fn load_live_feed_mirror(client: &reqwest::Client) -> Result<serde_json::Value, String> {
+    fetch_feed_from_repo(client, FEED_MIRROR_REPO, "/live.json").await
+}
+
+/// Channels feed from the mirror repo only, uncached. Same reason as
+/// `load_live_feed_mirror`: the primary repo's channel tokens are
+/// currently empty while the mirror's are populated.
+pub async fn load_channels_feed_mirror(
+    client: &reqwest::Client,
+) -> Result<serde_json::Value, String> {
+    fetch_feed_from_repo(client, FEED_MIRROR_REPO, "/channels.json").await
+}
+
+/// Load a feed, using the 1-hour disk cache unless `force`.
+async fn load_feed(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    cache_file: &str,
+    path: &str,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    if !force {
+        if let Some((cached, fetched_at)) = read_cache(cache_dir, cache_file) {
+            if cache_is_fresh(fetched_at) {
+                return Ok(cached);
+            }
+        }
+    }
+    let json = fetch_feed(client, path).await?;
+    write_cache(cache_dir, cache_file, &json);
+    Ok(json)
+}
+
+pub async fn load_config_feed(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    load_feed(
+        client,
+        cache_dir,
+        CONFIG_CACHE_FILE,
+        "/001_config.json",
+        force,
+    )
+    .await
+}
+
+/// Primary-repo live feed, single-host fetch. Kept for the ignored
+/// `live_primary_token_check` test; production paths use the merged
+/// loader (`load_merged_live_feeds`).
+#[allow(dead_code)]
+pub async fn load_live_feed(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    load_feed(client, cache_dir, LIVE_CACHE_FILE, "/live.json", force).await
+}
+
+/// Load one repo's feed file, using the 1-hour disk cache unless
+/// `force`, fetching the newest copy across CDN hosts on a miss
+/// (see `fetch_feed_freshest`).
+async fn load_repo_feed_freshest(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    cache_file: &str,
+    repo: &str,
+    path: &str,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    if !force {
+        if let Some((cached, fetched_at)) = read_cache(cache_dir, cache_file) {
+            if cache_is_fresh(fetched_at) {
+                return Ok(cached);
+            }
+        }
+    }
+    let json = fetch_feed_freshest(client, repo, path).await?;
+    write_cache(cache_dir, cache_file, &json);
+    Ok(json)
+}
+
+pub async fn load_highlights_feed(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    load_feed(
+        client,
+        cache_dir,
+        HIGHLIGHTS_CACHE_FILE,
+        "/highlights.json",
+        force,
+    )
+    .await
+}
+
+/// Load the runtime config, falling back to defaults when the CDN config
+/// cannot be fetched (the two API hosts are then the hardcoded fallbacks).
+pub async fn load_runtime_config(client: &reqwest::Client, cache_dir: &Path) -> RuntimeConfig {
+    match load_config_feed(client, cache_dir, false).await {
+        Ok(feed) => parse_runtime_config(&feed),
+        Err(e) => {
+            eprintln!("[krira] config fetch failed, using defaults: {e}");
+            RuntimeConfig::default()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event model (the exact contract the frontend implements against)
+// ---------------------------------------------------------------------------
+
+fn id_str(v: Option<&serde_json::Value>) -> String {
+    match v {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn obj_str<'a>(v: Option<&'a serde_json::Value>, key: &str) -> &'a str {
+    v.and_then(|o| o.get(key))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamRef {
+    pub id: String,
+    pub name: String,
+    pub logo: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TournamentRef {
+    pub id: String,
+    pub name: String,
+    pub logo: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SportRef {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchTypeRef {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventStreamRef {
+    pub id: String,
+    pub title: String,
+    pub stream_type: String,
+    pub position: i64,
+    /// True when either feed carries a non-empty token for this
+    /// stream. The picker shows this; the resolver is the authority
+    /// on whether the token actually plays.
+    pub has_token: bool,
+    /// Which feed the token came from: `"primary"`, `"mirror"`, or
+    /// `"none"` when neither feed carries one.
+    pub token_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Event {
+    pub id: String,
+    pub status: String,
+    pub start_time_utc: String,
+    pub start_timestamp: i64,
+    pub tournament: TournamentRef,
+    pub sport: SportRef,
+    pub team1: TeamRef,
+    pub team2: TeamRef,
+    pub match_type: MatchTypeRef,
+    /// Stream metadata only — tokens never leave Rust memory.
+    pub streams: Vec<EventStreamRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveEventsResult {
+    pub status: bool,
+    pub server_time_utc: String,
+    /// The mirror feed's own timestamp ("" when the mirror could not
+    /// be fetched). Lets the UI say how fresh the token source is.
+    pub mirror_server_time_utc: String,
+    pub live: Vec<Event>,
+    pub upcoming: Vec<Event>,
+    pub ended: Vec<Event>,
+}
+
+fn map_event(v: &serde_json::Value) -> Event {
+    let team = |key: &str| TeamRef {
+        id: id_str(v.get(key).and_then(|t| t.get("id"))),
+        name: obj_str(v.get(key), "name").to_string(),
+        logo: obj_str(v.get(key), "logo").to_string(),
+    };
+    Event {
+        id: id_str(v.get("id")),
+        status: obj_str(Some(v), "status").to_string(),
+        start_time_utc: obj_str(Some(v), "start_time_utc").to_string(),
+        start_timestamp: v
+            .get("start_timestamp")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0),
+        tournament: TournamentRef {
+            id: id_str(v.get("tournament").and_then(|t| t.get("id"))),
+            name: obj_str(v.get("tournament"), "name").to_string(),
+            logo: obj_str(v.get("tournament"), "logo").to_string(),
+        },
+        sport: SportRef {
+            id: id_str(v.get("sport").and_then(|t| t.get("id"))),
+            name: obj_str(v.get("sport"), "name").to_string(),
+        },
+        team1: team("team1"),
+        team2: team("team2"),
+        match_type: MatchTypeRef {
+            id: id_str(v.get("match_type").and_then(|t| t.get("id"))),
+            name: obj_str(v.get("match_type"), "name").to_string(),
+        },
+        streams: v
+            .get("streams")
+            .and_then(|s| s.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| {
+                        let has_token = stream_has_token(s);
+                        EventStreamRef {
+                            id: id_str(s.get("id")),
+                            title: obj_str(Some(s), "title").to_string(),
+                            stream_type: obj_str(Some(s), "stream_type").to_string(),
+                            position: s.get("position").and_then(|x| x.as_i64()).unwrap_or(0),
+                            has_token,
+                            // Single-feed parse: the token, when present,
+                            // came from this feed. The merge pass rewrites
+                            // this to "mirror" where the token is the
+                            // mirror's (see `merge_live_feeds`).
+                            token_source: if has_token {
+                                "primary".to_string()
+                            } else {
+                                "none".to_string()
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// True when a stream entry carries a non-empty token in either token
+/// field. Only the presence is inspected — the token value itself is
+/// never copied out of the feed JSON.
+fn stream_has_token(s: &serde_json::Value) -> bool {
+    s.get("stream_url")
+        .and_then(|v| v.as_str())
+        .map(|t| !t.trim().is_empty())
+        .unwrap_or(false)
+        || s.get("stream_url_n")
+            .and_then(|v| v.as_str())
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false)
+}
+
+fn map_events(feed: &serde_json::Value, key: &str) -> Vec<Event> {
+    feed.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(map_event).collect())
+        .unwrap_or_default()
+}
+
+/// Parse the decrypted `live.json` value into the frontend contract.
+/// Kept pure so tests can run it against a fixture without the network.
+pub fn parse_live_events(feed: &serde_json::Value) -> LiveEventsResult {
+    LiveEventsResult {
+        status: feed
+            .get("status")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        server_time_utc: obj_str(Some(feed), "server_time_utc").to_string(),
+        mirror_server_time_utc: String::new(),
+        live: map_events(feed, "live"),
+        upcoming: map_events(feed, "upcoming"),
+        ended: map_events(feed, "ended"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feed merging (primary + mirror)
+// ---------------------------------------------------------------------------
+
+/// Which feed a stream's token came from, keyed by
+/// (event id, stream id). Built from both raw feeds before merging.
+fn token_source_map(
+    primary: &serde_json::Value,
+    mirror: &serde_json::Value,
+) -> std::collections::HashMap<(String, String), String> {
+    let mut map = std::collections::HashMap::new();
+    for (feed, source) in [(primary, "primary"), (mirror, "mirror")] {
+        for section in ["live", "upcoming", "ended"] {
+            if let Some(events) = feed.get(section).and_then(|v| v.as_array()) {
+                for ev in events {
+                    let event_id = id_str(ev.get("id"));
+                    if let Some(streams) = ev.get("streams").and_then(|v| v.as_array()) {
+                        for s in streams {
+                            if stream_has_token(s) {
+                                map.entry((event_id.clone(), id_str(s.get("id"))))
+                                    .or_insert_with(|| source.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Merge two raw `live.json` values: union by event id (primary wins
+/// for metadata) and by stream id, with token fields filled from
+/// whichever feed carries them. The merged raw feed is what
+/// `resolve_stream` looks tokens up in, so the list and the resolver
+/// can no longer disagree. Mirror-only events are appended to their
+/// section. `server_time_utc` is the newer of the two feeds'.
+fn merge_live_feed_json(
+    primary: &serde_json::Value,
+    mirror: &serde_json::Value,
+) -> serde_json::Value {
+    let mut out = primary.clone();
+    let newer_time = feed_server_time(mirror) > feed_server_time(primary);
+    if newer_time {
+        if let Some(t) = mirror.get("server_time_utc") {
+            out["server_time_utc"] = t.clone();
+        }
+    }
+    for section in ["live", "upcoming", "ended"] {
+        let primary_events = primary
+            .get(section)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mirror_events = mirror
+            .get(section)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut merged: Vec<serde_json::Value> = Vec::new();
+        for mut ev in primary_events {
+            if let Some(mirror_ev) = mirror_events.iter().find(|m| {
+                id_str(m.get("id")) == id_str(ev.get("id")) && !id_str(ev.get("id")).is_empty()
+            }) {
+                // Union streams by id; fill empty token fields from the
+                // mirror's copy of the same stream.
+                let mut streams = ev
+                    .get("streams")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(mstreams) = mirror_ev.get("streams").and_then(|v| v.as_array()) {
+                    for ms in mstreams {
+                        let ms_id = id_str(ms.get("id"));
+                        match streams.iter_mut().find(|s| id_str(s.get("id")) == ms_id) {
+                            Some(s) => {
+                                for key in ["stream_url", "stream_url_n"] {
+                                    let empty = s
+                                        .get(key)
+                                        .and_then(|v| v.as_str())
+                                        .map(|t| t.trim().is_empty())
+                                        .unwrap_or(true);
+                                    if empty {
+                                        if let Some(tok) = ms.get(key) {
+                                            s[key] = tok.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            None => streams.push(ms.clone()),
+                        }
+                    }
+                }
+                ev["streams"] = serde_json::Value::Array(streams);
+            }
+            merged.push(ev);
+        }
+        // Mirror-only events (e.g. went live after the primary copy).
+        for mev in mirror_events {
+            let mid = id_str(mev.get("id"));
+            if !mid.is_empty() && !merged.iter().any(|e| id_str(e.get("id")) == mid) {
+                merged.push(mev);
+            }
+        }
+        out[section] = serde_json::Value::Array(merged);
+    }
+    out
+}
+
+/// Merge the primary + mirror live feeds into the frontend contract
+/// plus the merged raw feed for the resolver. `mirror` is `None` when
+/// the mirror could not be fetched at all — the result is then the
+/// primary alone, with every token source honest about it.
+pub fn merge_live_feeds(
+    primary: &serde_json::Value,
+    mirror: Option<&serde_json::Value>,
+) -> (LiveEventsResult, serde_json::Value) {
+    match mirror {
+        Some(m) => {
+            let merged_json = merge_live_feed_json(primary, m);
+            let sources = token_source_map(primary, m);
+            let mut result = parse_live_events(&merged_json);
+            result.mirror_server_time_utc = obj_str(Some(m), "server_time_utc").to_string();
+            // Rewrite token sources: parse_live_events labels every
+            // merged token "primary"; the map knows which feed it
+            // really came from.
+            for events in [&mut result.live, &mut result.upcoming, &mut result.ended] {
+                for ev in events.iter_mut() {
+                    for s in ev.streams.iter_mut() {
+                        if s.has_token {
+                            s.token_source = sources
+                                .get(&(ev.id.clone(), s.id.clone()))
+                                .cloned()
+                                .unwrap_or_else(|| "primary".to_string());
+                        } else {
+                            s.token_source = "none".to_string();
+                        }
+                    }
+                }
+            }
+            (result, merged_json)
+        }
+        None => {
+            let mut result = parse_live_events(primary);
+            result.mirror_server_time_utc = String::new();
+            (result, primary.clone())
+        }
+    }
+}
+
+/// Load both repos' live feeds (newest copy per repo across CDN hosts,
+/// 1-hour disk cache unless `force`) and merge them. The mirror is a
+/// soft failure: when it cannot be fetched, the primary alone is
+/// returned and the result says so via an empty
+/// `mirror_server_time_utc`.
+pub async fn load_merged_live_feeds(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    force: bool,
+) -> Result<(LiveEventsResult, serde_json::Value), String> {
+    let primary = load_repo_feed_freshest(
+        client,
+        cache_dir,
+        LIVE_CACHE_FILE,
+        FEED_PRIMARY_REPO,
+        "/live.json",
+        force,
+    )
+    .await?;
+    let mirror = load_repo_feed_freshest(
+        client,
+        cache_dir,
+        LIVE_MIRROR_CACHE_FILE,
+        FEED_MIRROR_REPO,
+        "/live.json",
+        force,
+    )
+    .await;
+    let mirror = match mirror {
+        Ok(m) => Some(m),
+        Err(e) => {
+            eprintln!("[krira] mirror live feed unavailable, primary only: {e}");
+            None
+        }
+    };
+    Ok(merge_live_feeds(&primary, mirror.as_ref()))
+}
+
+/// Merge two raw `channels.json` values the same way as live feeds:
+/// union channels by id within each category (primary wins for
+/// metadata), union streams by id with token fields filled from the
+/// mirror, and annotate every stream with `has_token` /
+/// `token_source` so the picker can show availability. Mirror-only
+/// channels are appended to their category (by name); a mirror-only
+/// category is appended whole.
+pub fn merge_channels_feeds(
+    primary: &serde_json::Value,
+    mirror: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let sources = match mirror {
+        Some(m) => channel_token_source_map(primary, m),
+        None => std::collections::HashMap::new(),
+    };
+    let mut out = primary.clone();
+    let Some(m) = mirror else {
+        return annotate_channel_tokens(&mut out, &sources);
+    };
+    let primary_cats = primary
+        .get("categories")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mirror_cats = m
+        .get("categories")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut merged_cats: Vec<serde_json::Value> = Vec::new();
+    for mut cat in primary_cats {
+        let cat_name = obj_str(Some(&cat), "name").to_string();
+        if let Some(mcat) = mirror_cats
+            .iter()
+            .find(|c| obj_str(Some(c), "name") == cat_name && !cat_name.is_empty())
+        {
+            let mut channels = cat
+                .get("channels")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if let Some(mchannels) = mcat.get("channels").and_then(|v| v.as_array()) {
+                for mch in mchannels {
+                    let mch_id = id_str(mch.get("id"));
+                    match channels
+                        .iter_mut()
+                        .find(|c| id_str(c.get("id")) == mch_id && !mch_id.is_empty())
+                    {
+                        Some(ch) => {
+                            let mut streams = ch
+                                .get("streams")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            if let Some(mstreams) = mch.get("streams").and_then(|v| v.as_array()) {
+                                for ms in mstreams {
+                                    let ms_id = id_str(ms.get("id"));
+                                    match streams.iter_mut().find(|s| id_str(s.get("id")) == ms_id)
+                                    {
+                                        Some(s) => {
+                                            for key in ["stream_url", "stream_url_n"] {
+                                                let empty = s
+                                                    .get(key)
+                                                    .and_then(|v| v.as_str())
+                                                    .map(|t| t.trim().is_empty())
+                                                    .unwrap_or(true);
+                                                if empty {
+                                                    if let Some(tok) = ms.get(key) {
+                                                        s[key] = tok.clone();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        None => streams.push(ms.clone()),
+                                    }
+                                }
+                            }
+                            ch["streams"] = serde_json::Value::Array(streams);
+                        }
+                        None => channels.push(mch.clone()),
+                    }
+                }
+            }
+            cat["channels"] = serde_json::Value::Array(channels);
+        }
+        merged_cats.push(cat);
+    }
+    // Mirror-only categories.
+    for mcat in mirror_cats {
+        let mname = obj_str(Some(&mcat), "name").to_string();
+        if !mname.is_empty()
+            && !merged_cats
+                .iter()
+                .any(|c| obj_str(Some(c), "name") == mname)
+        {
+            merged_cats.push(mcat);
+        }
+    }
+    out["categories"] = serde_json::Value::Array(merged_cats);
+    annotate_channel_tokens(&mut out, &sources)
+}
+
+/// Which feed a channel stream's token came from, keyed by
+/// (channel id, stream id). Same construction as `token_source_map`
+/// for live events.
+fn channel_token_source_map(
+    primary: &serde_json::Value,
+    mirror: &serde_json::Value,
+) -> std::collections::HashMap<(String, String), String> {
+    let mut map = std::collections::HashMap::new();
+    for (feed, source) in [(primary, "primary"), (mirror, "mirror")] {
+        if let Some(cats) = feed.get("categories").and_then(|v| v.as_array()) {
+            for cat in cats {
+                if let Some(channels) = cat.get("channels").and_then(|v| v.as_array()) {
+                    for ch in channels {
+                        let ch_id = id_str(ch.get("id"));
+                        if let Some(streams) = ch.get("streams").and_then(|v| v.as_array()) {
+                            for s in streams {
+                                if stream_has_token(s) {
+                                    map.entry((ch_id.clone(), id_str(s.get("id"))))
+                                        .or_insert_with(|| source.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Add `has_token` / `token_source` to every channel stream in a
+/// (merged) channels feed, using the provenance map built from both
+/// feeds. A stream with a token but no map entry (primary-only path)
+/// is labelled `"primary"`.
+fn annotate_channel_tokens(
+    feed: &mut serde_json::Value,
+    sources: &std::collections::HashMap<(String, String), String>,
+) -> serde_json::Value {
+    if let Some(cats) = feed.get_mut("categories").and_then(|v| v.as_array_mut()) {
+        for cat in cats.iter_mut() {
+            if let Some(channels) = cat.get_mut("channels").and_then(|v| v.as_array_mut()) {
+                for ch in channels.iter_mut() {
+                    let ch_id = id_str(ch.get("id"));
+                    if let Some(streams) = ch.get_mut("streams").and_then(|v| v.as_array_mut()) {
+                        for s in streams.iter_mut() {
+                            let has = stream_has_token(s);
+                            let source = if has {
+                                sources
+                                    .get(&(ch_id.clone(), id_str(s.get("id"))))
+                                    .cloned()
+                                    .unwrap_or_else(|| "primary".to_string())
+                            } else {
+                                "none".to_string()
+                            };
+                            s["has_token"] = serde_json::Value::Bool(has);
+                            s["token_source"] = serde_json::Value::String(source);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    feed.clone()
+}
+
+/// Load both repos' channels feeds and merge them (mirror soft-fails
+/// to primary-only, as with live feeds).
+pub async fn load_merged_channels_feed(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    let primary = load_repo_feed_freshest(
+        client,
+        cache_dir,
+        CHANNELS_CACHE_FILE,
+        FEED_PRIMARY_REPO,
+        "/channels.json",
+        force,
+    )
+    .await?;
+    let mirror = load_repo_feed_freshest(
+        client,
+        cache_dir,
+        CHANNELS_MIRROR_CACHE_FILE,
+        FEED_MIRROR_REPO,
+        "/channels.json",
+        force,
+    )
+    .await;
+    let mirror = match mirror {
+        Ok(m) => Some(m),
+        Err(e) => {
+            eprintln!("[krira] mirror channels feed unavailable, primary only: {e}");
+            None
+        }
+    };
+    Ok(merge_channels_feeds(&primary, mirror.as_ref()))
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+/// Live events, merged from the primary + mirror repos (see
+/// `load_merged_live_feeds`): the picker and the resolver see the
+/// same merged feed, and every stream carries `has_token` /
+/// `token_source`. `force` bypasses the 1-hour disk cache — the
+/// frontend passes it when entering the Live tab so newly live
+/// matches and newly added servers appear without waiting out the
+/// cache.
+#[tauri::command]
+pub async fn get_live_events(
+    state: State<'_, crate::AppState>,
+    force: bool,
+) -> Result<LiveEventsResult, String> {
+    let (result, _merged) =
+        load_merged_live_feeds(&state.api.client, &state.cache_dir, force).await?;
+    Ok(result)
+}
+
+/// Decrypted `channels.json`, merged primary + mirror (see
+/// `load_merged_channels_feed`) and normalized to the frontend
+/// contract `{status, server_time_utc, data: {playlists,
+/// categories}}`. Every channel stream carries `has_token` /
+/// `token_source` so the picker can show availability (channel
+/// streams still carry no `stream_type` — the resolver defaults
+/// those to `hls`).
+///
+/// NOTE: the real feed carries `playlists` / `categories` at the top
+/// level (no `data` wrapper); the shape is normalized here so the
+/// frontend can rely on `data.playlists` / `data.categories`. A
+/// `data`-wrapped feed is accepted as well.
+#[tauri::command]
+pub async fn get_channels(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
+    let feed = load_merged_channels_feed(&state.api.client, &state.cache_dir, false).await?;
+    let source = feed.get("data").unwrap_or(&feed);
+    let playlists = source
+        .get("playlists")
+        .cloned()
+        .unwrap_or(serde_json::Value::Array(Vec::new()));
+    let categories = source
+        .get("categories")
+        .cloned()
+        .unwrap_or(serde_json::Value::Array(Vec::new()));
+    Ok(serde_json::json!({
+        "status": feed.get("status").and_then(|v| v.as_bool()).unwrap_or(false),
+        "server_time_utc": feed.get("server_time_utc").and_then(|v| v.as_str()).unwrap_or(""),
+        "data": {"playlists": playlists, "categories": categories},
+    }))
+}
+
+/// Decrypted `highlights.json` as a JSON value.
+#[tauri::command]
+pub async fn get_highlights(
+    state: State<'_, crate::AppState>,
+) -> Result<serde_json::Value, String> {
+    load_highlights_feed(&state.api.client, &state.cache_dir, false).await
+}
+
+/// Decrypted `001_config.json` as a JSON value, plus the dynamic-key
+/// state the UI shows instead of failing silently:
+/// `dynamic_keys_required` (the server config's `use_v2_keys`) and
+/// `dynamic_keys_available` (whether the k.php path can run at all —
+/// false while the wall v2 static key is unrecovered; see
+/// `resolve::dynamic_keys_status`). Recovering the key is a separate
+/// RE task; this only surfaces the state.
+#[tauri::command]
+pub async fn get_config(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
+    let mut feed = load_config_feed(&state.api.client, &state.cache_dir, false).await?;
+    let cfg = load_runtime_config(&state.api.client, &state.cache_dir).await;
+    let (required, available) = crate::resolve::dynamic_keys_status(&cfg);
+    if let Some(obj) = feed.as_object_mut() {
+        obj.insert(
+            "dynamic_keys_required".to_string(),
+            serde_json::Value::Bool(required),
+        );
+        obj.insert(
+            "dynamic_keys_available".to_string(),
+            serde_json::Value::Bool(available),
+        );
+    }
+    Ok(feed)
+}
+
+/// Scores for one sport (`football` | `cricket` | `other`).
+///
+/// Choice (verified live 2026-12-02): football tries the VPS
+/// `/api/scores_realtime.php` first (live data, same feed encryption)
+/// with the CDN `scores.json` as fallback; cricket/other read their
+/// sport-specific CDN files directly (`scores_cricket.json`,
+/// `scores_other.json`).
+#[tauri::command]
+pub async fn get_scores(
+    state: State<'_, crate::AppState>,
+    sport: String,
+) -> Result<serde_json::Value, String> {
+    let sport = sport.trim().to_ascii_lowercase();
+    match sport.as_str() {
+        "football" => {
+            let cfg = load_runtime_config(&state.api.client, &state.cache_dir).await;
+            let vps_url = format!(
+                "{}/api/scores_realtime.php",
+                cfg.api_base_url.trim_end_matches('/')
+            );
+            let vps = state
+                .api
+                .client
+                .get(&vps_url)
+                .send()
+                .await
+                .map_err(|e| format!("scores VPS request failed: {e}"))
+                .and_then(|resp| {
+                    if resp.status().is_success() {
+                        Ok(resp)
+                    } else {
+                        Err(format!("scores VPS HTTP {}", resp.status()))
+                    }
+                });
+            match vps {
+                Ok(resp) => match resp.text().await {
+                    Ok(body) => match decrypt_feed(&body) {
+                        Ok(json) => {
+                            write_cache(&state.cache_dir, SCORES_CACHE_FILE, &json);
+                            return Ok(json);
+                        }
+                        Err(e) => eprintln!("[krira] scores VPS decrypt failed: {e}"),
+                    },
+                    Err(e) => eprintln!("[krira] scores VPS read failed: {e}"),
+                },
+                Err(e) => eprintln!("[krira] scores VPS failed, CDN fallback: {e}"),
+            }
+            load_feed(
+                &state.api.client,
+                &state.cache_dir,
+                SCORES_CACHE_FILE,
+                "/scores.json",
+                false,
+            )
+            .await
+        }
+        "cricket" => {
+            load_feed(
+                &state.api.client,
+                &state.cache_dir,
+                "scores_cricket_cache.json",
+                "/scores_cricket.json",
+                false,
+            )
+            .await
+        }
+        "other" => {
+            load_feed(
+                &state.api.client,
+                &state.cache_dir,
+                "scores_other_cache.json",
+                "/scores_other.json",
+                false,
+            )
+            .await
+        }
+        _ => Err(format!(
+            "unknown sport for scores: {sport} (expected football, cricket or other)"
+        )),
+    }
+}
+
+/// Refetch every feed bypassing the cache. Live + channels go
+/// through the merged loaders (both repos, newest copy per repo), so
+/// the refresh also refreshes the token source; the rest use the
+/// single-repo fetch as before.
+#[tauri::command]
+pub async fn refresh_feeds(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
+    let mut refreshed: Vec<&str> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    // Live + channels first (the merged loaders write both repos'
+    // cache files).
+    match load_merged_live_feeds(&state.api.client, &state.cache_dir, true).await {
+        Ok(_) => refreshed.push("live"),
+        Err(e) => errors.push(format!("live: {e}")),
+    }
+    match load_merged_channels_feed(&state.api.client, &state.cache_dir, true).await {
+        Ok(_) => refreshed.push("channels"),
+        Err(e) => errors.push(format!("channels: {e}")),
+    }
+    // Config first (the resolve chain reads its hosts), then the lists.
+    for (label, path, file) in [
+        ("config", "/001_config.json", CONFIG_CACHE_FILE),
+        ("highlights", "/highlights.json", HIGHLIGHTS_CACHE_FILE),
+        ("scores", "/scores.json", SCORES_CACHE_FILE),
+    ] {
+        match fetch_feed(&state.api.client, path).await {
+            Ok(json) => {
+                write_cache(&state.cache_dir, file, &json);
+                refreshed.push(label);
+            }
+            Err(e) => errors.push(format!("{label}: {e}")),
+        }
+    }
+    if refreshed.is_empty() {
+        return Err(format!("refresh_feeds failed: {}", errors.join("; ")));
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "refreshed": refreshed,
+        "errors": errors,
+    }))
+}
+
+/// App version.
+#[tauri::command]
+pub fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fixed fixture: `{"status":true,"n":3}` encrypted with the
+    /// documented construction (key = SHA-256 of the feed key, IV =
+    /// bytes 0..16, AES-256-CBC/PKCS7), base64 of IV + ciphertext.
+    const FEED_BLOB: &str = "AAECAwQFBgcICQoLDA0OD9UnAcGCxTRQZ2ekBLaMn56AAmbmv772Rt9b1HQSwy5I";
+
+    #[test]
+    fn feed_decrypt_roundtrip_on_real_blob_shape() {
+        let value = decrypt_feed(FEED_BLOB).expect("fixture decrypts");
+        assert_eq!(value.get("status").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(value.get("n").and_then(|v| v.as_i64()), Some(3));
+        // The {"data": ...} envelope form decrypts identically.
+        let envelope = format!("{{\"data\": \"{FEED_BLOB}\"}}");
+        assert_eq!(decrypt_feed(&envelope).expect("envelope decrypts"), value);
+        // Raw base64 with surrounding whitespace is fine too.
+        assert_eq!(
+            decrypt_feed(&format!("  {FEED_BLOB}\n")).expect("trimmed decrypts"),
+            value
+        );
+    }
+
+    #[test]
+    fn feed_decrypt_rejects_garbage_with_a_named_step() {
+        assert!(decrypt_feed("!!!not-base64!!!").is_err());
+        assert!(decrypt_feed("AAEC").is_err()); // too short: no IV + ciphertext
+                                                // Valid base64 + valid length, wrong key material: AES/PKCS7 fails.
+        let wrong = B64.encode([0u8; 48]);
+        assert!(decrypt_feed(&wrong).is_err());
+    }
+
+    #[test]
+    fn parse_runtime_config_reads_nested_config() {
+        let feed = serde_json::json!({
+            "status": true,
+            "server_time_utc": "2026-12-02 12:00:00",
+            "app_key": "001",
+            "config": {
+                "api_base_url": "https://example.invalid/api/",
+                "api_backup_url": "https://backup.invalid/",
+                "tv_link_url": "https://one.invalid/,https://two.invalid/",
+                "use_v2_keys": true,
+                "enc_dynamic_part": "single",
+                "enc_dynamic_parts": "a, b,,c ",
+                "secure_live_base": "https://worker.invalid",
+                "primary_origin": "https://edge.invalid"
+            }
+        });
+        let cfg = parse_runtime_config(&feed);
+        assert_eq!(cfg.api_base_url, "https://example.invalid/api/");
+        assert_eq!(cfg.api_backup_url, "https://backup.invalid/");
+        assert!(cfg.use_v2_keys);
+        assert_eq!(cfg.enc_dynamic_part, "single");
+        assert_eq!(cfg.enc_dynamic_parts, vec!["a", "b", "c"]);
+        assert_eq!(cfg.dynamic_parts(), vec!["a", "b", "c", "single"]);
+        assert_eq!(
+            cfg.tv_link_hosts(),
+            vec!["https://one.invalid/", "https://two.invalid/"]
+        );
+        assert_eq!(cfg.edge_host(), "https://edge.invalid");
+        assert_eq!(cfg.vps_host(), "https://example.invalid/api");
+        assert_eq!(cfg.secure_live_base, "https://worker.invalid");
+    }
+
+    #[test]
+    fn parse_runtime_config_defaults_when_config_missing() {
+        let cfg = parse_runtime_config(&serde_json::json!({"status": true}));
+        assert_eq!(cfg.api_base_url, FALLBACK_API_BASE);
+        assert_eq!(cfg.api_backup_url, FALLBACK_API_BACKUP);
+        assert!(!cfg.use_v2_keys);
+        assert!(cfg.tv_link_hosts().is_empty());
+        assert_eq!(cfg.edge_host(), FALLBACK_API_BASE.trim_end_matches('/'));
+    }
+
+    #[test]
+    fn parse_live_events_maps_contract_shape_without_tokens() {
+        let feed = serde_json::json!({
+            "status": true,
+            "server_time_utc": "2026-12-02 12:34:51",
+            "live": [{
+                "id": 123,
+                "status": "live",
+                "start_time_utc": "2026-12-02 12:00:00",
+                "start_timestamp": 1764595200,
+                "tournament": {"id": 7, "name": "LaLiga", "logo": "https://example.invalid/l.png"},
+                "sport": {"id": 1, "name": "Football"},
+                "team1": {"id": 10, "name": "Real Madrid", "logo": ""},
+                "team2": {"id": 11, "name": "Barcelona", "logo": ""},
+                "match_type": {"id": 2, "name": "League"},
+                "streams": [
+                    {"id": 5, "title": "HD", "stream_type": "hls", "position": 1, "stream_url": "SECRET-TOKEN"},
+                    {"id": 6, "title": "FHD", "stream_type": "dash", "position": 2, "stream_url_n": "OTHER-TOKEN"}
+                ]
+            }],
+            "upcoming": [],
+            "ended": []
+        });
+        let out = parse_live_events(&feed);
+        assert!(out.status);
+        assert_eq!(out.server_time_utc, "2026-12-02 12:34:51");
+        assert_eq!(out.live.len(), 1);
+        let ev = &out.live[0];
+        assert_eq!(ev.id, "123");
+        assert_eq!(ev.tournament.name, "LaLiga");
+        assert_eq!(ev.team1.name, "Real Madrid");
+        assert_eq!(ev.streams.len(), 2);
+        assert_eq!(ev.streams[0].title, "HD");
+        // Tokens never appear in the mapped output.
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("SECRET-TOKEN"));
+        assert!(!serialized.contains("OTHER-TOKEN"));
+        // Single-feed parse: the token in this feed is labelled
+        // "primary"; a tokenless stream is "none".
+        assert!(ev.streams[0].has_token);
+        assert_eq!(ev.streams[0].token_source, "primary");
+        assert!(ev.streams[1].has_token);
+        assert_eq!(ev.streams[1].token_source, "primary");
+    }
+
+    #[test]
+    fn merge_live_feeds_unions_streams_and_labels_token_source() {
+        let primary = serde_json::json!({
+            "status": true, "server_time_utc": "2026-12-02 17:54:21",
+            "live": [{
+                "id": 1, "status": "live", "start_time_utc": "2026-12-02 17:00:00",
+                "start_timestamp": 1764694800,
+                "tournament": {"id": 7, "name": "LaLiga", "logo": ""},
+                "sport": {"id": 1, "name": "Football"},
+                "team1": {"id": 10, "name": "Real Madrid", "logo": ""},
+                "team2": {"id": 11, "name": "Barcelona", "logo": ""},
+                "match_type": {"id": 2, "name": "League"},
+                "streams": [
+                    {"id": 5, "title": "SERVER 1", "stream_type": "hls", "position": 1, "stream_url": "", "stream_url_n": ""},
+                    {"id": 6, "title": "FHD", "stream_type": "dash", "position": 2, "stream_url": "TOKEN-P", "stream_url_n": ""}
+                ]
+            }],
+            "upcoming": [], "ended": []
+        });
+        let mirror = serde_json::json!({
+            "status": true, "server_time_utc": "2026-12-02 18:11:09",
+            "live": [{
+                "id": 1, "status": "live", "start_time_utc": "2026-12-02 17:00:00",
+                "start_timestamp": 1764694800,
+                "tournament": {"id": 7, "name": "LaLiga", "logo": ""},
+                "sport": {"id": 1, "name": "Football"},
+                "team1": {"id": 10, "name": "Real Madrid", "logo": ""},
+                "team2": {"id": 11, "name": "Barcelona", "logo": ""},
+                "match_type": {"id": 2, "name": "League"},
+                "streams": [
+                    {"id": 5, "title": "SERVER 1", "stream_type": "hls", "position": 1, "stream_url": "TOKEN-M", "stream_url_n": ""},
+                    {"id": 7, "title": "SD SERVER", "stream_type": "hls", "position": 3, "stream_url": "TOKEN-M2", "stream_url_n": ""}
+                ]
+            },
+            {
+                "id": 2, "status": "live", "start_time_utc": "2026-12-02 18:00:00",
+                "start_timestamp": 1764698400,
+                "tournament": {"id": 8, "name": "EPL", "logo": ""},
+                "sport": {"id": 1, "name": "Football"},
+                "team1": {"id": 20, "name": "Arsenal", "logo": ""},
+                "team2": {"id": 21, "name": "Chelsea", "logo": ""},
+                "match_type": {"id": 2, "name": "League"},
+                "streams": [
+                    {"id": 9, "title": "SKY", "stream_type": "hls", "position": 1, "stream_url": "TOKEN-M3", "stream_url_n": ""}
+                ]
+            }],
+            "upcoming": [], "ended": []
+        });
+        let (result, merged) = merge_live_feeds(&primary, Some(&mirror));
+        // Newest server time wins; mirror time is reported.
+        assert_eq!(result.server_time_utc, "2026-12-02 18:11:09");
+        assert_eq!(result.mirror_server_time_utc, "2026-12-02 18:11:09");
+        // Union: 2 primary streams + 1 mirror-only stream, plus the
+        // mirror-only event.
+        assert_eq!(result.live.len(), 2);
+        let ev = &result.live[0];
+        assert_eq!(ev.streams.len(), 3);
+        assert_eq!(ev.streams[0].id, "5");
+        assert!(ev.streams[0].has_token);
+        assert_eq!(ev.streams[0].token_source, "mirror");
+        assert_eq!(ev.streams[1].id, "6");
+        assert!(ev.streams[1].has_token);
+        assert_eq!(ev.streams[1].token_source, "primary");
+        assert_eq!(ev.streams[2].id, "7");
+        assert!(ev.streams[2].has_token);
+        assert_eq!(ev.streams[2].token_source, "mirror");
+        assert_eq!(result.live[1].id, "2");
+        // The merged raw feed carries the tokens the resolver needs,
+        // and no token value leaks into the typed result.
+        let merged_live = merged.get("live").and_then(|v| v.as_array()).unwrap();
+        let s0 = merged_live[0]
+            .get("streams")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(
+            s0[0].get("stream_url").and_then(|v| v.as_str()),
+            Some("TOKEN-M")
+        );
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains("TOKEN-M"));
+        assert!(!serialized.contains("TOKEN-P"));
+    }
+
+    #[test]
+    fn merge_live_feeds_primary_only_when_mirror_missing() {
+        let primary = serde_json::json!({
+            "status": true, "server_time_utc": "2026-12-02 17:54:21",
+            "live": [{
+                "id": 1, "status": "live", "start_time_utc": "2026-12-02 17:00:00",
+                "start_timestamp": 1764694800,
+                "tournament": {"id": 7, "name": "LaLiga", "logo": ""},
+                "sport": {"id": 1, "name": "Football"},
+                "team1": {"id": 10, "name": "A", "logo": ""},
+                "team2": {"id": 11, "name": "B", "logo": ""},
+                "match_type": {"id": 2, "name": "League"},
+                "streams": [
+                    {"id": 5, "title": "SERVER 1", "stream_type": "hls", "position": 1, "stream_url": "", "stream_url_n": ""}
+                ]
+            }],
+            "upcoming": [], "ended": []
+        });
+        let (result, _merged) = merge_live_feeds(&primary, None);
+        assert_eq!(result.mirror_server_time_utc, "");
+        assert_eq!(result.live.len(), 1);
+        assert!(!result.live[0].streams[0].has_token);
+        assert_eq!(result.live[0].streams[0].token_source, "none");
+    }
+
+    #[test]
+    fn merge_channels_feeds_labels_token_source() {
+        let primary = serde_json::json!({
+            "status": true, "server_time_utc": "2026-12-02 17:54:21",
+            "playlists": [],
+            "categories": [{
+                "id": 30, "name": "SPORTS",
+                "channels": [
+                    {"id": 179, "name": "BeIN XTRA", "streams": [
+                        {"id": 230, "title": "", "position": 1, "stream_url": "", "stream_url_n": ""},
+                        {"id": 231, "title": "SERVER 2", "position": 2, "stream_url": "TOKEN-P", "stream_url_n": ""}
+                    ]}
+                ]
+            }]
+        });
+        let mirror = serde_json::json!({
+            "status": true, "server_time_utc": "2026-12-02 18:11:09",
+            "playlists": [],
+            "categories": [{
+                "id": 30, "name": "SPORTS",
+                "channels": [
+                    {"id": 179, "name": "BeIN XTRA", "streams": [
+                        {"id": 230, "title": "", "position": 1, "stream_url": "TOKEN-M", "stream_url_n": ""},
+                        {"id": 232, "title": "SERVER 3", "position": 3, "stream_url": "TOKEN-M2", "stream_url_n": ""}
+                    ]},
+                    {"id": 204, "name": "WIN SPORTS", "streams": [
+                        {"id": 263, "title": "WIN SPORTS", "position": 1, "stream_url": "TOKEN-M3", "stream_url_n": ""}
+                    ]}
+                ]
+            }]
+        });
+        let merged = merge_channels_feeds(&primary, Some(&mirror));
+        let cats = merged.get("categories").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(cats.len(), 1);
+        let channels = cats[0].get("channels").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(channels.len(), 2); // mirror-only channel appended
+        let streams = channels[0]
+            .get("streams")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(streams.len(), 3); // mirror-only stream appended
+        assert_eq!(
+            streams[0].get("has_token").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            streams[0].get("token_source").and_then(|v| v.as_str()),
+            Some("mirror")
+        );
+        assert_eq!(
+            streams[1].get("token_source").and_then(|v| v.as_str()),
+            Some("primary")
+        );
+        assert_eq!(
+            streams[2].get("token_source").and_then(|v| v.as_str()),
+            Some("mirror")
+        );
+        // The merged raw feed carries the mirror token for resolve.
+        assert_eq!(
+            streams[0].get("stream_url").and_then(|v| v.as_str()),
+            Some("TOKEN-M")
+        );
+    }
+
+    #[test]
+    fn feed_server_time_missing_sorts_oldest() {
+        assert_eq!(feed_server_time(&serde_json::json!({})), "");
+        assert!(
+            feed_server_time(&serde_json::json!({"server_time_utc": "2026-12-02 18:11:09"}))
+                > feed_server_time(&serde_json::json!({}))
+        );
+    }
+
+    #[test]
+    fn app_version_matches_cargo() {
+        assert_eq!(app_version(), "0.1.0");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_primary_token_check() {
+        // Live regression check for the mirror-token fallback in
+        // `resolve_stream`: the primary repo's live tokens are
+        // currently all empty while the mirror's are populated.
+        // Prints counts only, never tokens or URLs.
+        let client = ApiClient::new().client;
+        let dir = std::env::temp_dir().join("krira-live-test-primary");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let feed = load_live_feed(&client, &dir, true)
+            .await
+            .expect("primary-first live feed loads");
+        let mut live_events = 0usize;
+        let mut live_streams = 0usize;
+        let mut live_with_token = 0usize;
+        if let Some(events) = feed.get("live").and_then(|v| v.as_array()) {
+            live_events = events.len();
+            for ev in events {
+                if let Some(streams) = ev.get("streams").and_then(|v| v.as_array()) {
+                    for s in streams {
+                        live_streams += 1;
+                        let has = s
+                            .get("stream_url")
+                            .and_then(|v| v.as_str())
+                            .map(|t| !t.trim().is_empty())
+                            .unwrap_or(false)
+                            || s.get("stream_url_n")
+                                .and_then(|v| v.as_str())
+                                .map(|t| !t.trim().is_empty())
+                                .unwrap_or(false);
+                        if has {
+                            live_with_token += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "primary live events: {live_events}, live streams: {live_streams}, with token: {live_with_token}"
+        );
+        // Mirror feed, same count, for comparison.
+        let mirror_url = format!("{CDN_BASE}{FEED_MIRROR_REPO}@main/live.json");
+        let body = client
+            .get(&mirror_url)
+            .send()
+            .await
+            .expect("mirror live fetch")
+            .text()
+            .await
+            .expect("mirror live read");
+        let mfeed = decrypt_feed(&body).expect("mirror live decrypts");
+        let mut m_streams = 0usize;
+        let mut m_with_token = 0usize;
+        if let Some(events) = mfeed.get("live").and_then(|v| v.as_array()) {
+            for ev in events {
+                if let Some(streams) = ev.get("streams").and_then(|v| v.as_array()) {
+                    for s in streams {
+                        m_streams += 1;
+                        let has = s
+                            .get("stream_url")
+                            .and_then(|v| v.as_str())
+                            .map(|t| !t.trim().is_empty())
+                            .unwrap_or(false)
+                            || s.get("stream_url_n")
+                                .and_then(|v| v.as_str())
+                                .map(|t| !t.trim().is_empty())
+                                .unwrap_or(false);
+                        if has {
+                            m_with_token += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("mirror live streams: {m_streams}, with token: {m_with_token}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn audit_servers_structure_only() {
+        // WORKER B audit (2026-12-02): structure only — counts, titles,
+        // field names/shapes. NEVER prints tokens or URLs.
+        use std::collections::{BTreeMap, HashMap, HashSet};
+        let client = ApiClient::new().client;
+        fn has(s: &serde_json::Value, k: &str) -> bool {
+            s.get(k)
+                .and_then(|v| v.as_str())
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+        }
+        fn shape(v: &serde_json::Value) -> String {
+            match v {
+                serde_json::Value::Null => "null".to_string(),
+                serde_json::Value::Bool(b) => format!("bool({b})"),
+                serde_json::Value::Number(n) => format!("num({n})"),
+                serde_json::Value::String(s) => format!("str(len={})", s.len()),
+                serde_json::Value::Array(a) => format!("arr(len={})", a.len()),
+                serde_json::Value::Object(o) => {
+                    let keys: Vec<&String> = o.keys().collect();
+                    format!("obj(keys={keys:?})")
+                }
+            }
+        }
+        for repo in [FEED_PRIMARY_REPO, FEED_MIRROR_REPO] {
+            let live = fetch_feed_from_repo(&client, repo, "/live.json")
+                .await
+                .expect("live fetches + decrypts");
+            println!(
+                "=== REPO {repo} live.json top keys: {:?} server_time={:?} status={:?}",
+                live.as_object()
+                    .map(|o| o.keys().cloned().collect::<Vec<_>>()),
+                live.get("server_time_utc").and_then(|v| v.as_str()),
+                live.get("status").and_then(|v| v.as_bool())
+            );
+            // Union of event field names across all sections.
+            let mut ev_keys: HashSet<String> = HashSet::new();
+            for sec in ["live", "upcoming", "ended"] {
+                if let Some(arr) = live.get(sec).and_then(|v| v.as_array()) {
+                    for ev in arr {
+                        if let Some(o) = ev.as_object() {
+                            for k in o.keys() {
+                                ev_keys.insert(k.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            println!("=== REPO {repo} event field-name union: {ev_keys:?}");
+            for sec in ["live", "upcoming", "ended"] {
+                let arr = live
+                    .get(sec)
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut dist: BTreeMap<usize, usize> = BTreeMap::new();
+                let mut with_tok = 0usize;
+                let mut tot_streams = 0usize;
+                let mut titles: HashMap<String, usize> = HashMap::new();
+                let mut types: HashMap<String, usize> = HashMap::new();
+                let mut app_streams_shapes: HashMap<String, usize> = HashMap::new();
+                let mut live_apps_shapes: HashMap<String, usize> = HashMap::new();
+                for ev in &arr {
+                    let streams = ev
+                        .get("streams")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    *dist.entry(streams.len()).or_insert(0) += 1;
+                    tot_streams += streams.len();
+                    for s in &streams {
+                        if has(s, "stream_url") || has(s, "stream_url_n") {
+                            with_tok += 1;
+                        }
+                        *titles
+                            .entry(
+                                s.get("title")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                            .or_insert(0) += 1;
+                        *types
+                            .entry(
+                                s.get("stream_type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                            .or_insert(0) += 1;
+                    }
+                    if let Some(a) = ev.get("app_streams") {
+                        *app_streams_shapes.entry(shape(a)).or_insert(0) += 1;
+                    }
+                    if let Some(a) = ev.get("live_apps") {
+                        *live_apps_shapes.entry(shape(a)).or_insert(0) += 1;
+                    }
+                }
+                println!("=== REPO {repo} section {sec}: events={} streams_total={tot_streams} streams_with_token={with_tok} dist(count->events)={dist:?} stream_types={types:?} titles={titles:?}",
+                    arr.len());
+                println!("=== REPO {repo} section {sec}: app_streams shapes={app_streams_shapes:?} live_apps shapes={live_apps_shapes:?}");
+                // Per-event detail for live only (small), first 5 for upcoming/ended.
+                let detail_n = if sec == "live" {
+                    arr.len()
+                } else {
+                    arr.len().min(5)
+                };
+                for ev in arr.iter().take(detail_n) {
+                    let streams = ev
+                        .get("streams")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let sdesc: Vec<String> = streams.iter().map(|s| format!(
+                        "{{id:{:?} title:{:?} type:{:?} has_url:{} has_url_n:{} keys:{:?}}}",
+                        s.get("id").map(|v| v.to_string()), s.get("title").and_then(|v| v.as_str()),
+                        s.get("stream_type").and_then(|v| v.as_str()), has(s, "stream_url"), has(s, "stream_url_n"),
+                        s.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()))).collect();
+                    println!("--- REPO {repo} {sec} ev id={:?} status={:?} app_streams={} live_apps={} visible_apps={} streams={sdesc:?}",
+                        ev.get("id").map(|v| v.to_string()), ev.get("status").and_then(|v| v.as_str()),
+                        ev.get("app_streams").map(shape).unwrap_or_else(|| "ABSENT".to_string()),
+                        ev.get("live_apps").map(shape).unwrap_or_else(|| "ABSENT".to_string()),
+                        ev.get("visible_apps").map(shape).unwrap_or_else(|| "ABSENT".to_string()));
+                    // Deep shape of app_streams when present (keys + per-key shape only).
+                    if let Some(a) = ev.get("app_streams") {
+                        if let Some(o) = a.as_object() {
+                            for (k, v) in o {
+                                println!("    app_streams[{k:?}] = {}", shape(v));
+                            }
+                        }
+                    }
+                }
+            }
+            // Channels.
+            let ch = fetch_feed_from_repo(&client, repo, "/channels.json")
+                .await
+                .expect("channels fetches + decrypts");
+            println!(
+                "=== REPO {repo} channels.json top keys: {:?}",
+                ch.as_object()
+                    .map(|o| o.keys().cloned().collect::<Vec<_>>())
+            );
+            let playlists = ch
+                .get("playlists")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            println!(
+                "=== REPO {repo} playlists={} playlist field unions/sample: {:?}",
+                playlists.len(),
+                playlists
+                    .iter()
+                    .take(3)
+                    .map(|p| (
+                        p.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        p.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
+                        has(p, "m3u_url"),
+                        has(p, "m3u_url_n")
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            let cats = ch
+                .get("categories")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut ch_dist: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut tot_ch = 0usize;
+            let mut tot_ch_streams = 0usize;
+            let mut ch_with_tok = 0usize;
+            let mut ch_titles: HashMap<String, usize> = HashMap::new();
+            let mut ch_keys: HashSet<String> = HashSet::new();
+            let mut ch_stream_keys: HashSet<String> = HashSet::new();
+            for cat in &cats {
+                if let Some(chs) = cat.get("channels").and_then(|v| v.as_array()) {
+                    for c in chs {
+                        tot_ch += 1;
+                        if let Some(o) = c.as_object() {
+                            for k in o.keys() {
+                                ch_keys.insert(k.clone());
+                            }
+                        }
+                        let streams = c
+                            .get("streams")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        *ch_dist.entry(streams.len()).or_insert(0) += 1;
+                        tot_ch_streams += streams.len();
+                        for s in &streams {
+                            if let Some(o) = s.as_object() {
+                                for k in o.keys() {
+                                    ch_stream_keys.insert(k.clone());
+                                }
+                            }
+                            if has(s, "stream_url") || has(s, "stream_url_n") {
+                                ch_with_tok += 1;
+                            }
+                            *ch_titles
+                                .entry(
+                                    s.get("title")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                )
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            println!("=== REPO {repo} categories={} channels_total={tot_ch} channel_streams_total={tot_ch_streams} with_token={ch_with_tok} streams-per-channel dist={ch_dist:?} channel field union={ch_keys:?} channel-stream field union={ch_stream_keys:?} stream titles={ch_titles:?}",
+                cats.len());
+            // Per-channel detail for first 10 channels (structure only).
+            let mut shown = 0;
+            'outer: for cat in &cats {
+                if let Some(chs) = cat.get("channels").and_then(|v| v.as_array()) {
+                    for c in chs {
+                        if shown >= 10 {
+                            break 'outer;
+                        }
+                        shown += 1;
+                        let streams = c
+                            .get("streams")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let sdesc: Vec<String> = streams
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "{{id:{:?} title:{:?} type:{:?} has_url:{} has_url_n:{}}}",
+                                    s.get("id").map(|v| v.to_string()),
+                                    s.get("title").and_then(|v| v.as_str()),
+                                    s.get("stream_type").and_then(|v| v.as_str()),
+                                    has(s, "stream_url"),
+                                    has(s, "stream_url_n")
+                                )
+                            })
+                            .collect();
+                        println!(
+                            "--- REPO {repo} channel id={:?} name={:?} cat={:?} streams={sdesc:?}",
+                            c.get("id").map(|v| v.to_string()),
+                            c.get("name").and_then(|v| v.as_str()),
+                            cat.get("name").and_then(|v| v.as_str())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Live test (ignored by default): fetch + decrypt every feed from
+    /// the real CDN and assert the shapes. Run with
+    /// `cargo test -- --ignored`. Prints counts only, never URLs.
+    #[tokio::test]
+    #[ignore]
+    async fn live_feeds_fetch_and_decrypt() {
+        let client = ApiClient::new().client;
+        let dir = std::env::temp_dir().join("krira-live-test-feeds");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = fetch_feed(&client, "/001_config.json")
+            .await
+            .expect("config fetches + decrypts");
+        assert_eq!(cfg.get("app_key").and_then(|v| v.as_str()), Some("001"));
+        assert!(cfg.get("config").is_some(), "config has nested config");
+        let live = fetch_feed(&client, "/live.json")
+            .await
+            .expect("live fetches + decrypts");
+        let counts = (
+            live.get("live").and_then(|v| v.as_array()).map(|a| a.len()),
+            live.get("upcoming")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            live.get("ended")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+        );
+        println!("live counts (live, upcoming, ended): {counts:?}");
+        assert!(live.get("status").and_then(|v| v.as_bool()) == Some(true));
+        let channels = fetch_feed(&client, "/channels.json")
+            .await
+            .expect("channels fetches + decrypts");
+        let playlists = channels
+            .get("playlists")
+            .and_then(|p| p.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        println!("channel playlists: {playlists}");
+        assert!(playlists > 0);
+        let categories = channels
+            .get("categories")
+            .and_then(|p| p.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        println!("channel categories: {categories}");
+        assert!(categories > 0);
+        let highlights = fetch_feed(&client, "/highlights.json")
+            .await
+            .expect("highlights fetches + decrypts");
+        let n = highlights
+            .get("highlights")
+            .and_then(|p| p.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        println!("highlights: {n}");
+        assert!(n > 0);
+        let scores = fetch_feed(&client, "/scores.json")
+            .await
+            .expect("scores fetches + decrypts");
+        assert!(scores.get("matches").is_some());
+    }
+
+    /// Step 0 follow-up (WORKER C): scan the merged feed for events
+    /// with MIXED availability (some streams tokened, some not) so the
+    /// honest-picker UI can be screenshotted on a real event. Counts
+    /// and team names only — never tokens or URLs.
+    #[tokio::test]
+    #[ignore]
+    async fn step0_mixed_availability_scan() {
+        let client = ApiClient::new().client;
+        let dir = std::env::temp_dir().join("krira-mixed-scan");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let (result, _merged) = load_merged_live_feeds(&client, &dir, true)
+            .await
+            .expect("merged live feeds load");
+        for (section, events) in [
+            ("live", &result.live),
+            ("upcoming", &result.upcoming),
+            ("ended", &result.ended),
+        ] {
+            let mut with_streams = 0usize;
+            let mut mixed = 0usize;
+            let mut all_avail = 0usize;
+            let mut none_avail = 0usize;
+            for ev in events {
+                let total = ev.streams.len();
+                if total == 0 {
+                    continue;
+                }
+                with_streams += 1;
+                let avail = ev.streams.iter().filter(|s| s.has_token).count();
+                if avail == total {
+                    all_avail += 1;
+                } else if avail == 0 {
+                    none_avail += 1;
+                } else {
+                    mixed += 1;
+                    println!(
+                        "MIXED {section} id={} {} vs {} total={total} available={avail}",
+                        ev.id, ev.team1.name, ev.team2.name
+                    );
+                }
+            }
+            println!(
+                "SCAN {section}: with_streams={with_streams} all_available={all_avail} mixed={mixed} none_available={none_avail}"
+            );
+        }
+    }
+
+    /// Step 0 (WORKER C, 2026-12-03): fresh-token hunt. Fetch live.json
+    /// for both repos from every CDN host the app knows and compare
+    /// server_time_utc + token presence. Structure/counts only — never
+    /// prints tokens or URLs.
+    #[tokio::test]
+    #[ignore]
+    async fn step0_fresh_token_hunt() {
+        let client = ApiClient::new().client;
+        fn has_token(s: &serde_json::Value) -> bool {
+            s.get("stream_url")
+                .and_then(|v| v.as_str())
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+                || s.get("stream_url_n")
+                    .and_then(|v| v.as_str())
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false)
+        }
+        let hosts: [(&str, &str); 4] = [
+            ("jsdelivr", "https://cdn.jsdelivr.net/gh/"),
+            ("fastly", "https://fastly.jsdelivr.net/gh/"),
+            ("raw", "https://raw.githubusercontent.com/"),
+            ("statically", "https://cdn.statically.io/gh/"),
+        ];
+        for repo in [FEED_PRIMARY_REPO, FEED_MIRROR_REPO] {
+            for (host_name, base) in hosts {
+                // raw.githubusercontent / statically use a different
+                // path shape than the jsDelivr hosts.
+                let url = match host_name {
+                    "raw" => format!("{base}{repo}/main/live.json"),
+                    "statically" => format!("{base}{repo}/main/live.json"),
+                    _ => format!("{base}{repo}@main/live.json"),
+                };
+                let resp = match client.get(&url).send().await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        println!("HUNT repo={repo} host={host_name}: request failed");
+                        continue;
+                    }
+                };
+                let status = resp.status().as_u16();
+                if !resp.status().is_success() {
+                    println!("HUNT repo={repo} host={host_name}: HTTP {status}");
+                    continue;
+                }
+                let body = match resp.text().await {
+                    Ok(b) => b,
+                    Err(_) => {
+                        println!("HUNT repo={repo} host={host_name}: read failed");
+                        continue;
+                    }
+                };
+                let feed = match decrypt_feed(&body) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        println!("HUNT repo={repo} host={host_name}: decrypt failed: {e}");
+                        continue;
+                    }
+                };
+                let server_time = feed
+                    .get("server_time_utc")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string();
+                let mut summary = String::new();
+                for sec in ["live", "upcoming", "ended"] {
+                    let arr = feed
+                        .get(sec)
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut streams = 0usize;
+                    let mut with_token = 0usize;
+                    for ev in &arr {
+                        if let Some(ss) = ev.get("streams").and_then(|v| v.as_array()) {
+                            streams += ss.len();
+                            with_token += ss.iter().filter(|s| has_token(s)).count();
+                        }
+                    }
+                    summary.push_str(&format!(
+                        " {sec}={}ev/{}st/{}tok",
+                        arr.len(),
+                        streams,
+                        with_token
+                    ));
+                }
+                println!("HUNT repo={repo} host={host_name}: server_time={server_time}{summary}");
+            }
+        }
+    }
+}
