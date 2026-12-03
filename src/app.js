@@ -81,7 +81,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'Krira TV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.2.1');
+      return Promise.resolve('0.3.0');
     case 'resolve_stream':
     case 'resolve_channel': {
       const u = new URLSearchParams(location.search).get('mockStream');
@@ -104,15 +104,19 @@ async function invoke(cmd, args) {
 
 const $ = (id) => document.getElementById(id);
 const els = {
-  tabs: document.querySelectorAll('#tabs .tab'),
+  sideTabs: document.querySelectorAll('#sidebar .side-item[data-tab]'),
   search: $('searchInput'),
   searchWrap: $('searchWrap'),
   btnSearchToggle: $('btnSearchToggle'),
   btnSearchClose: $('btnSearchClose'),
   btnTheme: $('btnTheme'),
-  navrow: $('navrow'),
   favFilter: $('btnFavFilter'),
   refresh: $('btnRefresh'),
+  sideMatches: $('sideMatches'),
+  countLive: $('countLive'),
+  countUpcoming: $('countUpcoming'),
+  countEnded: $('countEnded'),
+  sideVersion: $('sideVersion'),
   topbar: $('topbar'),
   tbWinControls: $('tbWinControls'),
   tbWinMin: $('tb-win-min'),
@@ -121,7 +125,6 @@ const els = {
   appVersion: $('appVersion'),
   aboutVersion: $('aboutVersion'),
   // home
-  statusSeg: $('statusSeg'),
   sportChips: $('sportChips'),
   homeStatus: $('homeStatus'),
   homeLoading: $('homeLoading'),
@@ -152,13 +155,9 @@ const els = {
   // settings
   qualityPref: $('qualityPref'),
   forceLow: $('forceLow'),
-  // stream modal
-  streamModal: $('streamModal'),
-  streamModalSub: $('streamModalSub'),
-  streamOptions: $('streamOptions'),
-  btnCloseStreams: $('btnCloseStreams'),
   toast: $('toast'),
-  // feed health banner (degraded feed / dynamic keys)
+  // feed health banner (degraded feed only — v0.3.0 removed the
+  // dynamic-keys note; the limitation is no longer announced)
   feedBanner: $('feedBanner'),
 };
 
@@ -181,11 +180,10 @@ const state = {
   highlights: [],
   scoresCache: {},
   heroScores: {}, // sport -> get_scores list, for the hero scoreboard only
+  rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  config: null,
-  dynamicKeysRequired: false,
-  dynamicKeysAvailable: true,
-  version: '0.2.1',
+  version: '0.3.0',
+  expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false },
   qualityPref: localStorage.getItem('krira.quality') || 'auto',
   forceLow: localStorage.getItem('krira.forceLow') === '1',
@@ -386,7 +384,7 @@ function fmtTime(ev) {
 
 function teamLogo(team, cls) {
   const name = (team && team.name) || '?';
-  const letter = esc(name.trim().charAt(0).toUpperCase());
+  const letter = esc(name.trim().charAt(0).toUpperCase() || '?');
   const logo = team && team.logo;
   if (logo) {
     return `<img class="${cls}" src="${esc(logo)}" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;${cls} logo-fallback&quot;>${letter}</span>'">`;
@@ -403,12 +401,11 @@ function showSkeletons(el, n, cls) {
 
 function switchTab(tab) {
   state.tab = tab;
-  els.tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-  // Favourites + the Live/Upcoming/Ended seg filter home events only,
-  // so they hide on the other tabs; tabs and Refresh stay everywhere.
+  els.sideTabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  // The sidebar MATCHES section filters home events only, so it hides
+  // on the other tabs; the Favourites item stays everywhere.
   const homeOnly = tab === 'home';
-  els.statusSeg.classList.toggle('hidden', !homeOnly);
-  els.favFilter.classList.toggle('hidden', !homeOnly);
+  if (els.sideMatches) els.sideMatches.classList.toggle('hidden', !homeOnly);
   Object.entries(VIEWS).forEach(([key, id]) => {
     const sec = $(id);
     sec.classList.toggle('hidden', key !== tab);
@@ -451,6 +448,23 @@ function buildSportChips() {
   sports.forEach((s) => els.sportChips.appendChild(mk(s, s)));
 }
 
+// Sidebar MATCHES rows are the Live / Upcoming / Ended filter (the
+// v0.2.0 status pills moved here in v0.3.0). Same filter, same
+// render — only the control moved.
+function setStatusFilter(status) {
+  state.statusFilter = status;
+  document.querySelectorAll('.side-match').forEach((x) => x.classList.toggle('active', x.dataset.status === status));
+  renderEvents();
+}
+
+// Sidebar count badges show the live feed totals, not the filtered
+// view — the numbers in the crop (21 / 593 / 38) are feed counts.
+function updateMatchCounts() {
+  if (els.countLive) els.countLive.textContent = state.events.live.length;
+  if (els.countUpcoming) els.countUpcoming.textContent = state.events.upcoming.length;
+  if (els.countEnded) els.countEnded.textContent = state.events.ended.length;
+}
+
 function filteredEvents() {
   const list = state.events[state.statusFilter] || [];
   const q = state.query.trim().toLowerCase();
@@ -467,14 +481,82 @@ function filteredEvents() {
   });
 }
 
-function statusBadge(ev) {
-  const s = (ev.status || '').toLowerCase();
-  if (s === 'live' || state.statusFilter === 'live') return '<span class="badge live"><span class="live-dot"></span>LIVE</span>';
-  if (s === 'ended' || s === 'finished' || s === 'ft') return '<span class="badge ended">Ended</span>';
-  return '<span class="badge upcoming">' + esc(fmtTime(ev)) + '</span>';
+// --- row scores (v0.3.0 mini-cards) --------------------------------------
+// The events feed carries no scores, so each row's big score comes
+// from the Scores feed, joined on team names — the same join the hero
+// already does. Exact-name index per sport (O(1) per row, so a
+// 600-row Upcoming list stays cheap); live rows fall back to the
+// hero's fuzzy join, since a live score is the one users watch.
+function buildScoreIndex(list) {
+  const idx = new Map();
+  (list || []).forEach((m) => {
+    const f = scoreFields(m);
+    const a = normName(f.t1);
+    const b = normName(f.t2);
+    if (!a || !b) return;
+    idx.set(a + '|' + b, m);
+    idx.set(b + '|' + a, m);
+  });
+  return idx;
 }
 
-// --- stream availability (honest picker) -----------------------------------
+function rowScoreFor(ev) {
+  const sport = heroScoreSport(ev);
+  const list = state.heroScores[sport];
+  if (!list) return null;
+  const idx = state.rowScoreIndex[sport];
+  let m = null;
+  if (idx) {
+    const a = normName(ev.team1 && ev.team1.name);
+    const b = normName(ev.team2 && ev.team2.name);
+    m = (a && b) ? (idx.get(a + '|' + b) || null) : null;
+  }
+  // Live rows get the fuzzy join too — the exact index misses when
+  // the feeds spell a team differently ("Man City" vs
+  // "Manchester City"). Upcoming/ended lists are big, so they stay
+  // exact-only; their rows show kickoff / FT without a score.
+  if (!m && (ev.status || '').toLowerCase() === 'live') m = findScoreMatch(ev, list);
+  if (!m) return null;
+  const f = scoreFields(m);
+  const elapsed = m.status && typeof m.status === 'object' ? m.status.elapsed : null;
+  const clockMatch = String(f.status || '').match(/(\d+)'/);
+  const clock = elapsed != null ? elapsed + "'" : (clockMatch ? clockMatch[0] : '');
+  return { s1: f.s1, s2: f.s2, scoreText: f.scoreText, clock };
+}
+
+// Prefetch the Scores feed for every sport once the events land, so
+// row scores fill in without blocking the first render. Best-effort:
+// a sport that fails just leaves its rows unscored.
+async function ensureRowScores() {
+  await Promise.all(['football', 'cricket', 'other'].map(async (sport) => {
+    if (state.heroScores[sport]) return;
+    try {
+      const list = asArray(await invoke('get_scores', { sport }));
+      state.heroScores[sport] = list;
+      state.rowScoreIndex[sport] = buildScoreIndex(list);
+    } catch { state.heroScores[sport] = []; }
+  }));
+  if (state.tab === 'home' && state.loaded.home) renderEvents();
+}
+
+function fmtKickoffTime(ev) {
+  const ts = ev.start_timestamp ? ev.start_timestamp * 1000
+    : ev.start_time_utc ? Date.parse(ev.start_time_utc) : NaN;
+  if (!isFinite(ts)) return '—';
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+// Deterministic band colour per team name (A2 hero's team-colour
+// bands): the feed carries no team colours, so a name hash picks a
+// stable hue — the same team always gets the same band.
+function teamBandColor(name) {
+  let h = 0;
+  const s = String(name || '?');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return `hsl(${h % 360} 55% 42%)`;
+}
+
+// --- stream availability ---------------------------------------------------
 // The backend flags every stream with has_token / token_source; a
 // missing flag (mock data only) counts as available so the demo still
 // plays. A tokenless stream is listed, greyed out and never resolved.
@@ -497,17 +579,15 @@ function streamsLabel(streams) {
 
 // Degraded-feed banner: shown when the live list has streams but none
 // of them carries a token anywhere the app can fetch — the feed is
-// degraded upstream and no client-side retry will fix it. Also notes
-// when dynamic keys are required but unavailable.
+// degraded upstream and no client-side retry will fix it. (v0.3.0: the
+// dynamic-keys note is gone — that limitation is no longer announced,
+// some servers just stay unplayable silently.)
 function updateFeedBanner() {
   const liveStreams = state.events.live.flatMap((ev) => (Array.isArray(ev.streams) ? ev.streams : []));
   const { total, available } = streamAvailability(liveStreams);
   const notes = [];
   if (state.events.live.length > 0 && total > 0 && available === 0) {
     notes.push('Feed degraded: the live matches list ' + total + ' server' + (total === 1 ? '' : 's') + ' but none has a playable stream URL right now. This is an upstream feed problem — try again later.');
-  }
-  if (state.dynamicKeysRequired && !state.dynamicKeysAvailable) {
-    notes.push('Dynamic keys unavailable: the server wants v2 keys but this build cannot fetch them, so some servers may stay unplayable.');
   }
   if (!notes.length) {
     els.feedBanner.classList.add('hidden');
@@ -582,6 +662,12 @@ async function fillHeroScore(ev, gen) {
   } catch (_) { /* scores are a bonus — the hero stands without them */ }
 }
 
+// A2 Skyline hero (v0.3.0): a big white card (light) / dark card with
+// the two teams' colours as thin bands on its left edge, a 72px
+// sky-blue score, LIVE + "FEATURED • LEAGUE • ROUND" eyebrow, and a
+// meta line (clock • kickoff • streams) with the Play fastest button.
+// The score still comes from the Scores feed join (fillHeroScore) —
+// a miss leaves the score as dashes, never a guessed number.
 function renderHero(ev) {
   heroGen++;
   const gen = heroGen;
@@ -592,27 +678,32 @@ function renderHero(ev) {
   const card = document.createElement('article');
   card.className = 'hero-card';
   card.tabIndex = 0;
-  const tournLogo = ev.tournament && ev.tournament.logo
-    ? `<img class="hero-t-logo" src="${esc(ev.tournament.logo)}" alt="" loading="lazy" onerror="this.remove()">`
-    : '';
   const round = (ev.match_type && ev.match_type.name) || '';
+  const league = (ev.tournament && ev.tournament.name) || 'Live';
+  const sportName = (ev.sport && ev.sport.name) || '';
+  const t1name = (ev.team1 && ev.team1.name) || '';
+  const t2name = (ev.team2 && ev.team2.name) || '';
+  // Some events (snooker, darts) carry no team names at all — the feed
+  // has nothing to show. The hero then carries the tournament as one
+  // centred title instead of two blank names and a meaningless score.
+  const nameless = !t1name && !t2name;
   card.innerHTML = `
+    <span class="hero-bands" aria-hidden="true"><i style="background:${teamBandColor(t1name || league)}"></i><i style="background:${teamBandColor(t2name || sportName || league)}"></i></span>
     <div class="hero-top">
-      <span class="hero-tourn">${tournLogo}<span>${esc((ev.tournament && ev.tournament.name) || 'Live')}</span></span>
       <span class="hero-live"><span class="live-dot"></span>LIVE</span>
+      <span class="hero-eyebrow">Featured · <span class="hero-league">${esc(league)}</span>${round ? ` · <span class="hero-round">${esc(round)}</span>` : ''}</span>
     </div>
     <div class="hero-main">
-      <span class="hero-team">${teamLogo(ev.team1, 'hero-crest')}<span class="hero-team-name">${esc(ev.team1 && ev.team1.name)}</span></span>
+      ${nameless
+        ? `<span class="hero-team-name hero-team-single">${esc(league)}</span>`
+        : `<span class="hero-team-name">${esc(t1name)}</span>
       <span class="hero-score">
         <span class="hero-nums"><b>–</b><span class="hero-dash">–</span><b>–</b></span>
-        <span class="hero-clock"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>LIVE</span></span>
       </span>
-      <span class="hero-team">${teamLogo(ev.team2, 'hero-crest')}<span class="hero-team-name">${esc(ev.team2 && ev.team2.name)}</span></span>
+      <span class="hero-team-name">${esc(t2name)}</span>`}
     </div>
     <div class="hero-foot">
-      ${round ? `<span class="hero-chip hero-round">${esc(round)}</span>` : ''}
-      <span class="hero-chip"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg><span>${esc(fmtTime(ev))}</span></span>
-      <span class="hero-chip hero-streams"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg><span>${esc(streamsLabel(streams))}</span></span>
+      <span class="hero-meta"><span class="hero-clock"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>LIVE</span></span><span class="hero-sep">·</span><span>Kickoff ${esc(fmtTime(ev))}</span><span class="hero-sep">·</span><span>${esc(streamsLabel(streams))} available</span></span>
       <button class="hero-star star ${fav ? 'fav' : ''}" type="button" title="Favourite" aria-label="Favourite">${fav ? '★' : '☆'}</button>
       <button class="hero-cta" type="button"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg><span>Play fastest</span></button>
     </div>`;
@@ -637,10 +728,19 @@ function renderHero(ev) {
   fillHeroScore(ev, gen);
 }
 
+// Mini-card rows (v0.3.0, from the user's LIVE NOW rail): every match
+// in every list — Live, Upcoming, Ended, every league group — is the
+// same card: crest circles + two team names stacked on the left, a BIG
+// score on the right, clock • streams underneath. Live shows the score
+// (or dashes when the Scores feed has no join); upcoming shows the
+// kickoff time instead of a score; ended shows the final score (or FT).
+const GROUP_CAP = 5;
+
 function renderEvents() {
   const list = filteredEvents();
   els.homeEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.home);
   els.eventList.innerHTML = '';
+  updateMatchCounts();
   // Hero: the top live match, kept above the groups; it is not repeated
   // as a row below. Any other status shows rows only.
   const heroEv = (state.statusFilter === 'live' && list.length) ? list[0] : null;
@@ -660,26 +760,57 @@ function renderEvents() {
       ? `<img class="t-logo" src="${esc(g.logo)}" alt="" loading="lazy" onerror="this.remove()">`
       : '';
     gh.innerHTML = `<div class="t-head">${logo}<span class="t-name">${esc(name)}</span><span class="t-count">${g.items.length} match${g.items.length === 1 ? '' : 'es'}</span></div>`;
-    const rows = document.createElement('div');
-    rows.className = 'event-rows';
-    g.items.forEach((ev) => {
+    const rowsEl = document.createElement('div');
+    rowsEl.className = 'event-rows';
+    const expanded = state.expandedGroups.has(name);
+    const shown = expanded ? g.items : g.items.slice(0, GROUP_CAP);
+    shown.forEach((ev) => {
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'event-row';
       const streams = Array.isArray(ev.streams) ? ev.streams : [];
       const fav = state.favourites.has('ev:' + ev.id);
+      const status = (ev.status || '').toLowerCase();
+      const isLive = status === 'live' || state.statusFilter === 'live';
+      const isEnded = status === 'ended' || status === 'finished' || status === 'ft';
+      const rs = rowScoreFor(ev);
+      // Meta is built from parts and joined, so a missing clock never
+      // leaves a doubled separator ("LIVE • • 1 stream").
+      const sep = '<span class="mc-sep">•</span>';
+      let big = '';
+      let meta = '';
+      if (isLive) {
+        big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
+          ? `${esc(rs.s1)} – ${esc(rs.s2)}`
+          : (rs && rs.scoreText ? esc(rs.scoreText) : '– –');
+        const parts = ['<span class="mc-live"><span class="live-dot"></span>LIVE</span>'];
+        if (rs && rs.clock) parts.push(`<span>${esc(rs.clock)}</span>`);
+        parts.push(`<span>${esc(streamsLabel(streams))}</span>`);
+        meta = parts.join(sep);
+      } else if (isEnded) {
+        big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
+          ? `${esc(rs.s1)} – ${esc(rs.s2)}`
+          : (rs && rs.scoreText ? esc(rs.scoreText) : 'FT');
+        meta = ['<span>FT</span>', `<span>${esc(streamsLabel(streams))}</span>`].join(sep);
+      } else {
+        big = esc(fmtKickoffTime(ev));
+        meta = [`<span>${esc(fmtTime(ev))}</span>`, `<span>${esc(streamsLabel(streams))}</span>`].join(sep);
+      }
+      // Nameless events (snooker, darts) show tournament + sport
+      // instead of two blank team names — the feed has nothing else.
+      const t1name = (ev.team1 && ev.team1.name) || '';
+      const t2name = (ev.team2 && ev.team2.name) || '';
+      const nameless = !t1name && !t2name;
+      const line1 = nameless ? ((ev.tournament && ev.tournament.name) || 'Live event') : t1name;
+      const line2 = nameless ? ((ev.sport && ev.sport.name) || '') : t2name;
       row.innerHTML = `
-        <span class="ev-status">${statusBadge(ev)}</span>
-        <span class="ev-teams">
-          <span class="ev-team">${teamLogo(ev.team1, 'team-logo')}<span class="team-name">${esc(ev.team1 && ev.team1.name)}</span></span>
-          <span class="ev-vs">vs</span>
-          <span class="ev-team">${teamLogo(ev.team2, 'team-logo')}<span class="team-name">${esc(ev.team2 && ev.team2.name)}</span></span>
+        <span class="mc-crests">${teamLogo(ev.team1, 'mc-crest')}${teamLogo(ev.team2, 'mc-crest')}</span>
+        <span class="mc-teams">
+          <span class="mc-team"><span class="team-name">${esc(line1)}</span></span>
+          ${line2 ? `<span class="mc-team"><span class="team-name">${esc(line2)}</span></span>` : ''}
+          <span class="mc-meta">${meta}</span>
         </span>
-        <span class="ev-meta">
-          ${ev.match_type && ev.match_type.name ? `<span class="badge">${esc(ev.match_type.name)}</span>` : ''}
-          <span class="ev-time">${esc(fmtTime(ev))}</span>
-        </span>
-        <span class="ev-streams">${esc(streamsLabel(streams))}</span>
+        <span class="mc-score">${big}</span>
         <span class="star ${fav ? 'fav' : ''}" data-star="ev:${esc(ev.id)}" title="Favourite">${fav ? '★' : '☆'}</span>`;
       row.querySelector('[data-star]').addEventListener('click', (e) => {
         e.stopPropagation();
@@ -691,9 +822,23 @@ function renderEvents() {
       });
       row.addEventListener('click', () => playEventFastest(ev));
       row.addEventListener('pointerenter', () => prefetchEvent(ev));
-      rows.appendChild(row);
+      rowsEl.appendChild(row);
     });
-    gh.appendChild(rows);
+    gh.appendChild(rowsEl);
+    // A2 "View all": groups longer than the cap show the rest on
+    // demand instead of rendering hundreds of rows up front.
+    if (g.items.length > GROUP_CAP) {
+      const va = document.createElement('button');
+      va.type = 'button';
+      va.className = 't-viewall';
+      va.textContent = expanded ? 'Show less' : `View all (${g.items.length}) ›`;
+      va.addEventListener('click', () => {
+        if (state.expandedGroups.has(name)) state.expandedGroups.delete(name);
+        else state.expandedGroups.add(name);
+        renderEvents();
+      });
+      gh.appendChild(va);
+    }
     els.eventList.appendChild(gh);
   });
 }
@@ -721,8 +866,10 @@ async function loadEvents(force) {
     els.homeStatus.textContent =
       `${state.events.live.length} live · ${state.events.upcoming.length} upcoming · ${state.events.ended.length} ended` +
       (state.mirrorServerTime ? ` · token feed ${state.mirrorServerTime}` : ' · token feed unavailable') +
-      (state.dynamicKeysRequired && !state.dynamicKeysAvailable ? ' · dynamic keys unavailable' : '') +
       (MOCK ? ' · demo data (no desktop shell)' : '');
+    // Row scores fill in once the Scores feed answers; the first
+    // render already happened above, this re-renders with scores.
+    ensureRowScores();
   } catch (e) {
     els.homeLoading.classList.add('hidden');
     els.homeError.innerHTML = `Could not load live events: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryEvents" type="button">Retry</button>`;
@@ -808,6 +955,15 @@ async function raceStreams(options) {
       return opt;
     } catch (e) {
       opt.failReason = shortFailReason(e);
+      // A hard block (403/404 on the manifest) means this server is
+      // known-dead for this match: it sorts last and is never picked
+      // as the best while an alternative exists. It is NOT deleted —
+      // when it is the only server, playOptions still tries it in the
+      // player (the probe is a plain fetch, not the player's own
+      // resolve). A timeout or other transient failure keeps the
+      // server listed, sorted last — it may still play when tried
+      // directly.
+      if (/blocked \(403\)|not found \(404\)/.test(opt.failReason)) opt.available = false;
       opt.latencyMs = null;
       return null;
     }
@@ -838,28 +994,16 @@ function prefetchEvent(ev) {
   return p;
 }
 
-async function playEventFastest(ev) {
-  const streams = Array.isArray(ev.streams) ? ev.streams : [];
-  if (!streams.length) {
-    toast('No streams listed for this match yet.');
-    return;
-  }
-  const title = `${(ev.team1 && ev.team1.name) || '?'} vs ${(ev.team2 && ev.team2.name) || '?'}`;
-  const playCtx = {
-    title,
-    sub: `${(ev.tournament && ev.tournament.name) || ''} · ${fmtTime(ev)}`,
-    isLive: (ev.status || '').toLowerCase() === 'live',
-  };
-  // No playable server at all: straight to the picker so the
-  // unavailable marking (with its real cause) is visible.
-  if (!streams.some(streamAvailable)) {
-    openStreamPicker(title, buildEventOptions(ev), playCtx);
-    return;
-  }
-  const hit = prefetchCache[ev.id];
-  const options = (hit && Date.now() - hit.at < 60000) ? hit.options : buildEventOptions(ev);
-  const raceP = (hit && Date.now() - hit.at < 60000) ? hit.promise : raceStreams(options);
-  const race = await raceP.catch(() => null);
+// --- direct play (v0.3.0) -------------------------------------------------
+// Match click plays directly with the best server — there is no stream
+// picker any more. The race winner plays at once; when nothing yields
+// a manifest inside the 5 s cap, the best available server still plays
+// (the player resolves it and fails over to the next available server
+// on failure), so the cap never blocks playback. Servers known
+// failed/blocked (403/404 in the race) are already marked unavailable
+// and are skipped both here and by the player's failover.
+async function playOptions(options, playCtx, racePromise) {
+  const race = racePromise ? await racePromise.catch(() => null) : null;
   const winner = race && race.winner;
   if (winner) {
     // Play now; when the stragglers settle, re-sort the player's list
@@ -868,20 +1012,48 @@ async function playEventFastest(ev) {
     playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, options.indexOf(winner));
     return;
   }
-  // Nothing yielded a manifest in 5 s: show the picker immediately
-  // with the results so far (latencies where measured, failure reasons
-  // where not) so the user can still try a server by hand; stragglers
-  // re-render the picker when they settle.
-  if (race && race.done) {
-    race.done.then(() => {
-      if (pickerState && pickerState.options === options) renderPickerRows();
-    });
-  } else { sortOptionsByLatency(options); markFastest(options); }
-  openStreamPicker(title, options, playCtx);
+  sortOptionsByLatency(options);
+  markFastest(options);
+  let first = options.findIndex((o) => o.available !== false);
+  if (first < 0) {
+    // Every server is known-blocked — still try the least-bad one in
+    // the player instead of giving up here: the race probe is a plain
+    // manifest fetch, not the player's own resolve, so a 403 there
+    // does not prove the player cannot play it. If it truly fails,
+    // the player's failover / error overlay handles it.
+    if (!options.length) {
+      toast('No playable streams listed right now.');
+      return;
+    }
+    first = 0;
+  }
+  playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, first);
 }
 
-function openEventStreams(ev) {
-  playEventFastest(ev);
+async function playEventFastest(ev) {
+  const streams = Array.isArray(ev.streams) ? ev.streams : [];
+  if (!streams.length) {
+    toast('No streams listed for this match yet.');
+    return;
+  }
+  const t1name = (ev.team1 && ev.team1.name) || '';
+  const t2name = (ev.team2 && ev.team2.name) || '';
+  const title = (t1name && t2name) ? `${t1name} vs ${t2name}`
+    : ((ev.tournament && ev.tournament.name) || 'Live event');
+  const playCtx = {
+    title,
+    sub: `${(ev.tournament && ev.tournament.name) || ''} · ${fmtTime(ev)}`,
+    isLive: (ev.status || '').toLowerCase() === 'live',
+  };
+  if (!streams.some(streamAvailable)) {
+    toast('No playable streams listed for this match yet.');
+    return;
+  }
+  const hit = prefetchCache[ev.id];
+  const fresh = hit && Date.now() - hit.at < 60000;
+  const options = fresh ? hit.options : buildEventOptions(ev);
+  const raceP = fresh ? hit.promise : raceStreams(options);
+  await playOptions(options, playCtx, raceP);
 }
 
 function openChannelStreams(ch) {
@@ -908,54 +1080,14 @@ function openChannelStreams(ch) {
     toast('This channel has no playable stream URL in the feed right now.');
     return;
   }
-  openStreamPicker(ch.name || 'Channel', opts, { title: ch.name || 'Channel', sub: ch.category || '', isLive: true });
+  // Multi-stream channels play directly too (v0.3.0): race the
+  // servers, play the fastest, fail over inside the player.
+  playOptions(opts, { title: ch.name || 'Channel', sub: ch.category || '', isLive: true }, raceStreams(opts));
 }
 
-// Latency-ranked picker: fastest first, each row showing its measured
-// latency beside its name ("DAZN 1 — 240ms") and the fastest carrying
-// its badge. Servers with no measurement yet show no latency value.
-let pickerState = null;
-
-function renderPickerRows() {
-  if (!pickerState) return;
-  const { options, playCtx } = pickerState;
-  els.streamOptions.innerHTML = '';
-  options.forEach((opt) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'stream-opt' + (opt.available === false ? ' unavailable' : '') + (opt.fastest ? ' fastest' : '');
-    const lat = fmtLatency(opt.latencyMs);
-    b.innerHTML = `<span class="stream-opt-play" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg></span><span class="stream-opt-label">${esc(opt.label)}</span>${opt.fastest ? '<span class="stream-opt-fastest">Fastest</span>' : ''}${lat ? `<span class="stream-opt-lat">${esc(lat)}</span>` : ''}${opt.available === false ? `<span class="stream-opt-unavail">Unavailable${opt.failReason ? ' — ' + esc(opt.failReason) : ''}</span>` : (opt.failReason ? `<span class="stream-opt-sub">Failed: ${esc(opt.failReason)}</span>` : (opt.sub ? `<span class="stream-opt-sub">${esc(opt.sub)}</span>` : ''))}`;
-    if (opt.fastest) {
-      const auto = document.createElement('span');
-      auto.className = 'stream-opt-auto';
-      auto.textContent = 'Auto-plays on click';
-      b.appendChild(auto);
-    }
-    b.onclick = () => {
-      // A tokenless server explains itself instead of failing on a
-      // bare resolve error; the player never sees it.
-      if (opt.available === false) {
-        toast('“' + opt.label + '” ' + (opt.failReason ? opt.failReason : 'has no stream URL in the feed right now') + ' — pick an available server.');
-        return;
-      }
-      els.streamModal.classList.add('hidden');
-      pickerState = null;
-      playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, options.indexOf(opt));
-    };
-    els.streamOptions.appendChild(b);
-  });
-}
-
-function openStreamPicker(heading, options, playCtx) {
-  const total = options.length;
-  const available = options.filter((o) => o.available !== false).length;
-  els.streamModalSub.textContent = heading + ` — ${available} of ${total} server${total === 1 ? '' : 's'} available`;
-  pickerState = { options, playCtx };
-  renderPickerRows();
-  els.streamModal.classList.remove('hidden');
-}
-
+// The resolved server list is handed to the player whole (sorted by
+// measured latency, winner first): server switching stays available
+// inside the player settings, and its failover walks the same list.
 function playStreams(title, sub, isLive, streams, index) {
   window.KriraPlayer.setQualityPref(state.qualityPref, state.forceLow);
   window.KriraPlayer.open({ title, sub, isLive, streams, streamIndex: index || 0 });
@@ -1247,12 +1379,8 @@ function applySettingsToPlayer() {
 
 // --- wiring -------------------------------------------------------------------
 
-els.tabs.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
-els.statusSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
-  state.statusFilter = b.dataset.status;
-  els.statusSeg.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
-  renderEvents();
-}));
+els.sideTabs.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+document.querySelectorAll('.side-match').forEach((b) => b.addEventListener('click', () => setStatusFilter(b.dataset.status)));
 els.scoreSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
   state.scoreSport = b.dataset.sport;
   els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
@@ -1265,18 +1393,19 @@ els.search.addEventListener('input', (e) => {
   else if (state.tab === 'highlights') renderHighlights();
 });
 els.favFilter.addEventListener('click', () => {
-  state.favOnly = !state.favOnly;
+  // Favourites lives in the sidebar on every tab. From another tab it
+  // jumps home and turns the filter on; on Home it toggles.
+  const toHome = state.tab !== 'home';
+  if (toHome) switchTab('home');
+  state.favOnly = toHome ? true : !state.favOnly;
   els.favFilter.classList.toggle('active', state.favOnly);
   els.favFilter.setAttribute('aria-pressed', String(state.favOnly));
   if (state.tab === 'home') renderEvents();
   else if (state.tab === 'channels') renderChannels();
 });
 els.refresh.addEventListener('click', refreshAll);
-els.btnCloseStreams.addEventListener('click', () => { els.streamModal.classList.add('hidden'); pickerState = null; });
-els.streamModal.addEventListener('click', (e) => { if (e.target === els.streamModal) { els.streamModal.classList.add('hidden'); pickerState = null; } });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !els.streamModal.classList.contains('hidden')) { els.streamModal.classList.add('hidden'); pickerState = null; }
-  else if (e.key === 'Escape' && isSearchOpen()) setSearchOpen(false);
+  if (e.key === 'Escape' && isSearchOpen()) setSearchOpen(false);
 });
 
 els.qualityPref.value = state.qualityPref;
@@ -1302,12 +1431,6 @@ els.forceLow.addEventListener('change', () => {
   } catch { /* keep the default */ }
   els.appVersion.textContent = 'v' + state.version;
   els.aboutVersion.textContent = state.version;
-  try {
-    state.config = await invoke('get_config').catch(() => null);
-    if (state.config) {
-      state.dynamicKeysRequired = state.config.dynamic_keys_required === true;
-      state.dynamicKeysAvailable = state.config.dynamic_keys_available !== false;
-    }
-  } catch { /* optional */ }
+  if (els.sideVersion) els.sideVersion.textContent = state.version;
   await loadEvents(false);
 })();

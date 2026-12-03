@@ -13,9 +13,63 @@
 </head>
 <body>
 <div id="app">
+  <!-- Sidebar (v0.3.0: A3 Paper Play rail structure in A2 Skyline
+       colours — replaces the v0.2.0 top nav row). Nav sections, then a
+       MATCHES section whose Live / Upcoming / Ended rows act as the
+       home filter and carry live feed-count badges. The topbar above
+       the content keeps brand, search, theme switch and window
+       controls; the sidebar is not a window-drag region. -->
+  <aside id="sidebar" aria-label="Navigation">
+    <nav class="side-nav" aria-label="Sections">
+      <button class="side-item active" data-tab="home" type="button">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>
+        <span>Home</span>
+      </button>
+      <button class="side-item" data-tab="channels" type="button">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        <span>Channels</span>
+      </button>
+      <button class="side-item" data-tab="highlights" type="button">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5Z" fill="currentColor" stroke="none"/></svg>
+        <span>Highlights</span>
+      </button>
+      <button class="side-item" data-tab="scores" type="button">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+        <span>Scores</span>
+      </button>
+      <button class="side-item" data-tab="settings" type="button">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg>
+        <span>Settings</span>
+      </button>
+      <button class="side-item" id="btnFavFilter" type="button" title="Show favourites only" aria-pressed="false">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 14.9 8.6l5.6.8-4 4 .9 5.6L12 16.2 6.6 19l.9-5.6-4-4 5.6-.8Z"/></svg>
+        <span>Favourites</span>
+      </button>
+    </nav>
+    <div class="side-matches" id="sideMatches">
+      <div class="side-sec">Matches</div>
+      <button class="side-match active" data-status="live" type="button">
+        <span class="live-dot"></span><span>Live</span><span class="side-count" id="countLive">0</span>
+      </button>
+      <button class="side-match" data-status="upcoming" type="button">
+        <span>Upcoming</span><span class="side-count" id="countUpcoming">0</span>
+      </button>
+      <button class="side-match" data-status="ended" type="button">
+        <span>Ended</span><span class="side-count" id="countEnded">0</span>
+      </button>
+    </div>
+    <div class="side-foot">
+      <button id="btnRefresh" class="side-refresh" type="button" title="Re-fetch all feeds" aria-label="Refresh">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.4 8.1 16.4 1.3 21.2 1.3 19.63 4.64A10.6 10.6 0 0 1 17.3 21.18"/><path d="M7.6 15.9 7.6 22.7 2.8 22.7 4.37 19.36A10.6 10.6 0 0 1 6.7 2.82"/></svg>
+        <span>Refresh</span>
+      </button>
+      <span class="side-ver">Krira TV · <span id="sideVersion">0.3.0</span></span>
+    </div>
+  </aside>
+  <div class="app-main">
   <!-- Slim title bar (v0.2.0 restructure): ONLY logo, name, search
        icon, theme switch, min/max/close. Tabs, Favourites and Refresh
-       live in the nav row below; the search field expands from the
+       live in the sidebar now; the search field expands from the
        search icon (animated, clip-path — no layout animation). -->
   <header id="topbar">
     <div class="brand">
@@ -55,40 +109,6 @@
       </div>
     </div>
   </header>
-
-  <!-- Nav row (v0.2.0 restructure): tabs + Favourites + Refresh +
-       Live/Upcoming/Ended, all on one level, sticky under the title
-       bar. Favourites and the status seg are home-only and hide on the
-       other tabs; tabs and Refresh stay everywhere. -->
-  <nav id="navrow" aria-label="Sections">
-    <div class="navrow-inner">
-      <div id="tabs" role="tablist" aria-label="Sections">
-        <button class="tab active" data-tab="home" type="button">Home</button>
-        <button class="tab" data-tab="channels" type="button">Channels</button>
-        <button class="tab" data-tab="highlights" type="button">Highlights</button>
-        <button class="tab" data-tab="scores" type="button">Scores</button>
-        <button class="tab" data-tab="settings" type="button">Settings</button>
-      </div>
-      <button id="btnFavFilter" class="nav-fav" type="button" title="Show favourites only" aria-pressed="false">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 14.9 8.6l5.6.8-4 4 .9 5.6L12 16.2 6.6 19l.9-5.6-4-4 5.6-.8Z"/></svg>
-        <span>Favourites</span>
-      </button>
-      <button id="btnRefresh" class="icon-btn nav-refresh" type="button" title="Re-fetch all feeds" aria-label="Refresh">
-        <!-- Refresh mark: Round-pick refresh.png (bold circular refresh,
-             two thick curved arrows, arrowheads bottom-left + top-right),
-             recreated as a clean SVG. stroke="currentColor" so the glyph
-             follows --text: light on the dark theme, dark on the light
-             theme — never a fixed black that vanishes on dark. -->
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.4 8.1 16.4 1.3 21.2 1.3 19.63 4.64A10.6 10.6 0 0 1 17.3 21.18"/><path d="M7.6 15.9 7.6 22.7 2.8 22.7 4.37 19.36A10.6 10.6 0 0 1 6.7 2.82"/></svg>
-      </button>
-      <span class="nav-spacer"></span>
-      <div class="seg" id="statusSeg" role="tablist" aria-label="Match status">
-        <button class="seg-btn active" data-status="live" type="button"><span class="live-dot"></span>Live</button>
-        <button class="seg-btn" data-status="upcoming" type="button">Upcoming</button>
-        <button class="seg-btn" data-status="ended" type="button">Ended</button>
-      </div>
-    </div>
-  </nav>
 
   <main id="main">
     <!-- HOME : LIVE EVENTS -->
@@ -165,7 +185,7 @@
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.2.1</span></p>
+          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.3.0</span></p>
           <p class="muted">Desktop port of the Krira TV Android app. Live events, channels, highlights and scores, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
@@ -175,6 +195,7 @@
       </div>
     </section>
   </main>
+  </div>
 </div>
 
 <!-- PLAYER (AniFam behaviour ported: see player.js) -->
@@ -194,6 +215,12 @@
       </div>
       <span id="p-live" class="live-badge" hidden>LIVE</span>
       <span class="grow"></span>
+      <!-- Top-right player controls (AniStation v0.5.2 port): PiP,
+           settings gear, then the window controls (min/max/close).
+           No CC button anywhere in the player — sports streams carry
+           no subtitles. -->
+      <button id="p-pip-top" class="pbtn" type="button" title="Picture in picture" aria-label="Picture in picture"></button>
+      <button id="p-settings-top" class="pbtn" type="button" title="Playback settings" aria-label="Playback settings"></button>
       <div class="win-controls" id="winControls" role="group" aria-label="Window controls">
         <button id="p-win-min" class="win-btn" type="button" title="Minimise" aria-label="Minimise"></button>
         <button id="p-win-max" class="win-btn" type="button" title="Maximise" aria-label="Maximise"></button>
@@ -240,10 +267,11 @@
           <input id="p-vol" type="range" min="0" max="100" value="100" class="vol" aria-label="Volume">
         </div>
         <span class="ctrl-div"></span>
-        <button id="p-audio" class="pbtn" type="button" title="Audio track"></button>
-        <button id="p-settings" class="pbtn" type="button" title="Playback settings"></button>
         <button id="p-pip" class="pbtn" type="button" title="Picture in picture"></button>
         <button id="p-mini" class="pbtn" type="button" title="Mini player"></button>
+        <!-- Aspect ratio pill (AniStation): text label, fullscreen only,
+             hidden windowed by applyAspect(). -->
+        <button id="p-aspect" class="pbtn p-aspect hidden" type="button" title="Aspect ratio (A)" aria-label="Aspect ratio">16:10</button>
         <button id="p-full" class="pbtn" type="button" title="Fullscreen (F)"></button>
       </div>
     </div>
@@ -254,17 +282,18 @@
       <button id="p-mini-close" class="pbtn" type="button" title="Close player" aria-label="Close player"></button>
     </div>
 
-    <div id="p-menu" class="p-menu" hidden></div>
-  </div>
-</div>
-
-<!-- STREAM PICKER -->
-<div id="streamModal" class="modal hidden">
-  <div class="modal-card">
-    <h2>Multiple Streams Available</h2>
-    <p class="muted" id="streamModalSub"></p>
-    <div id="streamOptions" class="stream-list"></div>
-    <button id="btnCloseStreams" class="btn" type="button">Cancel</button>
+    <!-- Settings sheet (AniStation v0.5.2 port): top-right Liquid Glass
+         panel + transparent click-catcher backdrop + one shared submenu
+         overlay (#pSheetPop) anchored to the clicked row. Rows: Quality,
+         Server, Aspect ratio (fullscreen only), Playback speed,
+         Keyboard shortcuts, diagnostics footer. No CC/subtitles, audio
+         track, download, auto-skip or auto-next rows. -->
+    <div id="pSheetBackdrop" class="p-sheet-backdrop hidden"></div>
+    <div id="pSheet" class="p-sheet hidden" role="dialog" aria-label="Player settings">
+      <div class="p-sheet-head"><h4>Settings</h4><button id="sheetClose" class="sheet-x" type="button" aria-label="Close settings"></button></div>
+      <div id="sheetBody"></div>
+    </div>
+    <div id="pSheetPop" class="p-sheet-pop hidden" role="menu"></div>
   </div>
 </div>
 

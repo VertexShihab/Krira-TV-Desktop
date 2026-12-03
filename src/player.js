@@ -12,7 +12,7 @@
 //   - slim player title bar (brand + window controls), quality + audio
 //     pickers, error overlay with Retry / Back — never a silent black screen
 //
-// AniStation v0.5.1 port (2026-12-03): picture-in-picture, mini player
+// AniStation v0.5.2 port (2026-12-03): picture-in-picture, mini player
 // (floating corner box over the list), VLC speed keys (+ / - 0.25x,
 // [ / ] 0.1x, 0.25–4x, big speed toast), T time overlay, S stop (back
 // to the list), wheel volume over the video, diagnostics footer in the
@@ -24,6 +24,19 @@
 // (no episodes; live has no position), download (no Rust commands in
 // this scope), hold-to-2x (live cannot fast-forward), speed reset to
 // 1x per stream (Krira persists speed by design).
+//
+// v0.3.0 PLAYER PORT (2026-12-04, PLAYER-PORT-SPEC.md): AniStation
+// v0.5.2's settings sheet (top-right Liquid Glass panel + shared
+// #pSheetPop submenu boxes for Quality / Server / Speed / Aspect),
+// A-key aspect-ratio cycling (fullscreen only, 16:10 first), the
+// syncTopBars fullscreen title-bar rule, and the click-toggle rule —
+// a left-click NEVER pauses and NEVER fullscreens; it toggles ALL
+// player chrome (idle class) in both windowed and fullscreen modes.
+// Fullscreen stays F / maximise / title-bar double-click / centre
+// double-click only. Touchpad: overscroll-behavior none + touch-action
+// rules (see styles.css) and wheel-volume gated to discrete wheel
+// notches so two-finger trackpad scroll does not change volume.
+// Audio-track / CC / download rows are gone from the player.
 //
 // FIX 2 (2026-12-03): the fullscreen / maximised title-bar hide is
 // IDLE-GATED, not unconditional — the old rule hid the bar (and the
@@ -49,7 +62,9 @@
     fullscreen: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
     exitFullscreen: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>',
     gear: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87c.26.6.85 1 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>',
-    audio: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></svg>',
+    gauge: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20a8 8 0 1 1 8-8"/><path d="M12 12l4.5-4.5"/><path d="M20 16v4M18 18h4"/></svg>',
+    server: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
+    clock: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
     back10: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 2.6-6.3"/><path d="M3 4v5h5"/><text x="12" y="16" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">10</text></svg>',
     fwd10: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.3"/><path d="M21 4v5h-5"/><text x="12" y="16" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">10</text></svg>',
     chevronLeft: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 6-6 6 6 6"/></svg>',
@@ -75,8 +90,11 @@
 
   const ERR_TITLE_DEFAULT = 'This stream could not be played';
   const ERR_BODY_DEFAULT = 'The stream may be offline right now. Try another stream, or pick a different match or channel.';
-  const IDLE_MS = 1800;
+  const IDLE_MS = 3000; // AniStation: 3 s of no mouse movement auto-hides chrome
   const PREFS_KEY = 'krira.player.prefs';
+  // Aspect ratios (AniStation v0.5.2, player.js:91): 16:10 is the
+  // default AND the first step of the cycle — fullscreen only.
+  const ASPECTS = ['16:10', '16:9', '4:3', '21:9', '1:1', '5:4'];
   // Speed chips: the VLC key steps (0.25x / 0.1x) reach 2.5x, 3x, 4x, so
   // the sheet lists them too — the chips and the keys stay in step.
   const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
@@ -115,12 +133,14 @@
     error: $('playerError'), errTitle: $('errTitle'), errBody: $('errBody'), btnRetry: $('btnRetry'), btnSwitchServer: $('btnSwitchServer'), btnBackToList: $('btnBackToList'),
     back: $('p-back'), playBtn: $('p-play'), back10: $('p-back10'), fwd10: $('p-fwd10'),
     muteBtn: $('p-mute'), vol: $('p-vol'),
-    audioBtn: $('p-audio'), settingsBtn: $('p-settings'), fullBtn: $('p-full'),
+    settingsBtn: $('p-settings-top'), pipTopBtn: $('p-pip-top'), fullBtn: $('p-full'),
+    aspectBtn: $('p-aspect'),
     pipBtn: $('p-pip'), miniBtn: $('p-mini'),
     seekRow: $('seekRow'), track: $('p-track'), fill: $('p-fill'), buffer: $('p-buffer'),
     thumb: $('p-thumb'), tip: $('p-tip'), seek: $('p-seek'),
     cur: $('p-cur'), dur: $('p-dur'),
-    menu: $('p-menu'),
+    sheet: $('pSheet'), sheetBody: $('sheetBody'), sheetBackdrop: $('pSheetBackdrop'),
+    sheetPop: $('pSheetPop'), sheetClose: $('sheetClose'),
     winMin: $('p-win-min'), winMax: $('p-win-max'), winClose: $('p-win-close'),
     winControls: $('winControls'),
   };
@@ -129,15 +149,19 @@
   const P = {
     hls: null,
     dash: null,           // dash.js MediaPlayer instance (DASH streams)
-    _dashAudioTracks: null,
     ctx: null,            // { title, sub, isLive, streams, streamIndex }
     levels: null,
     qualityPick: null,    // null = auto, else level index
     qualityPref: 'auto',  // app setting: auto | 1080 | 720 | 480
     forceLow: false,      // app setting
     speed: prefs().speed || 1,
-    menuOpen: false,
-    menuFocus: 'speed',
+    aspectRatio: prefs().aspectRatio || '16:10',
+    menuOpen: false, // settings SHEET open (AniStation sheetOpen)
+    _popKind: null, // which submenu box (#pSheetPop) is open, if any
+    _fsOn: false, // our own fullscreen flag (AniStation fsOn) — see _toggleFullscreen
+    _winMax: false, // live maximised state, re-read by _syncMaximized
+    _wheelAcc: 0, // accumulated wheel delta for the volume gate (§5)
+    _downAt: 0, // pointerdown time on the video (hold guard for clicks)
     mini: false,          // mini player: floating corner box over the list
     _diag: null,          // { tOpen, tManifest, tFirstFrame } per open()
     _bigToastTimer: null,
@@ -169,15 +193,59 @@
   P._wake = function (hold) {
     els.root.classList.remove('idle');
     clearTimeout(P._idle);
-    if (hold || P._overChrome) return;
+    P._syncTopBars(); // bars return with the chrome (wake = mouse move)
+    if (hold || P._overChrome || P.menuOpen) return; // sheet open: chrome stays up
     P._idle = setTimeout(() => {
       if (!els.video.paused && !P.menuOpen && !P._overChrome) els.root.classList.add('idle');
+      P._syncTopBars(); // the same timer hides the top bar too
     }, IDLE_MS);
   };
 
   P._hideChrome = function () {
     clearTimeout(P._idle);
     els.root.classList.add('idle');
+    P._syncTopBars();
+  };
+
+  // Fullscreen title-bar rule (AniStation syncTopBars, player.js:171-183):
+  // hide the player title bar iff the player is open AND (true fullscreen
+  // OR (window maximised AND idle)). True fullscreen hides IMMEDIATELY
+  // on entry — not after the idle timer. A windowed, non-maximised player
+  // never hides the bar. The bar is .player-top inside #player-root
+  // (Krira's #topbar is covered by #player-root's fixed overlay anyway),
+  // so the hide is a class on the root, not on <body>.
+  P._syncTopBars = function () {
+    if (els.root.hidden) return;
+    const hide = P._fsOn || (P._winMax && els.root.classList.contains('idle'));
+    els.root.classList.toggle('top-hidden', hide);
+  };
+
+  // A-key aspect ratio (AniStation v0.5.2, player.js:672-691).
+  // Fullscreen only: windowed A does nothing, the aspect button is
+  // hidden, and the player always stays 16:10 windowed. The video
+  // element itself is resized (per-ratio CSS under #player-root.fs),
+  // not just the wrap — the old wrap-only approach never moved the
+  // picture under the fullscreen UA sheet. 16:9 is the exception:
+  // contain, not cover (no scorebug crop).
+  P._applyAspect = function () {
+    const r = P._fsOn ? (P.aspectRatio || '16:10') : '16:10';
+    els.root.dataset.aspect = r;
+    els.root.classList.toggle('fs', P._fsOn);
+    if (els.aspectBtn) {
+      els.aspectBtn.textContent = r;
+      els.aspectBtn.classList.toggle('hidden', !P._fsOn);
+    }
+  };
+
+  P._cycleAspect = function () {
+    if (!P._fsOn) return; // windowed: A does nothing
+    const cur = P.aspectRatio || '16:10';
+    const next = ASPECTS[(ASPECTS.indexOf(cur) + 1) % ASPECTS.length];
+    P.aspectRatio = next;
+    savePrefs({ aspectRatio: next });
+    P._applyAspect();
+    P._toast('Aspect ratio ' + next);
+    if (P.menuOpen) P._renderMenu();
   };
 
   P._toast = function (msg, ms) {
@@ -218,6 +286,8 @@
     els.miniBar.hidden = true;
     P._diag = { tOpen: performance.now(), tManifest: 0, tFirstFrame: 0 };
     P._syncMaximized();
+    P._applyAspect();
+    P._syncTopBars();
     els.title.textContent = ctx.title || '';
     els.sub.textContent = ctx.sub || '';
     els.liveBadge.hidden = !ctx.isLive;
@@ -603,7 +673,6 @@
       });
       hls.on(Hls.Events.FRAG_LOADED, () => P._sampleThroughput());
       hls.on(Hls.Events.LEVEL_SWITCHED, () => P._paintQuality());
-      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => P._renderMenu());
       hls.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
@@ -882,33 +951,6 @@
     P.qualityPick = i;
   };
 
-  P._audioTrackActive = function (i) {
-    if (P.dash) {
-      const cur = P.dash.getCurrentTrackFor ? P.dash.getCurrentTrackFor('audio') : null;
-      return !!cur && P._dashAudioTracks && P._dashAudioTracks.indexOf(cur) === i;
-    }
-    return !!(P.hls && P.hls.audioTrack === i);
-  };
-
-  P._setAudioTrack = function (i) {
-    if (P.dash && P._dashAudioTracks && P._dashAudioTracks[i]) P.dash.setCurrentTrack(P._dashAudioTracks[i]);
-    else if (P.hls) P.hls.audioTrack = i;
-  };
-
-  P._audioTracks = function () {
-    if (P.dash) {
-      const tracks = P.dash.getTracksFor('audio') || [];
-      P._dashAudioTracks = tracks;
-      return tracks.map((t, i) => ({
-        index: i,
-        label: (t.labels && t.labels[0] && t.labels[0].text) || t.lang || ('Audio ' + (i + 1)),
-      }));
-    }
-    const hls = P.hls;
-    if (!hls || !hls.audioTracks) return [];
-    return hls.audioTracks.map((t, i) => ({ index: i, label: t.name || t.lang || ('Audio ' + (i + 1)) }));
-  };
-
   /* ------------------------------ controls paint ------------------------------ */
 
   P._toggle = function () {
@@ -930,7 +972,7 @@
   };
 
   P._paintFullscreen = function () {
-    els.fullBtn.innerHTML = document.fullscreenElement ? SVG.exitFullscreen : SVG.fullscreen;
+    els.fullBtn.innerHTML = P._fsOn ? SVG.exitFullscreen : SVG.fullscreen;
   };
 
   P._paintTime = function () {
@@ -1043,18 +1085,31 @@
     P._toast(live ? 'LIVE · ' + P.speed + '×' : fmt(v.currentTime) + ' / ' + fmt(v.duration) + ' · ' + P.speed + '×');
   };
 
+  // Fullscreen toggle (AniStation v0.5.2, player.js:784-827). Branches
+  // on our own fsOn flag, NEVER on document.fullscreenElement — the
+  // VM's WebKitGTK consumes the F key in fullscreen (the page never
+  // sees its keydown/keyup), so the browser exits fullscreen on F by
+  // itself and document.fullscreenElement can read null while
+  // fullscreen is active. The fullscreenchange event keeps fsOn in
+  // sync. A failed requestFullscreen MUST reset fsOn (v0.4.2 bug fix).
+  // The fullscreen element is #player-root (Krira), not the document.
   P._toggleFullscreen = function () {
-    if (document.fullscreenElement) {
-      P._leavingFullscreen = true;
-      document.exitFullscreen().catch(() => {});
+    if (P._fsOn) {
+      P._fsOn = false;
+      if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
     } else {
-      P._wasFullscreen = true;
-      els.root.requestFullscreen().catch(() => {});
-      // FIX 2: the bar hides at once on entry (AniStation v0.4.7) — the
-      // idle-gated CSS only hides it when idle, so entering fullscreen
-      // must hide the chrome immediately; mouse move wakes it again.
+      P._fsOn = true;
+      const p = els.root.requestFullscreen ? els.root.requestFullscreen() : null;
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => { P._fsOn = false; P._paintFullscreen(); P._applyAspect(); P._syncTopBars(); });
+      }
+      // Entering fullscreen hides the chrome at once (AniStation
+      // v0.4.7) — the title bar is gone immediately, not after idle.
       P._hideChrome();
     }
+    P._applyAspect(); // re-size the video for the new state
+    P._paintFullscreen();
+    P._syncTopBars(); // optimistic fsOn; fullscreenchange re-syncs for real
   };
 
   /* ------------------------------ mini player ------------------------------ */
@@ -1087,25 +1142,32 @@
   // changed — on open, on fullscreen changes, and on window resizes.
   // The maximise glyph flips with the live state (single square when
   // windowed, overlapping squares when maximised), like the main bar.
+  // Also feeds syncTopBars (maximised + idle hides the title bar).
   P._syncMaximized = function () {
     const w = tauriWindow();
-    if (!w || !w.isMaximized) return;
+    if (!w || !w.isMaximized) { P._winMax = false; P._syncTopBars(); return; }
     w.isMaximized()
       .then((m) => {
+        P._winMax = !!m;
         els.root.classList.toggle('win-max', !!m);
         els.winMax.innerHTML = m ? SVG.winRestore : SVG.winMax;
         els.winMax.classList.toggle('maximized', !!m);
+        P._syncTopBars();
       })
-      .catch(() => {});
+      .catch(() => { P._winMax = false; P._syncTopBars(); });
   };
 
   P._onFullscreenChange = function () {
-    if (document.fullscreenElement) {
-      // Entering fullscreen by any path hides the chrome at once (FIX 2:
-      // the bar is idle-gated now, so entry must hide it immediately —
-      // the video click path already does this, F / the button do it
-      // in _toggleFullscreen, this covers any other entry). Mini mode
-      // ends here — a fullscreen mini box is just the player.
+    // The fullscreenchange event is the source of truth for fsOn
+    // (WebKitGTK F-key quirk — see _toggleFullscreen).
+    const fs = document.fullscreenElement === els.root;
+    P._fsOn = fs;
+    P._applyAspect();
+    P._paintFullscreen();
+    P._syncTopBars();
+    if (fs) {
+      // Entering fullscreen by any path hides the chrome at once. Mini
+      // mode ends here — a fullscreen mini box is just the player.
       if (P.mini) P._exitMini();
       P._hideChrome();
       return;
@@ -1120,14 +1182,37 @@
     P._wasFullscreen = false;
   };
 
-  /* ------------------------------ settings menu ------------------------------ */
+  /* ------------------------------ settings sheet ------------------------------
+     AniStation v0.5.2 sheet (player.js:1071-1292): top-right Liquid Glass
+     panel (#pSheet) + transparent backdrop + ONE shared submenu overlay
+     (#pSheetPop) anchored to the clicked row. Rows, top to bottom:
+     Quality, Server, Aspect ratio (fullscreen only), Playback speed,
+     Keyboard shortcuts (collapsible), diagnostics footer. No CC /
+     subtitles, audio track, download, auto-skip or auto-next — sports
+     streams carry none of those. Picker rows open the shared box;
+     the panel itself never grows. */
+
+  const fmtSpeed = (s) => (Math.round(s * 100) / 100) + '×';
+
+  function escHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
 
   P.openMenu = function (focus) {
-    P.menuFocus = focus || 'speed';
-    P.menuOpen = true;
-    els.menu.hidden = false;
-    els.root.classList.remove('idle');
+    P.menuOpen = true; // sheet open (AniStation sheetOpen)
+    els.sheetBackdrop.classList.remove('hidden');
+    els.sheet.classList.remove('hidden');
     P._renderMenu();
+    if (focus === 'stream') {
+      const a = els.sheetBody.querySelector('[data-pop="server"]');
+      if (a) P._openPop('server', a);
+    } else if (focus === 'quality') {
+      const a = els.sheetBody.querySelector('[data-pop="quality"]');
+      if (a) P._openPop('quality', a);
+    }
+    P._wake(true); // sheet open: the idle timer never hides chrome
   };
 
   P.toggleMenu = function (focus) {
@@ -1137,32 +1222,198 @@
 
   P.closeMenu = function () {
     P.menuOpen = false;
-    els.menu.hidden = true;
-    els.menu.replaceChildren();
-    P._wake();
+    P._closePop();
+    els.sheet.classList.add('hidden');
+    els.sheetBackdrop.classList.add('hidden');
+    els.sheetBody.replaceChildren();
+    P._wake(); // re-arm the idle auto-hide timer
   };
 
-  P._chip = function (label, active, onclick) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'pm-chip' + (active ? ' on' : '');
-    b.textContent = label;
-    b.onclick = (e) => { e.stopPropagation(); onclick(); };
-    return b;
+  P._closePop = function () {
+    P._popKind = null;
+    els.sheetPop.classList.add('hidden');
   };
 
-  P._field = function (label, chips) {
-    const row = document.createElement('div');
-    row.className = 'pm-field';
-    const lab = document.createElement('span');
-    lab.className = 'pm-field-label';
-    lab.textContent = label;
-    const wrap = document.createElement('div');
-    wrap.className = 'pm-chips';
-    chips.forEach((c) => wrap.appendChild(c));
-    row.appendChild(lab);
-    row.appendChild(wrap);
-    return row;
+  // One submenu option: name + optional description line, optional
+  // Fastest badge, white-pill + check when active (AniStation .p-pop-opt).
+  P._popOpt = function (name, desc, active, attrs, badge) {
+    return '<button type="button" class="p-pop-opt' + (active ? ' active' : '') + '" ' + (attrs || '') + '>'
+      + '<span class="opt-txt"><span class="opt-name">' + escHtml(name) + '</span>'
+      + (desc ? '<span class="opt-desc">' + escHtml(desc) + '</span>' : '') + '</span>'
+      + (badge ? '<span class="pm-fastest">' + escHtml(badge) + '</span>' : '')
+      + (active ? '<span class="opt-check">' + SVG.check + '</span>' : '') + '</button>';
+  };
+
+  // Inline picker box: one small box anchored to the clicked row, the
+  // same width as the panel, floating over the rows below it (never
+  // pushing the panel taller). Positioned against .player-shell so it
+  // works windowed and in fullscreen alike; flipped above the row if
+  // it would overflow the bottom.
+  P._openPop = function (kind, anchor) {
+    const pop = els.sheetPop;
+    let html = '';
+    if (kind === 'quality') {
+      const order = (P.levels || []).map((l, i) => ({ l, i })).sort((a, b) => (b.l.height || 0) - (a.l.height || 0));
+      const sub = (h) => (h >= 1080 ? 'Full HD' : h >= 720 ? 'HD' : h >= 480 ? 'SD' : h > 0 ? 'Low' : '');
+      html = P._popOpt('Auto', 'Best available', P.qualityPick == null, 'data-q="-1"');
+      order.forEach(({ l, i }, pos) => {
+        const label = l.height ? l.height + 'p'
+          : l.bitrate > 0 ? Math.round(l.bitrate / 1000) + 'k'
+          : 'Level ' + (pos + 1);
+        html += P._popOpt(label, sub(l.height), P.qualityPick === i, 'data-q="' + i + '"');
+      });
+    } else if (kind === 'server') {
+      // Krira's server list (app.js play flow): name + measured latency
+      // beside it, Fastest badge on the fastest. A server with no
+      // measurement yet shows no latency value — never a fake number.
+      // Unavailable servers carry their real failure reason.
+      const streams = P.ctx ? P.ctx.streams : [];
+      html = streams.map((s, i) => {
+        const lat = P._latencyText(s);
+        const desc = s.available === false
+          ? (s.failReason ? 'Unavailable — ' + s.failReason : 'Unavailable')
+          : (lat || (s.failReason ? 'Failed: ' + s.failReason : ''));
+        return P._popOpt(s.label || ('Stream ' + (i + 1)), desc,
+          P.ctx.streamIndex === i, 'data-s="' + i + '"', s.fastest ? 'Fastest' : '');
+      }).join('');
+    } else if (kind === 'speed') {
+      html = SPEEDS.map((s) => P._popOpt(fmtSpeed(s), '',
+        P.speed === s, 'data-sp="' + s + '"')).join('');
+    } else if (kind === 'aspect') {
+      html = ASPECTS.map((r) => P._popOpt(r, '',
+        (P.aspectRatio || '16:10') === r, 'data-ar="' + r + '"')).join('');
+    }
+    pop.innerHTML = html;
+    pop.querySelectorAll('[data-q]').forEach((b) => b.onclick = () => {
+      const q = Number(b.dataset.q);
+      if (q === -1) P._setQualityAuto();
+      else P._setQualityLevel(q);
+      P._closePop();
+      P._renderMenu();
+    });
+    pop.querySelectorAll('[data-s]').forEach((b) => b.onclick = () => {
+      const i = Number(b.dataset.s);
+      const s = P.ctx.streams[i];
+      if (!s) return;
+      if (s.available === false) {
+        P._toast('“' + (s.label || 'Server') + '” ' + (s.failReason ? s.failReason : 'has no stream URL in the feed right now.'));
+        return;
+      }
+      if (i === P.ctx.streamIndex) { P._closePop(); return; }
+      P.ctx.streamIndex = i;
+      P._failoverTried = new Set();
+      P.closeMenu();
+      P._loadStream(P._gen);
+    });
+    pop.querySelectorAll('[data-sp]').forEach((b) => b.onclick = () => {
+      P._closePop();
+      P._setSpeed(Number(b.dataset.sp)); // toasts + re-renders the sheet
+    });
+    pop.querySelectorAll('[data-ar]').forEach((b) => b.onclick = () => {
+      P.aspectRatio = b.dataset.ar;
+      savePrefs({ aspectRatio: P.aspectRatio });
+      P._applyAspect();
+      P._closePop();
+      P._renderMenu();
+    });
+    P._popKind = kind;
+    pop.classList.remove('hidden');
+    pop.style.visibility = 'hidden';
+    const wr = els.shell.getBoundingClientRect();
+    const sr = els.sheet.getBoundingClientRect();
+    const ar = anchor.getBoundingClientRect();
+    const ph = pop.offsetHeight;
+    let top = ar.bottom - wr.top + 4;
+    if (top + ph > wr.height - 8) top = Math.max(8, ar.top - wr.top - ph - 4);
+    pop.style.left = (sr.left - wr.left) + 'px';
+    pop.style.top = top + 'px';
+    pop.style.width = sr.width + 'px';
+    pop.style.visibility = '';
+    els.sheetBody.querySelectorAll('[data-pop]').forEach((b) => b.setAttribute('aria-expanded', b.dataset.pop === kind ? 'true' : 'false'));
+  };
+
+  P._setRow = function (icon, label, value, kind) {
+    return '<button type="button" class="p-set-row" data-pop="' + kind + '" aria-haspopup="true" aria-expanded="false">'
+      + '<span class="row-ico">' + icon + '</span><span class="lbl">' + escHtml(label) + '</span>'
+      + '<span class="row-val">' + escHtml(value) + '</span><span class="row-chev">' + SVG.chevronDown + '</span></button>';
+  };
+
+  // Every entry maps to a real handler in the keydown listener (or a
+  // real mouse gesture); nothing here is fake. AniStation B / C / V /
+  // N / P rows are dropped — no sub/dub, subtitles or episodes here.
+  const KEYS_HELP = [
+    ['Space / K', 'Play / pause'],
+    ['Left / Right', 'Seek 10 seconds'],
+    ['Up / Down', 'Volume'],
+    ['Click video', 'Toggle chrome (never pauses)'],
+    ['Double-click sides', 'Seek 10 seconds'],
+    ['Double-click centre', 'Fullscreen'],
+    ['M', 'Mute / unmute'],
+    ['A', 'Cycle aspect ratio (fullscreen only)'],
+    ['F', 'Fullscreen'],
+    ['+ / =', 'Faster, 0.25x steps (max 4x)'],
+    ['−', 'Slower, 0.25x steps (min 0.25x)'],
+    ['[ / ]', 'Fine speed, 0.1x steps'],
+    ['S', 'Stop playback'],
+    ['T', 'Show time / speed'],
+    ['Esc', 'Close settings, then player'],
+  ];
+
+  P._renderMenu = function (preservePop) {
+    if (!P.menuOpen) return;
+    // Background re-renders (manifest parsed, level switched, first
+    // frame) must NOT close an open picker box — keep the same box
+    // open, re-anchored to its (rebuilt) row, with fresh values.
+    const wasPop = preservePop ? P._popKind : null;
+    if (!wasPop) P._closePop();
+    const hasStream = !!(P.hls || P.dash || els.video.src);
+    let html = '';
+    const qVal = P.levels && P.levels.length
+      ? (P.qualityPick == null ? 'Auto'
+        : ((P.levels[P.qualityPick] && P.levels[P.qualityPick].height ? P.levels[P.qualityPick].height + 'p' : 'Auto')))
+      : 'Auto';
+    html += P._setRow(SVG.gauge, 'Quality', qVal, 'quality');
+    const cur = P.ctx && P.ctx.streams ? P.ctx.streams[P.ctx.streamIndex] : null;
+    html += P._setRow(SVG.server, 'Server', (cur && cur.label) || 'Auto', 'server');
+    // Aspect ratio — fullscreen ONLY (AniStation v0.4.2): windowed A
+    // does nothing and the row is hidden, like the button.
+    if (P._fsOn) html += P._setRow(SVG.fullscreen, 'Aspect ratio', P.aspectRatio || '16:10', 'aspect');
+    html += P._setRow(SVG.clock, 'Playback speed', fmtSpeed(P.speed), 'speed');
+    // Keyboard shortcuts — collapsed by default; the header toggles
+    // the list in place, state persists in localStorage so a re-render
+    // never resets the user's choice.
+    const keysOpen = (() => { try { return localStorage.getItem('krira.player.keysOpen') === '1'; } catch { return false; } })();
+    html += '<button type="button" class="p-keys-head" id="keysToggle" aria-expanded="' + keysOpen + '" aria-controls="keysList"><span>Keyboard shortcuts</span><span class="row-chev">' + SVG.chevronDown + '</span></button>';
+    html += '<div class="p-keys-list' + (keysOpen ? ' open' : '') + '" id="keysList">'
+      + KEYS_HELP.map(([k, a]) => '<div class="p-sheet-row"><div class="row-head"><div><div class="lbl">' + escHtml(k) + '</div></div></div><div class="val">' + escHtml(a) + '</div></div>').join('') + '</div>';
+    // Diagnostics footer (AniStation): one muted line — how long the
+    // stream took to reach its first frame. "—" until it has.
+    const ttf = P._diag && P._diag.tFirstFrame
+      ? ((P._diag.tFirstFrame - P._diag.tOpen) / 1000).toFixed(1) + 's' : '—';
+    html += '<div class="p-sheet-foot">Stream started in ' + ttf + '</div>';
+    els.sheetBody.innerHTML = html;
+    const keysToggle = els.sheetBody.querySelector('#keysToggle');
+    if (keysToggle) keysToggle.onclick = () => {
+      const open = keysToggle.getAttribute('aria-expanded') !== 'true';
+      keysToggle.setAttribute('aria-expanded', String(open));
+      els.sheetBody.querySelector('#keysList').classList.toggle('open', open);
+      try { localStorage.setItem('krira.player.keysOpen', open ? '1' : '0'); } catch { /* ignore */ }
+    };
+    els.sheetBody.querySelectorAll('[data-pop]').forEach((b) => b.onclick = (e) => {
+      e.stopPropagation();
+      const kind = b.dataset.pop;
+      if (P._popKind === kind) { P._closePop(); return; }
+      P._openPop(kind, b);
+    });
+    if (!hasStream) {
+      // Quality / speed need a manifest; the server list stays live —
+      // it is the way out of an error state (see btnSwitchServer).
+      els.sheetBody.querySelectorAll('[data-pop="quality"], [data-pop="speed"], [data-pop="aspect"]').forEach((b) => { b.disabled = true; });
+    }
+    if (wasPop) {
+      const anchor = els.sheetBody.querySelector('[data-pop="' + wasPop + '"]');
+      if (anchor && !anchor.disabled) P._openPop(wasPop, anchor);
+    }
   };
 
   P._latencyText = function (s) {
@@ -1170,253 +1421,12 @@
     return s.latencyMs < 1000 ? Math.round(s.latencyMs) + 'ms' : (s.latencyMs / 1000).toFixed(1) + 's';
   };
 
-  // Quality box (mockup 2): Auto + one row per level, highest first,
-  // the selected row a white pill with a check. Clicking a row locks
-  // that level for this server; Auto hands control back to ABR.
-  P._qualityBox = function () {
-    const box = document.createElement('div');
-    box.className = 'pm-qbox';
-    const sub = (h) => (h >= 1080 ? 'Full HD' : h >= 720 ? 'HD' : h >= 480 ? 'SD' : h > 0 ? 'Low' : '');
-    const mkRow = (label, sublabel, active, onclick) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'pm-qrow' + (active ? ' on' : '');
-      const lab = document.createElement('span');
-      lab.className = 'pm-qrow-label';
-      lab.textContent = label;
-      b.appendChild(lab);
-      if (sublabel) {
-        const s = document.createElement('span');
-        s.className = 'pm-qrow-sub';
-        s.textContent = sublabel;
-        b.appendChild(s);
-      }
-      if (active) {
-        const c = document.createElement('span');
-        c.className = 'pm-qrow-check';
-        c.innerHTML = SVG.check;
-        b.appendChild(c);
-      }
-      b.onclick = (e) => { e.stopPropagation(); onclick(); };
-      return b;
+  P.getDiagnostics = function () {
+    return {
+      provider: (P.ctx && P.ctx.streams && P.ctx.streams[P.ctx.streamIndex] && P.ctx.streams[P.ctx.streamIndex].label) || null,
+      secondsToManifest: P._diag && P._diag.tManifest ? +((P._diag.tManifest - P._diag.tOpen) / 1000).toFixed(2) : null,
+      secondsToFirstFrame: P._diag && P._diag.tFirstFrame ? +((P._diag.tFirstFrame - P._diag.tOpen) / 1000).toFixed(2) : null,
     };
-    box.appendChild(mkRow('Auto', 'Best available', P.qualityPick == null, () => {
-      P._setQualityAuto();
-      P._renderMenu();
-    }));
-    const order = (P.levels || []).map((l, i) => ({ l, i })).sort((a, b) => (b.l.height || 0) - (a.l.height || 0));
-    order.forEach(({ l, i }, pos) => {
-      // A level with no height and no bitrate is still a real, selectable
-      // level — label it by position, never as "0k": a zero bitrate is
-      // unknown, not a measurement, and "0k" reads as a fake number.
-      const label = l.height ? l.height + 'p'
-        : l.bitrate > 0 ? Math.round(l.bitrate / 1000) + 'k'
-        : 'Level ' + (pos + 1);
-      box.appendChild(mkRow(
-        label,
-        sub(l.height),
-        P.qualityPick === i,
-        () => { P._setQualityLevel(i); P._renderMenu(); },
-      ));
-    });
-    return box;
-  };
-
-  // Server rows for the settings sheet: name + measured latency beside
-  // it ("DAZN 1 — 240ms"), the fastest carrying its badge. A server with
-  // no measurement yet shows no latency value — never a fake number.
-  P._streamRows = function () {
-    const wrap = document.createElement('div');
-    wrap.className = 'pm-streams';
-    const streams = P.ctx ? P.ctx.streams : [];
-    streams.forEach((s, i) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'pm-stream-row' + (P.ctx.streamIndex === i ? ' on' : '') + (s.available === false ? ' unavailable' : '');
-      const lab = document.createElement('span');
-      lab.className = 'pm-stream-label';
-      lab.textContent = s.label || ('Stream ' + (i + 1));
-      b.appendChild(lab);
-      const lat = P._latencyText(s);
-      if (lat) {
-        const l = document.createElement('span');
-        l.className = 'pm-stream-lat';
-        l.textContent = lat;
-        b.appendChild(l);
-      }
-      if (s.fastest) {
-        const f = document.createElement('span');
-        f.className = 'pm-fastest';
-        f.textContent = 'Fastest';
-        b.appendChild(f);
-      }
-      if (s.available === false) {
-        const u = document.createElement('span');
-        u.className = 'pm-stream-unavail';
-        u.textContent = s.failReason ? 'Unavailable — ' + s.failReason : 'Unavailable';
-        b.appendChild(u);
-      } else if (s.failReason) {
-        // A server that failed a resolve/play attempt keeps its row
-        // (it may recover) but carries the real cause beside its name.
-        const n = document.createElement('span');
-        n.className = 'pm-stream-note';
-        n.textContent = 'Failed: ' + s.failReason;
-        b.appendChild(n);
-      } else if (P.ctx.streamIndex === i) {
-        const c = document.createElement('span');
-        c.className = 'pm-qrow-check';
-        c.innerHTML = SVG.check;
-        b.appendChild(c);
-      }
-      b.onclick = (e) => {
-        e.stopPropagation();
-        if (s.available === false) {
-          P._toast('“' + (s.label || 'Server') + '” ' + (s.failReason ? s.failReason : 'has no stream URL in the feed right now.'));
-          return;
-        }
-        if (i === P.ctx.streamIndex) return;
-        P.ctx.streamIndex = i;
-        P._failoverTried = new Set();
-        P.closeMenu();
-        P._loadStream(P._gen);
-      };
-      wrap.appendChild(b);
-    });
-    return wrap;
-  };
-
-  P._renderMenu = function () {
-    if (!P.menuOpen) return;
-    const speedChips = SPEEDS.map((s) => P._chip(String(s), P.speed === s, () => P._setSpeed(s)));
-
-    const tracks = P._audioTracks();
-    const audioChips = tracks.map((t) => P._chip(t.label, P._audioTrackActive(t.index), () => {
-      P._setAudioTrack(t.index);
-      P._renderMenu();
-    }));
-
-    const streams = P.ctx ? P.ctx.streams : [];
-
-    els.menu.replaceChildren();
-    const head = document.createElement('div');
-    head.className = 'pm-head';
-    const ht = document.createElement('span');
-    ht.textContent = 'Playback settings';
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.className = 'pm-close';
-    close.title = 'Close (Esc)';
-    close.setAttribute('aria-label', 'Close settings');
-    close.innerHTML = SVG.close;
-    close.onclick = () => P.closeMenu();
-    head.appendChild(ht);
-    head.appendChild(close);
-    els.menu.appendChild(head);
-
-    els.menu.appendChild(P._field('Speed', speedChips));
-
-    if (P.levels && P.levels.length) {
-      const qHead = document.createElement('div');
-      qHead.className = 'pm-field-head';
-      const qLab = document.createElement('span');
-      qLab.className = 'pm-field-label';
-      qLab.textContent = 'Quality';
-      const qCur = document.createElement('span');
-      qCur.className = 'pm-field-value';
-      qCur.textContent = P.qualityPick == null
-        ? 'Auto'
-        : (P.levels[P.qualityPick] && P.levels[P.qualityPick].height ? P.levels[P.qualityPick].height + 'p' : 'Auto');
-      qHead.appendChild(qLab);
-      qHead.appendChild(qCur);
-      els.menu.appendChild(qHead);
-      els.menu.appendChild(P._qualityBox());
-      // Quality is per server: the footer names this server's ceiling
-      // so "no 1080p" is a fact about the server, not a bug.
-      const maxH = Math.max.apply(null, P.levels.map((l) => l.height || 0));
-      const cur = streams[P.ctx.streamIndex];
-      const foot = document.createElement('div');
-      foot.className = 'pm-foot';
-      foot.textContent = 'Quality is per server' + (cur && cur.label && maxH
-        ? ' — ' + cur.label + ' tops out at ' + maxH + 'p.'
-        : '.');
-      els.menu.appendChild(foot);
-    }
-
-    if (tracks.length > 1) els.menu.appendChild(P._field('Audio', audioChips));
-    if (streams.length > 1) {
-      const sHead = document.createElement('div');
-      sHead.className = 'pm-field-head';
-      const sLab = document.createElement('span');
-      sLab.className = 'pm-field-label';
-      sLab.textContent = 'Server';
-      sHead.appendChild(sLab);
-      els.menu.appendChild(sHead);
-      els.menu.appendChild(P._streamRows());
-    }
-
-    // Keyboard shortcuts — collapsed by default (AniStation v0.4.5);
-    // the header toggles the list in place, state persists in
-    // localStorage so a re-render never resets the user's choice.
-    const keysOpen = (() => { try { return localStorage.getItem('krira.player.keysOpen') === '1'; } catch { return false; } })();
-    const keysHead = document.createElement('button');
-    keysHead.type = 'button';
-    keysHead.className = 'pm-keys-head';
-    keysHead.setAttribute('aria-expanded', String(keysOpen));
-    const khLabel = document.createElement('span');
-    khLabel.textContent = 'Keyboard shortcuts';
-    const khChev = document.createElement('span');
-    khChev.className = 'row-chev';
-    khChev.innerHTML = SVG.chevronDown;
-    keysHead.appendChild(khLabel);
-    keysHead.appendChild(khChev);
-    els.menu.appendChild(keysHead);
-    const keysList = document.createElement('div');
-    keysList.className = 'pm-keys-list' + (keysOpen ? ' open' : '');
-    const KEYS_HELP = [
-      ['Space / K', 'Play / pause'],
-      ['Left / Right', 'Seek 10 seconds'],
-      ['Up / Down', 'Volume'],
-      ['F', 'Fullscreen'],
-      ['M', 'Mute'],
-      ['+ / -', 'Speed 0.25x'],
-      ['[ / ]', 'Speed 0.1x'],
-      ['T', 'Show time'],
-      ['S', 'Stop, back to list'],
-      ['Esc', 'Back'],
-    ];
-    KEYS_HELP.forEach(([k, a]) => {
-      const row = document.createElement('div');
-      row.className = 'pm-key-row';
-      const kb = document.createElement('b');
-      kb.textContent = k;
-      const ac = document.createElement('span');
-      ac.textContent = a;
-      row.appendChild(kb);
-      row.appendChild(ac);
-      keysList.appendChild(row);
-    });
-    els.menu.appendChild(keysList);
-    keysHead.onclick = () => {
-      const open = keysHead.getAttribute('aria-expanded') !== 'true';
-      keysHead.setAttribute('aria-expanded', String(open));
-      keysList.classList.toggle('open', open);
-      try { localStorage.setItem('krira.player.keysOpen', open ? '1' : '0'); } catch { /* ignore */ }
-    };
-
-    // Diagnostics footer (AniStation): one muted line — how long the
-    // stream took to reach its first frame. "—" until it has.
-    const diagFoot = document.createElement('div');
-    diagFoot.className = 'pm-foot';
-    diagFoot.textContent = 'Stream started in ' + (P._diag && P._diag.tFirstFrame
-      ? ((P._diag.tFirstFrame - P._diag.tOpen) / 1000).toFixed(1) + 's' : '—');
-    els.menu.appendChild(diagFoot);
-
-    if (!els.menu.querySelector('.pm-field, .pm-qbox, .pm-streams')) {
-      const empty = document.createElement('div');
-      empty.className = 'pm-empty';
-      empty.textContent = 'No playback options for this stream yet.';
-      els.menu.appendChild(empty);
-    }
   };
 
   /* ------------------------------ wiring ------------------------------ */
@@ -1431,9 +1441,11 @@
     els.back10.innerHTML = SVG.back10;
     els.fwd10.innerHTML = SVG.fwd10;
     els.muteBtn.innerHTML = SVG.volume;
-    els.audioBtn.innerHTML = SVG.audio;
     els.settingsBtn.innerHTML = SVG.gear;
+    els.pipTopBtn.innerHTML = SVG.pip;
     els.fullBtn.innerHTML = SVG.fullscreen;
+    els.aspectBtn.textContent = P.aspectRatio || '16:10';
+    els.sheetClose.innerHTML = SVG.close;
     els.pipBtn.innerHTML = SVG.pip;
     els.miniBtn.innerHTML = SVG.mini;
     els.miniRestore.innerHTML = SVG.fullscreen;
@@ -1444,18 +1456,14 @@
       els.winControls.style.display = 'none';
     } else {
       els.winMin.onclick = () => { const w = tauriWindow(); if (w && w.minimize) w.minimize().catch(() => {}); };
-      els.winMax.onclick = async () => {
-        const w = tauriWindow();
-        // toggleMaximize, not isMaximized() → maximize()/unmaximize():
-        // the read-then-act sequence never maximised (the maximise call
-        // silently no-ops after the read), while the main bar's plain
-        // toggleMaximize() works. Same call, same delayed re-sync.
-        if (!w || !w.toggleMaximize) { P._toggleFullscreen(); return; }
-        try {
-          await w.toggleMaximize();
-          setTimeout(P._syncMaximized, 250);
-        } catch { /* ignore */ }
-      };
+      // Maximise in player mode routes to fullscreen (AniStation app.js
+      // pattern): in the player the maximise button is a fullscreen
+      // entry, like F and the title-bar double-click. Outside the
+      // player the main bar's plain toggleMaximize still applies.
+      // The button is hidden while fullscreen (no title bar), so this
+      // path only ever ENTERS fullscreen; exiting is F / Esc / the
+      // on-screen fullscreen button.
+      els.winMax.onclick = () => P._toggleFullscreen();
       els.winClose.onclick = () => { const w = tauriWindow(); if (w && w.close) w.close().catch(() => {}); };
     }
 
@@ -1484,14 +1492,11 @@
       const clearPPress = () => { pPress = null; };
       window.addEventListener('pointerup', clearPPress);
       window.addEventListener('pointercancel', clearPPress);
-      pTop.addEventListener('dblclick', async (e) => {
+      pTop.addEventListener('dblclick', (e) => {
         if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
-        const w = tauriWindow();
-        if (!w || !w.toggleMaximize) return;
-        try {
-          await w.toggleMaximize();
-          setTimeout(P._syncMaximized, 250);
-        } catch { /* ignore */ }
+        // Title-bar double-click in the player = fullscreen (AniStation),
+        // not maximise — same entry as F and the maximise button.
+        P._toggleFullscreen();
       });
     }
 
@@ -1507,13 +1512,17 @@
     els.back10.onclick = () => P.nudge(-10);
     els.fwd10.onclick = () => P.nudge(10);
     els.fullBtn.onclick = () => P._toggleFullscreen();
+    els.aspectBtn.onclick = () => P._cycleAspect();
     // Picture-in-picture (AniStation): the real PiP window, toggled.
-    els.pipBtn.onclick = async () => {
+    // Two buttons drive it — top bar and bottom bar — same handler.
+    const togglePip = async () => {
       try {
         if (document.pictureInPictureElement) await document.exitPictureInPicture();
         else await els.video.requestPictureInPicture();
       } catch { P._toast('Picture-in-picture unavailable'); }
     };
+    els.pipBtn.onclick = togglePip;
+    els.pipTopBtn.onclick = togglePip;
     els.miniBtn.onclick = () => (P.mini ? P._exitMini() : P._enterMini());
     els.miniRestore.onclick = () => P._exitMini();
     els.miniClose.onclick = () => P.close();
@@ -1534,7 +1543,8 @@
     P._paintMute();
 
     els.settingsBtn.onclick = () => P.toggleMenu('speed');
-    els.audioBtn.onclick = () => P.toggleMenu('audio');
+    els.sheetClose.onclick = () => P.closeMenu();
+    els.sheetBackdrop.onclick = () => P.closeMenu();
 
     v.addEventListener('play', () => { P._paintPlay(); P._wake(); });
     v.addEventListener('pause', () => { P._paintPlay(); P._wake(true); });
@@ -1563,58 +1573,72 @@
     v.addEventListener('ended', () => { /* live streams rarely end; VOD highlights do */ });
 
     // While the settings sheet is up, the first click anywhere else only
-    // dismisses it — otherwise picking a quality would also pause the video.
+    // dismisses it — otherwise picking a quality would also toggle the
+    // chrome. The transparent backdrop catches most of these; this is
+    // the backstop for clicks that land on chrome above the backdrop.
     els.root.addEventListener('click', (e) => {
       if (!P.menuOpen) return;
-      if (els.menu.contains(e.target)) return;
-      if (e.target.closest && e.target.closest('#p-settings, #p-audio')) return;
+      if (els.sheet.contains(e.target) || els.sheetPop.contains(e.target)) return;
+      if (e.target.closest && e.target.closest('#p-settings-top, #p-pip-top')) return;
       e.stopPropagation();
       e.preventDefault();
       P.closeMenu();
     }, true);
 
-    // Left-click on the video: fullscreen + hide the controls, and NEVER
-    // pause. A paused click resumes instead of hiding the only way back.
-    // A double click still means fullscreen, so a single one waits 200ms
-    // to find out — otherwise the double-click would toggle the chrome
-    // twice and land back where it started.
+    // Click-toggle rule (v0.3.0, user must-have): a mouse LEFT-CLICK on
+    // the video NEVER pauses and NEVER fullscreens. It toggles ALL
+    // player chrome: chrome visible → hide everything (idle class);
+    // chrome hidden → show everything (wake). Mouse move also shows
+    // it (see the mousemove handler below), and the 3 s idle timer
+    // hides it again on its own. Single vs double click is separated
+    // by a 220 ms timer; a press held > 400 ms is a hold, not a click,
+    // and fires no toggle on release. Handlers live on the <video>
+    // element only, so clicks on controls never reach them.
     let clickTimer = null;
+    const handleVideoClick = () => {
+      if (els.root.classList.contains('idle')) P._wake();
+      else P._hideChrome();
+    };
+    v.addEventListener('pointerdown', () => { P._downAt = Date.now(); });
     v.addEventListener('click', () => {
       clearTimeout(clickTimer);
       clickTimer = setTimeout(() => {
-        if (v.paused) P._toggle();
-        if (!document.fullscreenElement) {
-          P._wasFullscreen = true;
-          els.root.requestFullscreen().catch(() => {});
-        }
-        P._hideChrome();
-      }, 200);
+        if (Date.now() - P._downAt > 400) return; // held: not a click
+        handleVideoClick();
+      }, 220);
     });
     v.addEventListener('dblclick', (e) => {
       clearTimeout(clickTimer);
       // AniStation double-click: the left/right third seeks ∓10 s —
       // VOD only (highlights). Live has nothing to seek in, so every
-      // third still means fullscreen there. The middle third is
-      // fullscreen on VOD too.
+      // third still means fullscreen there. The CENTRE third calls
+      // toggleFullscreen() directly now — single click no longer
+      // fullscreens, so the centre double-click must do it itself.
       const r = v.getBoundingClientRect();
       const x = (e.clientX - r.left) / r.width;
       if (P.ctx && !P.ctx.isLive && isFinite(v.duration)) {
         if (x < 0.33) { P.nudge(-10); return; }
         if (x > 0.66) { P.nudge(10); return; }
       }
-      if (!document.fullscreenElement) {
-        P._wasFullscreen = true;
-        els.root.requestFullscreen().catch(() => {});
-      }
-      P._hideChrome();
+      P._toggleFullscreen();
     });
 
     // Wheel over the video changes the volume (AniStation): up louder,
-    // down quieter, 5% a notch. The seekbar and the menu are separate
-    // elements, so a wheel there never reaches the video.
+    // down quieter, 5% a notch. GATED for touchpads (§5): a real mouse
+    // wheel sends discrete notches (deltaY ≈ ±100–120, deltaMode 0);
+    // a two-finger trackpad scroll sends a stream of small smooth
+    // deltas (a few px each, often fractional). Deltas under 50 px are
+    // ignored, so resting two fingers on the pad and scrolling the
+    // page does not change the volume; a deliberate fast trackpad
+    // flick can still pass the threshold — accepted, documented.
+    // Pinch (ctrlKey) never touches volume. The seekbar and the sheet
+    // are separate elements, so a wheel there never reaches the video.
     v.addEventListener('wheel', (e) => {
+      if (e.ctrlKey) return;
+      const dy = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
+      if (Math.abs(dy) < 50) return;
       e.preventDefault();
-      P._volumeBy(e.deltaY < 0 ? 0.05 : -0.05);
+      P._volumeBy(dy < 0 ? 0.05 : -0.05);
     }, { passive: false });
 
     // Right-click on the picture toggles the clean player: every control
@@ -1651,7 +1675,7 @@
     // keeps it up — hiding the bar out from under the button being aimed at
     // is the one case where going quiet is worse than clutter.
     els.root.addEventListener('mousemove', (e) => {
-      P._overChrome = !!(e.target.closest && e.target.closest('.player-top, .player-bottom, #p-menu'));
+      P._overChrome = !!(e.target.closest && e.target.closest('.player-top, .player-bottom, #pSheet, #pSheetPop'));
       P._wake();
     });
     // Any control click keeps the chrome up. The picture is not a control
@@ -1667,7 +1691,7 @@
         if (P.menuOpen) P.closeMenu();
         // In fullscreen Chromium eats the first Escape to exit fullscreen
         // and the page never sees it, so this branch only runs windowed.
-        else if (!document.fullscreenElement) P.close();
+        else if (!P._fsOn) P.close();
         return;
       }
       const tag = e.target && e.target.tagName;
@@ -1694,6 +1718,8 @@
           v.muted = !v.muted; P._paintMute(); savePrefs({ muted: v.muted }); break;
         case 'KeyF':
           P._toggleFullscreen(); break;
+        case 'KeyA':
+          P._cycleAspect(); break; // fullscreen only; windowed: no-op
         // VLC-style speed (AniStation v0.4.5): Equal is the physical
         // + / = key (Shift makes no difference to e.code); Minus is -.
         case 'Equal': case 'NumpadAdd':
@@ -1714,7 +1740,6 @@
     }, true);
 
     document.addEventListener('fullscreenchange', () => {
-      P._paintFullscreen();
       P._onFullscreenChange();
       // Leaving fullscreen can land on a maximised window — re-read the
       // state so the title-bar rule stays right.
@@ -1750,5 +1775,9 @@
   }
 
   wire();
+  // Public API (AniStation parity for the ported bits).
+  P.cycleAspect = P._cycleAspect;
+  P.toggleFullscreen = P._toggleFullscreen;
+  P.isFullscreen = function () { return P._fsOn; };
   window.KriraPlayer = P;
 })();
