@@ -81,7 +81,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'Krira TV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.2.0');
+      return Promise.resolve('0.2.1');
     case 'resolve_stream':
     case 'resolve_channel': {
       const u = new URLSearchParams(location.search).get('mockStream');
@@ -185,7 +185,7 @@ const state = {
   config: null,
   dynamicKeysRequired: false,
   dynamicKeysAvailable: true,
-  version: '0.2.0',
+  version: '0.2.1',
   loaded: { home: false, channels: false, highlights: false, scores: false },
   qualityPref: localStorage.getItem('krira.quality') || 'auto',
   forceLow: localStorage.getItem('krira.forceLow') === '1',

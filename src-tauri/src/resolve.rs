@@ -2325,6 +2325,22 @@ mod tests {
         dir
     }
 
+    /// Decode the XML entities a real XML parser strips from attribute
+    /// values. The proxy now escapes `&` as `&amp;` in rewritten MPDs
+    /// (a raw `&` is invalid XML and ffmpeg rejects the manifest), so
+    /// this regex-based probe parser must decode them back before
+    /// requesting the template URLs — exactly what dash.js's XML
+    /// parser does on the player path. `&amp;` decodes first so the
+    /// entities introduced by the other replacements are not decoded
+    /// themselves.
+    fn xml_unescape(s: &str) -> String {
+        s.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+    }
+
     /// All values of `prefix="..."` in `text`.
     fn attr_values(text: &str, prefix: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -2732,10 +2748,12 @@ mod tests {
             let set_media = attr_values(&set_tpl, "media=\"")
                 .into_iter()
                 .next()
+                .map(|v| xml_unescape(&v))
                 .unwrap_or_default();
             let set_init = attr_values(&set_tpl, "initialization=\"")
                 .into_iter()
                 .next()
+                .map(|v| xml_unescape(&v))
                 .unwrap_or_default();
             let set_start: u64 = attr_values(&set_tpl, "startNumber=\"")
                 .into_iter()
@@ -2809,11 +2827,21 @@ mod tests {
                 });
                 let media = rep_tpl
                     .as_ref()
-                    .and_then(|t| attr_values(t, "media=\"").into_iter().next())
+                    .and_then(|t| {
+                        attr_values(t, "media=\"")
+                            .into_iter()
+                            .next()
+                            .map(|v| xml_unescape(&v))
+                    })
                     .unwrap_or_else(|| set_media.clone());
                 let init = rep_tpl
                     .as_ref()
-                    .and_then(|t| attr_values(t, "initialization=\"").into_iter().next())
+                    .and_then(|t| {
+                        attr_values(t, "initialization=\"")
+                            .into_iter()
+                            .next()
+                            .map(|v| xml_unescape(&v))
+                    })
                     .unwrap_or_else(|| set_init.clone());
                 let start_number: u64 = rep_tpl
                     .as_ref()
@@ -2876,6 +2904,10 @@ mod tests {
             probe.note = "MPD body is not a manifest".to_string();
             return;
         }
+        // Keep the rewritten manifest as served by the proxy, so the
+        // strict-XML check (python xml.etree / ffmpeg) can run on the
+        // real bytes instead of a unit-test sample.
+        let _ = std::fs::write(ctx.scratch.join(format!("{tag}-rewritten.mpd")), &mpd);
         probe.manifest_ok = true;
         let reps = parse_mpd_video_reps(&mpd);
         if reps.is_empty() {
@@ -3609,6 +3641,44 @@ mod tests {
             !probes.is_empty(),
             "no live token stream could be resolved at all"
         );
+    }
+
+    /// Keepalive helper for the dash.js-in-WebKit check (Worker A):
+    /// resolve the first live DASH stream, print its loopback proxy
+    /// URL, then sleep so the proxy stays up while an external
+    /// dash.js client loads the rewritten manifest through it. The
+    /// proxy URL is printed only to this test's own stdout — it
+    /// carries a random session token and must not be copied into any
+    /// report or file outside scratch.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_dash_keepalive() {
+        use crate::feeds::load_live_feed_mirror;
+        let mut ctx = probe_setup().await;
+        let feed = load_live_feed_mirror(&ctx.client)
+            .await
+            .expect("mirror live feed loads");
+        let events = live_events_with_tokens(&feed);
+        for (label, _sport, streams) in &events {
+            for (server, stype, token) in streams {
+                let (proxy_url, kind, _url, _headers) =
+                    match resolve_for_probe(&mut ctx, token, stype).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            println!("  resolve failed {label}/{server}: {e}");
+                            continue;
+                        }
+                    };
+                println!("KEEPALIVE {label} / {server} kind={}", kind.as_str());
+                if kind == StreamKind::Dash {
+                    println!("KEEPALIVE proxy_url={proxy_url}");
+                    println!("KEEPALIVE ready — sleeping 600s (proxy stays up)");
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    return;
+                }
+            }
+        }
+        println!("KEEPALIVE: no DASH stream found");
     }
 
     /// Count (total frames, keyframes) in a file via ffprobe show_frames.

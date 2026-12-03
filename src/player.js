@@ -12,6 +12,25 @@
 //   - slim player title bar (brand + window controls), quality + audio
 //     pickers, error overlay with Retry / Back — never a silent black screen
 //
+// AniStation v0.5.1 port (2026-12-03): picture-in-picture, mini player
+// (floating corner box over the list), VLC speed keys (+ / - 0.25x,
+// [ / ] 0.1x, 0.25–4x, big speed toast), T time overlay, S stop (back
+// to the list), wheel volume over the video, diagnostics footer in the
+// settings sheet ("Stream started in Xs"), collapsible keyboard
+// shortcuts list, double-click left/right third seeks ±10 s on VOD
+// (highlights) only. Deliberately NOT ported: aspect ratio (would crop
+// the scorebug — the contain rule stands), subtitles/CC and skip
+// intro/outro (sports streams carry neither), resume and auto-next
+// (no episodes; live has no position), download (no Rust commands in
+// this scope), hold-to-2x (live cannot fast-forward), speed reset to
+// 1x per stream (Krira persists speed by design).
+//
+// FIX 2 (2026-12-03): the fullscreen / maximised title-bar hide is
+// IDLE-GATED, not unconditional — the old rule hid the bar (and the
+// back chevron with it) in every fullscreen/maximised frame, so there
+// was no mouse way back. The bar now hides on idle and returns on
+// mouse move; entering fullscreen hides the chrome at once.
+//
 // The player knows nothing about events or channels: app.js opens it with
 // { title, sub, isLive, streams: [{ label, resolve }] } where resolve()
 // returns { proxy_url, title, stream_type } from a Tauri command.
@@ -34,6 +53,9 @@
     back10: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 2.6-6.3"/><path d="M3 4v5h5"/><text x="12" y="16" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">10</text></svg>',
     fwd10: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.3"/><path d="M21 4v5h-5"/><text x="12" y="16" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">10</text></svg>',
     chevronLeft: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 6-6 6 6 6"/></svg>',
+    chevronDown: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
+    pip: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="6" height="4" rx="1" fill="currentColor" stroke="none"/></svg>',
+    mini: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h8M4 4v8"/><rect x="12" y="12" width="8" height="8" rx="1.5"/></svg>',
     close: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19"/></svg>',
     winMin: '<svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 6h8"/></svg>',
     winMax: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>',
@@ -55,7 +77,10 @@
   const ERR_BODY_DEFAULT = 'The stream may be offline right now. Try another stream, or pick a different match or channel.';
   const IDLE_MS = 1800;
   const PREFS_KEY = 'krira.player.prefs';
-  const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+  // Speed chips: the VLC key steps (0.25x / 0.1x) reach 2.5x, 3x, 4x, so
+  // the sheet lists them too — the chips and the keys stay in step.
+  const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
+  const SPEED_MIN = 0.25, SPEED_MAX = 4, SPEED_STEP = 0.25, SPEED_FINE = 0.1;
 
   const fmt = (s) => {
     if (!isFinite(s) || s < 0) s = 0;
@@ -83,11 +108,15 @@
     root: $('player-root'), shell: null, video: $('video'),
     title: $('p-title'), sub: $('p-sub'), liveBadge: $('p-live'),
     spinner: $('p-spinner'), stage: $('p-stage'), toastEl: $('p-toast'),
+    bigToast: $('p-bigtoast'),
+    miniBar: $('p-mini-bar'), miniTitle: $('p-mini-title'),
+    miniRestore: $('p-mini-restore'), miniClose: $('p-mini-close'),
     flashL: $('p-flash-l'), flashR: $('p-flash-r'),
     error: $('playerError'), errTitle: $('errTitle'), errBody: $('errBody'), btnRetry: $('btnRetry'), btnSwitchServer: $('btnSwitchServer'), btnBackToList: $('btnBackToList'),
     back: $('p-back'), playBtn: $('p-play'), back10: $('p-back10'), fwd10: $('p-fwd10'),
     muteBtn: $('p-mute'), vol: $('p-vol'),
     audioBtn: $('p-audio'), settingsBtn: $('p-settings'), fullBtn: $('p-full'),
+    pipBtn: $('p-pip'), miniBtn: $('p-mini'),
     seekRow: $('seekRow'), track: $('p-track'), fill: $('p-fill'), buffer: $('p-buffer'),
     thumb: $('p-thumb'), tip: $('p-tip'), seek: $('p-seek'),
     cur: $('p-cur'), dur: $('p-dur'),
@@ -109,6 +138,9 @@
     speed: prefs().speed || 1,
     menuOpen: false,
     menuFocus: 'speed',
+    mini: false,          // mini player: floating corner box over the list
+    _diag: null,          // { tOpen, tManifest, tFirstFrame } per open()
+    _bigToastTimer: null,
     scrubbing: false,
     pendingSeek: null,
     _gen: 0,
@@ -181,6 +213,10 @@
     P._watchTrips = 0;
     els.root.hidden = false;
     els.root.classList.remove('clean', 'idle');
+    P.mini = false;
+    els.root.classList.remove('mini');
+    els.miniBar.hidden = true;
+    P._diag = { tOpen: performance.now(), tManifest: 0, tFirstFrame: 0 };
     P._syncMaximized();
     els.title.textContent = ctx.title || '';
     els.sub.textContent = ctx.sub || '';
@@ -216,6 +252,9 @@
     els.root.hidden = true;
     clearTimeout(P._idle);
     els.root.classList.remove('idle', 'clean');
+    P.mini = false;
+    els.root.classList.remove('mini');
+    els.miniBar.hidden = true;
     if (P.onClose) P.onClose();
   };
 
@@ -554,6 +593,7 @@
       hls.attachMedia(v);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (gen !== P._gen) return; // closed before the manifest arrived
+        if (P._diag && !P._diag.tManifest) P._diag.tManifest = performance.now();
         P.levels = hls.levels;
         P._applyQualityPref();
         P._renderMenu();
@@ -669,6 +709,7 @@
       // the old call threw here, so v.play() below never ran and a DASH
       // stream sat paused forever. _dashLevels falls back to [] and
       // play() always runs.
+      if (P._diag && !P._diag.tManifest) P._diag.tManifest = performance.now();
       P.levels = P._dashLevels(player);
       P._applyQualityPref();
       P._renderMenu();
@@ -969,12 +1010,37 @@
     P._toast(Math.round(v.volume * 100) + '%');
   };
 
+  // VLC-style speed (AniStation v0.4.5): + / = steps 0.25x, - steps down
+  // 0.25x, [ / ] fine-step 0.1x, all clamped to 0.25x–4x. Every change
+  // shows a big centred speed toast ("1.5x", "(fastest)"/"(slowest)" at
+  // the limits). Unlike AniStation the rate PERSISTS across streams here
+  // — Krira's speed is a user setting (savePrefs), not a per-episode one.
+  P._bigToast = function (text, ms) {
+    els.bigToast.textContent = text;
+    els.bigToast.hidden = false;
+    clearTimeout(P._bigToastTimer);
+    P._bigToastTimer = setTimeout(() => { els.bigToast.hidden = true; }, ms || 1400);
+  };
+
   P._setSpeed = function (s) {
-    els.video.playbackRate = s;
-    P.speed = s;
-    savePrefs({ speed: s });
+    const want = Math.round(s * 100) / 100;
+    const next = Math.max(SPEED_MIN, Math.min(SPEED_MAX, want));
+    els.video.playbackRate = next;
+    P.speed = next;
+    savePrefs({ speed: next });
     if (P.menuOpen) P._renderMenu();
-    P._toast(s === 1 ? 'Speed normal' : 'Speed ' + s + '×');
+    P._bigToast(next + '×' + (next !== want ? (next >= SPEED_MAX ? ' (fastest)' : ' (slowest)') : ''));
+  };
+
+  P._changeSpeed = function (d) { P._setSpeed(P.speed + d); };
+
+  // T (VLC time, AniStation): position / duration · speed, as a toast.
+  // Live has no duration — it shows LIVE instead of a meaningless
+  // live-edge number.
+  P._showTimeOverlay = function () {
+    const v = els.video;
+    const live = !isFinite(v.duration);
+    P._toast(live ? 'LIVE · ' + P.speed + '×' : fmt(v.currentTime) + ' / ' + fmt(v.duration) + ' · ' + P.speed + '×');
   };
 
   P._toggleFullscreen = function () {
@@ -984,7 +1050,34 @@
     } else {
       P._wasFullscreen = true;
       els.root.requestFullscreen().catch(() => {});
+      // FIX 2: the bar hides at once on entry (AniStation v0.4.7) — the
+      // idle-gated CSS only hides it when idle, so entering fullscreen
+      // must hide the chrome immediately; mouse move wakes it again.
+      P._hideChrome();
     }
+  };
+
+  /* ------------------------------ mini player ------------------------------ */
+
+  // Mini player (AniStation "Pop"): the player shrinks to a floating
+  // corner box over the list while the stream keeps playing. The normal
+  // chrome is replaced by a small restore/close strip that never hides.
+  // Entering fullscreen exits mini mode; closing the player clears it.
+  P._enterMini = function () {
+    if (document.fullscreenElement) P._toggleFullscreen();
+    P.mini = true;
+    els.root.classList.add('mini');
+    els.miniTitle.textContent = (P.ctx && P.ctx.title) || '';
+    els.miniBar.hidden = false;
+    P.closeMenu();
+    P._wake(true);
+  };
+
+  P._exitMini = function () {
+    P.mini = false;
+    els.root.classList.remove('mini');
+    els.miniBar.hidden = true;
+    P._wake();
   };
 
   /* ------------------------------ maximised state ------------------------------ */
@@ -1007,7 +1100,16 @@
   };
 
   P._onFullscreenChange = function () {
-    if (document.fullscreenElement) return;
+    if (document.fullscreenElement) {
+      // Entering fullscreen by any path hides the chrome at once (FIX 2:
+      // the bar is idle-gated now, so entry must hide it immediately —
+      // the video click path already does this, F / the button do it
+      // in _toggleFullscreen, this covers any other entry). Mini mode
+      // ends here — a fullscreen mini box is just the player.
+      if (P.mini) P._exitMini();
+      P._hideChrome();
+      return;
+    }
     if (els.root.hidden || P._leavingFullscreen) {
       P._leavingFullscreen = false;
       return;
@@ -1252,6 +1354,63 @@
       els.menu.appendChild(P._streamRows());
     }
 
+    // Keyboard shortcuts — collapsed by default (AniStation v0.4.5);
+    // the header toggles the list in place, state persists in
+    // localStorage so a re-render never resets the user's choice.
+    const keysOpen = (() => { try { return localStorage.getItem('krira.player.keysOpen') === '1'; } catch { return false; } })();
+    const keysHead = document.createElement('button');
+    keysHead.type = 'button';
+    keysHead.className = 'pm-keys-head';
+    keysHead.setAttribute('aria-expanded', String(keysOpen));
+    const khLabel = document.createElement('span');
+    khLabel.textContent = 'Keyboard shortcuts';
+    const khChev = document.createElement('span');
+    khChev.className = 'row-chev';
+    khChev.innerHTML = SVG.chevronDown;
+    keysHead.appendChild(khLabel);
+    keysHead.appendChild(khChev);
+    els.menu.appendChild(keysHead);
+    const keysList = document.createElement('div');
+    keysList.className = 'pm-keys-list' + (keysOpen ? ' open' : '');
+    const KEYS_HELP = [
+      ['Space / K', 'Play / pause'],
+      ['Left / Right', 'Seek 10 seconds'],
+      ['Up / Down', 'Volume'],
+      ['F', 'Fullscreen'],
+      ['M', 'Mute'],
+      ['+ / -', 'Speed 0.25x'],
+      ['[ / ]', 'Speed 0.1x'],
+      ['T', 'Show time'],
+      ['S', 'Stop, back to list'],
+      ['Esc', 'Back'],
+    ];
+    KEYS_HELP.forEach(([k, a]) => {
+      const row = document.createElement('div');
+      row.className = 'pm-key-row';
+      const kb = document.createElement('b');
+      kb.textContent = k;
+      const ac = document.createElement('span');
+      ac.textContent = a;
+      row.appendChild(kb);
+      row.appendChild(ac);
+      keysList.appendChild(row);
+    });
+    els.menu.appendChild(keysList);
+    keysHead.onclick = () => {
+      const open = keysHead.getAttribute('aria-expanded') !== 'true';
+      keysHead.setAttribute('aria-expanded', String(open));
+      keysList.classList.toggle('open', open);
+      try { localStorage.setItem('krira.player.keysOpen', open ? '1' : '0'); } catch { /* ignore */ }
+    };
+
+    // Diagnostics footer (AniStation): one muted line — how long the
+    // stream took to reach its first frame. "—" until it has.
+    const diagFoot = document.createElement('div');
+    diagFoot.className = 'pm-foot';
+    diagFoot.textContent = 'Stream started in ' + (P._diag && P._diag.tFirstFrame
+      ? ((P._diag.tFirstFrame - P._diag.tOpen) / 1000).toFixed(1) + 's' : '—');
+    els.menu.appendChild(diagFoot);
+
     if (!els.menu.querySelector('.pm-field, .pm-qbox, .pm-streams')) {
       const empty = document.createElement('div');
       empty.className = 'pm-empty';
@@ -1275,6 +1434,10 @@
     els.audioBtn.innerHTML = SVG.audio;
     els.settingsBtn.innerHTML = SVG.gear;
     els.fullBtn.innerHTML = SVG.fullscreen;
+    els.pipBtn.innerHTML = SVG.pip;
+    els.miniBtn.innerHTML = SVG.mini;
+    els.miniRestore.innerHTML = SVG.fullscreen;
+    els.miniClose.innerHTML = SVG.close;
 
     // Window controls: hidden entirely when the Tauri window API is absent.
     if (!tauriWindow()) {
@@ -1344,6 +1507,16 @@
     els.back10.onclick = () => P.nudge(-10);
     els.fwd10.onclick = () => P.nudge(10);
     els.fullBtn.onclick = () => P._toggleFullscreen();
+    // Picture-in-picture (AniStation): the real PiP window, toggled.
+    els.pipBtn.onclick = async () => {
+      try {
+        if (document.pictureInPictureElement) await document.exitPictureInPicture();
+        else await els.video.requestPictureInPicture();
+      } catch { P._toast('Picture-in-picture unavailable'); }
+    };
+    els.miniBtn.onclick = () => (P.mini ? P._exitMini() : P._enterMini());
+    els.miniRestore.onclick = () => P._exitMini();
+    els.miniClose.onclick = () => P.close();
     els.muteBtn.onclick = () => {
       v.muted = !v.muted;
       P._paintMute();
@@ -1369,6 +1542,12 @@
     v.addEventListener('playing', () => {
       els.spinner.classList.remove('on');
       P._setStage(null);
+      // First frame (AniStation diagnostics): stamp it once per open so
+      // the settings sheet can say "Stream started in Xs".
+      if (P._diag && P._diag.tOpen && !P._diag.tFirstFrame) {
+        P._diag.tFirstFrame = performance.now();
+        if (P.menuOpen) P._renderMenu();
+      }
       // Re-arm the pre-play timer on every `playing`: a stall that
       // drops the video back below readyState 2 mid-stream is still
       // surfaced within 20 s instead of spinning forever.
@@ -1411,14 +1590,32 @@
         P._hideChrome();
       }, 200);
     });
-    v.addEventListener('dblclick', () => {
+    v.addEventListener('dblclick', (e) => {
       clearTimeout(clickTimer);
+      // AniStation double-click: the left/right third seeks ∓10 s —
+      // VOD only (highlights). Live has nothing to seek in, so every
+      // third still means fullscreen there. The middle third is
+      // fullscreen on VOD too.
+      const r = v.getBoundingClientRect();
+      const x = (e.clientX - r.left) / r.width;
+      if (P.ctx && !P.ctx.isLive && isFinite(v.duration)) {
+        if (x < 0.33) { P.nudge(-10); return; }
+        if (x > 0.66) { P.nudge(10); return; }
+      }
       if (!document.fullscreenElement) {
         P._wasFullscreen = true;
         els.root.requestFullscreen().catch(() => {});
       }
       P._hideChrome();
     });
+
+    // Wheel over the video changes the volume (AniStation): up louder,
+    // down quieter, 5% a notch. The seekbar and the menu are separate
+    // elements, so a wheel there never reaches the video.
+    v.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      P._volumeBy(e.deltaY < 0 ? 0.05 : -0.05);
+    }, { passive: false });
 
     // Right-click on the picture toggles the clean player: every control
     // hides, and a second right-click brings it all back. The browser
@@ -1497,6 +1694,20 @@
           v.muted = !v.muted; P._paintMute(); savePrefs({ muted: v.muted }); break;
         case 'KeyF':
           P._toggleFullscreen(); break;
+        // VLC-style speed (AniStation v0.4.5): Equal is the physical
+        // + / = key (Shift makes no difference to e.code); Minus is -.
+        case 'Equal': case 'NumpadAdd':
+          e.preventDefault(); P._changeSpeed(SPEED_STEP); break;
+        case 'Minus': case 'NumpadSubtract':
+          e.preventDefault(); P._changeSpeed(-SPEED_STEP); break;
+        case 'BracketLeft':
+          e.preventDefault(); P._changeSpeed(-SPEED_FINE); break;
+        case 'BracketRight':
+          e.preventDefault(); P._changeSpeed(SPEED_FINE); break;
+        case 'KeyS':
+          P.close(); break; // VLC stop: ends playback, back to the list
+        case 'KeyT':
+          P._showTimeOverlay(); break; // VLC time: position / duration · speed
         case 'BrowserBack':
           e.preventDefault(); P.close(); break;
       }

@@ -345,6 +345,28 @@ pub fn substitute_template(template: &str, params: &HashMap<String, String>) -> 
     out
 }
 
+/// Escape a string for insertion into MPD XML, as an attribute value
+/// or as element text. A raw `&` is invalid XML — a strict parser
+/// (ffmpeg) rejects the whole manifest — so template proxy URLs like
+/// `…/hls?token=…&n=$Number$&t=$Time$` must be escaped before they
+/// are inserted. `&` is escaped first so the entities introduced
+/// below are not escaped themselves. dash.js parses the MPD with a
+/// real XML parser, so `&amp;` decodes back to `&` when it fetches
+/// the URL.
+pub fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Rewrite a DASH manifest so every media URL goes through the proxy:
 /// `<BaseURL>` elements, `media=` / `initialization=` /
 /// `sourceURL=` attributes. Template URLs (containing `$…$`) go
@@ -389,7 +411,7 @@ pub fn rewrite_mpd(
             proxy_url_for_template(&abs, &vars)
         };
         scanned.push_str(&rest[..content_start]);
-        scanned.push_str(&replacement);
+        scanned.push_str(&escape_xml(&replacement));
         rest = &rest[content_end..];
     }
     scanned.push_str(rest);
@@ -433,7 +455,7 @@ fn rewrite_attributes(
             proxy_url_for_template(&abs, &vars)
         };
         out.push_str(&rest[..idx + prefix.len()]);
-        out.push_str(&replacement);
+        out.push_str(&escape_xml(&replacement));
         out.push('"');
         rest = &after[end + 1..];
     }
@@ -741,13 +763,8 @@ async fn handle_head(
     let mut resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            respond(
-                stream,
-                502,
-                "text/plain",
-                format!("upstream fetch failed: {e}").as_bytes(),
-            )
-            .await?;
+            eprintln!("[krira-proxy] upstream fetch failed: {e}");
+            respond(stream, 502, "text/plain", upstream_error_body().as_bytes()).await?;
             return Ok(true);
         }
     };
@@ -821,13 +838,8 @@ async fn handle_head(
                 stream_ended = true;
             }
             Err(e) => {
-                respond(
-                    stream,
-                    502,
-                    "text/plain",
-                    format!("upstream read failed: {e}").as_bytes(),
-                )
-                .await?;
+                eprintln!("[krira-proxy] upstream read failed: {e}");
+                respond(stream, 502, "text/plain", upstream_error_body().as_bytes()).await?;
                 return Ok(true);
             }
         }
@@ -840,13 +852,8 @@ async fn handle_head(
                 break;
             }
             Err(e) => {
-                respond(
-                    stream,
-                    502,
-                    "text/plain",
-                    format!("upstream read failed: {e}").as_bytes(),
-                )
-                .await?;
+                eprintln!("[krira-proxy] upstream read failed: {e}");
+                respond(stream, 502, "text/plain", upstream_error_body().as_bytes()).await?;
                 return Ok(true);
             }
         }
@@ -963,6 +970,14 @@ async fn handle_head(
     )
     .await?;
     Ok(true)
+}
+
+/// Body for a 502 after an upstream failure. Static text only:
+/// reqwest's error Display embeds the request URL, and resolved
+/// stream URLs must never leave Rust memory (the body goes to the
+/// player, outside Rust). The detail goes to stderr, not the response.
+fn upstream_error_body() -> &'static str {
+    "upstream request failed"
 }
 
 async fn respond(
@@ -1195,6 +1210,120 @@ mod tests {
         assert!(!out.contains("<BaseURL>https://cdn.example"), "{out}");
     }
 
+    /// True when `text` contains no bare `&` — every `&` must start a
+    /// well-formed entity (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
+    /// or a numeric reference). A bare `&` is invalid XML.
+    fn has_no_bare_ampersand(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'&' {
+                let rest = &text[i + 1..];
+                let named = ["amp;", "lt;", "gt;", "quot;", "apos;"]
+                    .iter()
+                    .any(|e| rest.starts_with(e));
+                let numeric = match rest.strip_prefix('#') {
+                    Some(after_hash) => {
+                        let digits = after_hash
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .count();
+                        digits > 0 && after_hash[digits..].starts_with(';')
+                    }
+                    None => false,
+                };
+                if !named && !numeric {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[test]
+    fn escape_xml_escapes_ampersand_first() {
+        assert_eq!(escape_xml("a&b"), "a&amp;b");
+        assert_eq!(escape_xml("a<b>c\"d"), "a&lt;b&gt;c&quot;d");
+        // `&` goes first: an input that already looks like an entity
+        // is escaped again rather than double-decoded later.
+        assert_eq!(escape_xml("&amp;"), "&amp;amp;");
+        assert_eq!(escape_xml("plain"), "plain");
+        assert_eq!(escape_xml(""), "");
+    }
+
+    #[test]
+    fn upstream_error_body_never_contains_a_url() {
+        // Regression: the old 502 body formatted the reqwest error,
+        // whose Display embeds the request URL — resolved stream URLs
+        // must never leave Rust memory.
+        let body = upstream_error_body();
+        assert!(!body.contains("http"));
+        assert!(!body.contains("://"));
+        assert!(!body.contains("token="));
+    }
+
+    #[test]
+    fn mpd_template_urls_are_xml_escaped() {
+        // Mimic the real proxy closure: template URLs carry the
+        // template vars as extra query params joined with raw `&`.
+        let mut proxy_url_for = |abs: &str| format!("http://127.0.0.1:9/hls?token=TOK{abs}");
+        let mut proxy_url_for_template = |abs: &str, vars: &[&str]| {
+            let mut url = "http://127.0.0.1:9/hls?token=TOK".to_string();
+            for var in vars {
+                let placeholder = match *var {
+                    "n" => "$Number$",
+                    "t" => "$Time$",
+                    "r" => "$RepresentationID$",
+                    "b" => "$Bandwidth$",
+                    _ => "",
+                };
+                if !placeholder.is_empty() {
+                    url.push_str(&format!("&{var}={placeholder}"));
+                }
+            }
+            let _ = abs;
+            url
+        };
+        let base = "https://cdn.example/live/manifest.mpd";
+        let mpd = r#"<?xml version="1.0"?><MPD><Period><AdaptationSet><SegmentTemplate media="seg-$Number$-$Time$.m4s" initialization="init-$RepresentationID$.mp4"/><BaseURL>seg-$Number$.m4s</BaseURL><Representation id="v1" bandwidth="4000000"/></AdaptationSet></Period></MPD>"#;
+        let out = rewrite_mpd(mpd, base, &mut proxy_url_for, &mut proxy_url_for_template);
+        // Template vars survive as escaped query params in attributes
+        // and in BaseURL text.
+        assert!(
+            out.contains("media=\"http://127.0.0.1:9/hls?token=TOK&amp;n=$Number$&amp;t=$Time$\""),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "initialization=\"http://127.0.0.1:9/hls?token=TOK&amp;r=$RepresentationID$\""
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("<BaseURL>http://127.0.0.1:9/hls?token=TOK&amp;n=$Number$</BaseURL>"),
+            "{out}"
+        );
+        // No bare `&` anywhere in the rewritten manifest — a strict
+        // XML parser must accept it.
+        assert!(has_no_bare_ampersand(&out), "{out}");
+        // Concrete URLs (no `&`) are untouched by the escaping.
+        let concrete = r#"<?xml version="1.0"?><MPD><Period><AdaptationSet><BaseURL>https://cdn.example/live/</BaseURL></AdaptationSet></Period></MPD>"#;
+        let out2 = rewrite_mpd(
+            concrete,
+            base,
+            &mut proxy_url_for,
+            &mut proxy_url_for_template,
+        );
+        assert!(
+            out2.contains(
+                "<BaseURL>http://127.0.0.1:9/hls?token=TOKhttps://cdn.example/live/</BaseURL>"
+            ),
+            "{out2}"
+        );
+        assert!(has_no_bare_ampersand(&out2), "{out2}");
+    }
+
     #[test]
     fn clearkey_protection_injection_targets_encrypted_sets_only() {
         let mpd = r#"<?xml version="1.0"?><MPD><Period>
@@ -1403,6 +1532,176 @@ mod tests {
             .await
             .expect("variant read");
         assert!(body2.contains("#EXTM3U"), "{body2}");
+    }
+
+    /// MP4 highlight regression test (moov-at-end freeze): the player
+    /// (GStreamer) first fetches without a Range, aborts once it sees
+    /// the file is moov-at-end, then asks for the tail
+    /// (`Range: bytes=<end-1MiB>-`) to read the moov atom. The proxy
+    /// must answer that second request with the upstream 206 +
+    /// Content-Range + the exact tail bytes — answering 206 content
+    /// as 200 makes the video element treat the range as the whole
+    /// file and it never reaches a frame. The fixture is synthesized
+    /// here (ftyp + 1 MiB of mdat + moov at the end); the fake
+    /// upstream honors Range. (Live, the real highlight host never
+    /// answers the tail Range at all — see the 20 s upstream timeout
+    /// in the proxy log — so this test pins the proxy side correct
+    /// and the fault upstream.)
+    #[tokio::test]
+    async fn proxy_mp4_tail_range_after_abort_serves_206_with_moov() {
+        use tokio::io::AsyncWriteExt as _;
+        // Fixture: ftyp box, 1 MiB mdat box, moov box at the end.
+        let mut fixture = Vec::new();
+        fixture.extend_from_slice(&24u32.to_be_bytes());
+        fixture.extend_from_slice(b"ftypisom");
+        fixture.extend_from_slice(&512u32.to_be_bytes());
+        fixture.extend_from_slice(b"isomiso2");
+        let mdat_len = 1_000_000usize;
+        fixture.extend_from_slice(&((mdat_len + 8) as u32).to_be_bytes());
+        fixture.extend_from_slice(b"mdat");
+        fixture.extend(std::iter::repeat_n(0u8, mdat_len));
+        let moov_payload = b"moov-marker-0123456789";
+        fixture.extend_from_slice(&((8 + moov_payload.len()) as u32).to_be_bytes());
+        fixture.extend_from_slice(b"moov");
+        fixture.extend_from_slice(moov_payload);
+        let total = fixture.len() as u64;
+        assert!(fixture.windows(4).any(|w| w == b"moov"), "fixture has moov");
+        assert_eq!(&fixture[total as usize - 26..total as usize - 22], b"moov");
+        let fixture = std::sync::Arc::new(fixture);
+
+        // Fake upstream that honors Range (200 full, 206 slice).
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        tokio::spawn({
+            let fixture = std::sync::Arc::clone(&fixture);
+            async move {
+                loop {
+                    let Ok((mut sock, _)) = upstream.accept().await else {
+                        break;
+                    };
+                    let fixture = std::sync::Arc::clone(&fixture);
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncReadExt as _;
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let range = head
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                            .and_then(|l| l.split_once(':'))
+                            .map(|(_, v)| v.trim().to_string());
+                        let (status, body): (u16, Vec<u8>) = match range.as_deref() {
+                            Some(r) if r.starts_with("bytes=") => {
+                                let spec = &r["bytes=".len()..];
+                                let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
+                                let start: u64 = a.parse().unwrap_or(0);
+                                let end: u64 = if b.is_empty() {
+                                    total - 1
+                                } else {
+                                    b.parse().unwrap_or(total - 1)
+                                };
+                                let start = start.min(total - 1);
+                                let end = end.min(total - 1);
+                                (206, fixture[start as usize..=end as usize].to_vec())
+                            }
+                            _ => (200, (*fixture).clone()),
+                        };
+                        let range_head = if status == 206 {
+                            let start: u64 = range
+                                .as_deref()
+                                .unwrap_or("bytes=0-")
+                                .trim_start_matches("bytes=")
+                                .split('-')
+                                .next()
+                                .unwrap_or("0")
+                                .parse()
+                                .unwrap_or(0);
+                            format!(
+                                "Content-Range: bytes {}-{}/{}\r\n",
+                                start,
+                                start + body.len() as u64 - 1,
+                                total
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n{}Accept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            status,
+                            if status == 206 { "Partial Content" } else { "OK" },
+                            body.len(),
+                            range_head
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                        let _ = sock.flush().await;
+                    });
+                }
+            }
+        });
+        let state = Arc::new(ProxyState::new());
+        let _port = start_proxy(Arc::clone(&state)).await.expect("proxy starts");
+        let (proxy_url, _token) = register_session(
+            &state,
+            format!("http://127.0.0.1:{upstream_port}/hl.mp4"),
+            HashMap::new(),
+            StreamKind::Mp4,
+            None,
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client builds");
+        // Request 1 (player probe): plain GET, read the first bytes,
+        // then abort mid-body, exactly as the player does when it
+        // finds no moov up front.
+        let mut resp1 = client.get(&proxy_url).send().await.expect("plain get");
+        assert_eq!(resp1.status(), 200);
+        let mut first: Vec<u8> = Vec::new();
+        while first.len() < 24 {
+            match resp1.chunk().await.expect("chunk reads") {
+                Some(c) => first.extend_from_slice(&c),
+                None => break,
+            }
+        }
+        assert!(
+            first.starts_with(b"\0\0\0\x18ftyp"),
+            "ftyp first: {first:?}"
+        );
+        drop(resp1);
+        // Request 2 (moov fetch): the tail Range, open-ended.
+        let tail_start = total - 100_000;
+        let resp2 = client
+            .get(&proxy_url)
+            .header("Range", format!("bytes={tail_start}-"))
+            .send()
+            .await
+            .expect("tail range get");
+        assert_eq!(resp2.status(), 206, "tail range is 206, not 200");
+        let content_range = resp2
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(
+            content_range,
+            format!("bytes {tail_start}-{}/{}", total - 1, total),
+            "Content-Range preserved"
+        );
+        let body = resp2.bytes().await.expect("tail body reads");
+        assert_eq!(body.len(), 100_000, "tail length is the range length");
+        assert_eq!(
+            body.as_ref(),
+            &fixture[tail_start as usize..],
+            "tail bytes are the exact fixture tail"
+        );
+        assert!(
+            body.windows(4).any(|w| w == b"moov"),
+            "tail contains the moov atom"
+        );
     }
 
     /// Trickle upstream for the stream-through tests: serves one

@@ -165,7 +165,7 @@
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.2.0</span></p>
+          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.2.1</span></p>
           <p class="muted">Desktop port of the Krira TV Android app. Live events, channels, highlights and scores, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
@@ -204,6 +204,7 @@
     <div class="player-spinner" id="p-spinner"></div>
     <div class="player-stage" id="p-stage" hidden></div>
     <div class="p-toast" id="p-toast"></div>
+    <div class="p-bigtoast" id="p-bigtoast" hidden></div>
     <div class="p-flash left" id="p-flash-l"></div>
     <div class="p-flash right" id="p-flash-r"></div>
 
@@ -241,8 +242,16 @@
         <span class="ctrl-div"></span>
         <button id="p-audio" class="pbtn" type="button" title="Audio track"></button>
         <button id="p-settings" class="pbtn" type="button" title="Playback settings"></button>
+        <button id="p-pip" class="pbtn" type="button" title="Picture in picture"></button>
+        <button id="p-mini" class="pbtn" type="button" title="Mini player"></button>
         <button id="p-full" class="pbtn" type="button" title="Fullscreen (F)"></button>
       </div>
+    </div>
+
+    <div id="p-mini-bar" class="p-mini-bar" hidden>
+      <span id="p-mini-title" class="p-mini-title"></span>
+      <button id="p-mini-restore" class="pbtn" type="button" title="Restore player" aria-label="Restore player"></button>
+      <button id="p-mini-close" class="pbtn" type="button" title="Close player" aria-label="Close player"></button>
     </div>
 
     <div id="p-menu" class="p-menu" hidden></div>

@@ -552,15 +552,21 @@ input, select { font-family: inherit; }
 #player-root.idle .player-top .player-title { opacity: 0; transform: translateY(-8px); pointer-events: none; }
 
 /* In the player, fullscreen (F / fullscreen button) or a maximised window
-   leaves only the player — the single title bar is gone entirely.
-   Outside the player this never applies: the rules only match inside
-   #player-root, so home / channels / other pages keep their title bar
-   when F is pressed or the window is maximised. */
-#player-root:fullscreen .player-top,
-#player-root.win-max .player-top { display: none; }
+   leaves only the player when idle — the single title bar is gone
+   entirely. The hide is IDLE-GATED, not unconditional (FIX 2): the old
+   rule hid the bar in every fullscreen/maximised frame, so the back
+   chevron had no mouse way back — mouse move wakes the chrome and the
+   bar returns with it. On fullscreen entry JS hides the chrome at once
+   (_hideChrome in _toggleFullscreen / _onFullscreenChange), so F still
+   clears the bar immediately; the idle timer keeps it hidden while the
+   mouse rests. Outside the player this never applies: the rules only
+   match inside #player-root, so home / channels / other pages keep
+   their title bar when F is pressed or the window is maximised. */
+#player-root:fullscreen.idle .player-top,
+#player-root.win-max.idle .player-top { display: none; }
 
-/* Fullscreen idle hides ALL chrome: the title bar is already gone above;
-   the bottom bar fades out as well. Windowed idle keeps the rules above
+/* Fullscreen idle hides ALL chrome: the title bar is gone above; the
+   bottom bar fades out as well. Windowed idle keeps the rules above
    (the bar stays, the back chevron stays). Mouse move or a click wakes
    it again via the normal idle timer. */
 #player-root:fullscreen.idle .player-bottom {
@@ -578,6 +584,32 @@ input, select { font-family: inherit; }
 }
 #player-root.clean { cursor: none; }
 #player-root.idle { cursor: none; }
+
+/* Mini player (AniStation "Pop"): the player shrinks to a floating
+   corner box over the list while the stream keeps playing, so the user
+   can browse matches without stopping the match. The normal chrome is
+   replaced by a small restore/close strip that NEVER hides — it is the
+   only way back. Entering fullscreen exits mini mode. */
+#player-root.mini {
+  inset: auto 16px 16px auto; width: 360px; height: 236px;
+  border-radius: 12px; overflow: hidden;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.6);
+}
+#player-root.mini .player-top,
+#player-root.mini .player-bottom,
+#player-root.mini .p-menu { display: none; }
+#player-root.mini.idle { cursor: default; }
+#player-root.mini .p-mini-bar { display: flex; }
+.p-mini-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 8;
+  display: none; align-items: center; gap: 4px;
+  padding: 6px 8px;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.75));
+}
+.p-mini-title {
+  flex: 1; min-width: 0; color: #fff; font-size: 12.5px; font-weight: 700;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 
 .player-spinner {
   position: absolute; inset: 0; margin: auto; width: 44px; height: 44px; z-index: 4;
@@ -599,6 +631,14 @@ input, select { font-family: inherit; }
   opacity: 0; pointer-events: none; transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease);
 }
 .p-toast.on { opacity: 1; transform: translate(-50%, 0); }
+
+/* Big centred toast (AniStation speed toast): the VLC speed keys
+   announce here, large over the picture, 1.4 s. */
+.p-bigtoast {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6;
+  color: #fff; font-size: 30px; font-weight: 800; letter-spacing: 0.5px;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85); pointer-events: none; white-space: nowrap;
+}
 
 .p-flash {
   position: absolute; top: 0; bottom: 0; width: 34%; z-index: 5; pointer-events: none; opacity: 0;
@@ -739,6 +779,21 @@ input, select { font-family: inherit; }
 .pm-qrow.on .pm-qrow-sub { color: #555; }
 .pm-qrow-check { margin-left: auto; display: inline-flex; flex: none; }
 .pm-foot { color: var(--muted); font-size: 12.5px; line-height: 1.5; padding: 10px 2px 2px; }
+
+/* Keyboard shortcuts — collapsed by default (AniStation v0.4.5); the
+   header toggles the list in place, state persists in localStorage. */
+.pm-keys-head {
+  display: flex; align-items: center; justify-content: space-between; width: 100%;
+  background: transparent; border: none; border-top: 1px solid var(--border-soft);
+  color: var(--text); font-size: 13px; font-weight: 700; text-align: left;
+  padding: 12px 2px 8px; cursor: pointer;
+}
+.pm-keys-head .row-chev { color: var(--muted); display: inline-flex; transition: transform var(--fast) var(--ease); }
+.pm-keys-head[aria-expanded="true"] .row-chev { transform: rotate(180deg); }
+.pm-keys-list { display: none; flex-direction: column; gap: 2px; padding-bottom: 6px; }
+.pm-keys-list.open { display: flex; }
+.pm-key-row { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); padding: 3px 2px; }
+.pm-key-row b { color: var(--text); font-weight: 700; min-width: 92px; flex: none; }
 
 /* server rows: name + measured latency beside it, fastest badged. */
 .pm-streams { display: flex; flex-direction: column; gap: 6px; }
