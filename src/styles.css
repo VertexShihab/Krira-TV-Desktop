@@ -1,8 +1,11 @@
 /* Krira TV Desktop — dark sports theme.
-   New UI: top tab nav, tournament-grouped match
-   rows, LIVE pulse, card hover lift, skeleton shimmer, tab transitions.
-   Player chrome rules ported from AniFam (slim title bar, idle / clean /
-   win-max / fullscreen states). System font stack only. No emoji. */
+   Slim glass title bar (logo, search icon, theme switch, min/max/close)
+   + sticky glass nav row (tabs, favourites, refresh, status seg),
+   tournament-grouped match rows, LIVE pulse, skeleton shimmer, tab
+   transitions. Player chrome rules ported from AniFam (slim title bar,
+   idle / clean / win-max / fullscreen states). System font stack only.
+   No emoji. Glass lives only on the floating functional layer (title
+   bar, nav row, player bars, sheets) — content surfaces are opaque. */
 
 :root {
   --accent: #ff5c29;
@@ -24,12 +27,23 @@
   --fast: 140ms;
   --slow: 260ms;
 }
+/* Light theme (set data-theme="light" on <html>): the same tokens on
+   light surfaces. Icons use currentColor, so every glyph follows
+   --text — dark on light, light on dark — with no per-icon overrides. */
+:root[data-theme="light"] {
+  --bg: #eef1f6;
+  --bg2: #ffffff;
+  --surface: #ffffff;
+  --surface2: #e6ebf2;
+  --border: #c9d2e0;
+  --border-soft: #dde3ee;
+  --text: #131a29;
+  --muted: #5a6884;
+}
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
 body {
   background: var(--bg);
-  background-image: radial-gradient(1100px 420px at 20% -10%, rgba(255, 92, 41, 0.09), transparent 60%),
-    radial-gradient(900px 380px at 90% -10%, rgba(47, 212, 122, 0.05), transparent 60%);
   color: var(--text);
   font-family: Inter, "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
   font-size: 15px;
@@ -37,60 +51,152 @@ body {
 }
 button { font-family: inherit; cursor: pointer; }
 input, select { font-family: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
 .grow { flex: 1; }
 
-/* --- top bar --- */
+/* --- top bar: slim glass title bar -------------------------------------
+   Functional layer only (liquid-glass.md › The two layers): the bar is
+   translucent glass over scrolling content — regular variant, 24px blur
+   + saturate, hairline bottom edge, no solid fill. Light theme uses a
+   white glass fill. The bar holds ONLY brand, search icon, theme
+   switch and the window controls. */
 #topbar {
   display: flex; align-items: center; gap: 18px;
   padding: 0 20px; height: 60px;
-  background: rgba(14, 20, 36, 0.92);
+  background: rgba(14, 20, 36, 0.72);
+  backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
   border-bottom: 1px solid var(--border-soft);
   position: sticky; top: 0; z-index: 20;
-  backdrop-filter: blur(10px);
+  /* A title bar is chrome, not content: no text selection and no
+     native image/text drag, or the browser's own drag swallows the
+     pointer gesture the JS-only window drag needs (the brand area
+     would not drag the window). */
+  user-select: none; -webkit-user-select: none;
 }
+:root[data-theme="light"] #topbar { background: rgba(255, 255, 255, 0.72); }
 .brand { display: flex; align-items: center; gap: 9px; flex: none; }
 .brand-mark { display: flex; }
+.brand-logo { display: block; -webkit-user-drag: none; }
 .brand-name { font-weight: 800; font-size: 19px; letter-spacing: 0.2px; }
 .brand-ver { color: var(--muted); font-size: 12px; font-weight: 600; margin-top: 3px; }
-#tabs { display: flex; gap: 2px; background: var(--surface); border: 1px solid var(--border-soft); border-radius: 999px; padding: 3px; }
+.tb-right { display: flex; align-items: center; gap: 8px; margin-left: auto; position: relative; flex: none; }
+
+/* Icon button (title bar + nav row): one size, one stroke, quiet until
+   hovered. 36px hit target, 10px radius — a toolbar button, not a pill. */
+.icon-btn {
+  width: 36px; height: 36px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: none; border-radius: 10px; background: transparent; color: var(--text);
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.icon-btn:hover { background: var(--surface2); }
+.icon-btn:active { background: var(--border); }
+
+/* Expanding search (search-fields.md › search in a top toolbar): the
+   pill is absolutely positioned inside .search-box, opening leftwards
+   from the toggle, so it takes no layout space and never covers the
+   toggle or the theme switch. It reveals with clip-path + opacity +
+   a small translate — width is never animated (no layout thrash).
+   Closed it is fully clipped, invisible and untouchable; open it
+   sweeps in from the search icon in 240ms. */
+.search-box { position: relative; display: flex; flex: none; }
+.search-wrap {
+  position: absolute; right: calc(100% + 8px); top: 50%;
+  width: 300px; height: 36px;
+  display: flex; align-items: center;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
+  transform: translateY(-50%) translateX(12px);
+  clip-path: inset(0 0 0 100%);
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: clip-path 240ms var(--ease), opacity 200ms var(--ease),
+    transform 240ms var(--ease), visibility 0s 240ms,
+    border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+}
+.search-wrap.open {
+  transform: translateY(-50%) translateX(0);
+  clip-path: inset(0 0 0 0);
+  opacity: 1; visibility: visible; pointer-events: auto;
+  transition: clip-path 240ms var(--ease), opacity 200ms var(--ease),
+    transform 240ms var(--ease), visibility 0s 0s,
+    border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+}
+.search-wrap:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255, 92, 41, 0.18); }
+.search-ico { position: absolute; left: 11px; color: var(--muted); pointer-events: none; flex: none; }
+#searchInput {
+  width: 100%; height: 36px; padding: 0 36px 0 34px; border: none; border-radius: 999px;
+  background: transparent; color: var(--text);
+  font-size: 14px; outline: none;
+}
+#searchInput::placeholder { color: var(--muted); }
+.search-close {
+  position: absolute; right: 2px; width: 32px; height: 32px; border-radius: 50%;
+  color: var(--muted);
+}
+.search-close:hover { color: var(--text); }
+
+#btnRefresh.spinning svg { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Frameless window controls on the main bar (v0.2.0): the single
+   min/max/close set, flush at the right end of the topbar past the
+   theme switch, separated by a hairline divider. The buttons reuse
+   the player's .win-btn base (theme-aware via currentColor /
+   var(--text); close hovers red). */
+#topbar .win-controls { margin-left: 2px; padding-left: 12px; border-left: 1px solid var(--border-soft); flex: none; }
+
+/* --- nav row: tabs + favourites + refresh + status seg ------------------
+   One level, sticky under the 60px title bar, same glass as the bar so
+   content scrolls beneath it and stays legible at the resting scroll
+   position (tab-bars.md › tab bar stays visible; liquid-glass.md ›
+   scroll edge effect). Inner width matches #main so the tabs line up
+   with the content below. */
+#navrow {
+  position: sticky; top: 60px; z-index: 19;
+  background: rgba(14, 20, 36, 0.72);
+  backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  border-bottom: 1px solid var(--border-soft);
+}
+:root[data-theme="light"] #navrow { background: rgba(255, 255, 255, 0.72); }
+.navrow-inner {
+  max-width: 1180px; margin: 0 auto; padding: 0 20px; height: 48px;
+  display: flex; align-items: center; gap: 12px;
+}
+.nav-spacer { flex: 1; }
+.nav-fav {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 36px; padding: 0 13px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text); font-size: 13px; font-weight: 600;
+  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease), color var(--fast) var(--ease);
+  white-space: nowrap;
+}
+.nav-fav:hover { border-color: var(--accent); }
+.nav-fav.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.nav-fav.active svg { fill: currentColor; }
+.nav-refresh { color: var(--text); }
+
+/* Tabs (tab-bars.md › one label per tab, single words): five sections,
+   one pill container, the active tab takes the accent — the single
+   accent use in the nav. Never hidden or disabled, even when a section
+   is empty. */
+#tabs { display: flex; gap: 2px; background: var(--surface); border: 1px solid var(--border-soft); border-radius: 999px; padding: 3px; flex: none; }
 .tab {
   border: none; background: transparent; color: var(--muted);
-  padding: 7px 14px; border-radius: 999px; font-size: 13.5px; font-weight: 600;
+  height: 28px; padding: 0 14px; display: inline-flex; align-items: center;
+  border-radius: 999px; font-size: 13.5px; font-weight: 600;
   transition: color var(--fast) var(--ease), background var(--fast) var(--ease);
   white-space: nowrap;
 }
 .tab:hover { color: var(--text); }
 .tab.active { background: var(--accent); color: #fff; }
-.search-wrap { flex: 1; max-width: 420px; display: flex; align-items: center; position: relative; }
-.search-ico { position: absolute; left: 11px; color: var(--muted); pointer-events: none; }
-#searchInput {
-  width: 100%; padding: 9px 13px 9px 34px; border-radius: 999px;
-  border: 1px solid var(--border); background: var(--surface); color: var(--text);
-  font-size: 14px; outline: none; transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
-}
-#searchInput:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255, 92, 41, 0.18); }
-#searchInput::placeholder { color: var(--muted); }
-.top-actions { display: flex; gap: 8px; margin-left: auto; }
-.top-btn {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 8px 13px; border-radius: 999px; border: 1px solid var(--border);
-  background: var(--surface2); color: var(--text); font-size: 13px; font-weight: 600;
-  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
-}
-.top-btn:hover { border-color: var(--accent); }
-.top-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-.top-btn:disabled { opacity: 0.55; cursor: default; }
-.top-btn.spinning svg { animation: spin 1s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
 
 /* --- layout / views --- */
-#main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 40px; }
+#main { max-width: 1180px; margin: 0 auto; padding: 20px 20px 40px; }
 .view-enter { animation: viewIn var(--slow) var(--ease); }
 @keyframes viewIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-.filter-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 6px; }
-.status { color: var(--muted); font-size: 13px; margin: 8px 0 14px; }
+.filter-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 8px; }
+.status { color: var(--muted); font-size: 13px; margin: 8px 0 16px; }
 .empty { text-align: center; padding: 34px 0; }
 
 /* segmented control */
@@ -112,7 +218,7 @@ input, select { font-family: inherit; }
   background: var(--surface); color: var(--text); font-size: 13px; font-weight: 600;
   transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease), transform var(--fast) var(--ease);
 }
-.chip:hover { border-color: var(--accent); transform: translateY(-1px); }
+.chip:hover { border-color: var(--accent); }
 .chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 
 /* --- badges / live pulse --- */
@@ -129,8 +235,76 @@ input, select { font-family: inherit; }
   50% { box-shadow: 0 0 0 5px rgba(229, 72, 77, 0); }
 }
 
+/* --- hero scoreboard card (v0.2.0) --- */
+.hero-card {
+  background: linear-gradient(180deg, #16203a, #111a2e);
+  border: 1px solid var(--border); border-radius: 18px;
+  padding: 16px 24px; margin-bottom: 22px; cursor: pointer; position: relative; overflow: hidden;
+  transition: border-color var(--fast) var(--ease);
+  /* The card background is always dark navy, so its tokens stay
+     dark-theme even under the light theme — otherwise the team names,
+     score and chips render dark-on-dark and are unreadable there. */
+  --text: #eef1f8;
+  --muted: #93a0bb;
+  --surface2: #1a2440;
+  --border: #26304d;
+  color: var(--text);
+}
+.hero-card::before {
+  content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+  background: linear-gradient(90deg, transparent, rgba(255, 92, 41, 0.85), transparent);
+}
+.hero-card:hover { border-color: var(--accent); }
+.hero-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hero-top { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.hero-tourn { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 16px; }
+.hero-t-logo { width: 24px; height: 24px; object-fit: contain; }
+.hero-live {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+  background: var(--live); color: #fff; font-size: 11.5px; font-weight: 800;
+  padding: 4px 10px; border-radius: 999px; letter-spacing: 0.5px;
+}
+.hero-main { display: flex; align-items: center; gap: 20px; justify-content: center; padding: 4px 0 12px; }
+.hero-team { display: flex; flex-direction: column; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+.hero-crest { width: 64px; height: 64px; object-fit: contain; border-radius: 12px; background: var(--surface2); flex: none; }
+.hero-crest.logo-fallback {
+  display: inline-flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 28px; color: var(--accent-soft);
+}
+.hero-team-name { font-weight: 800; font-size: 17px; text-align: center; line-height: 1.25; }
+.hero-score { display: flex; flex-direction: column; align-items: center; gap: 7px; flex: none; }
+.hero-nums {
+  font-family: "Bebas Neue", Oswald, "Arial Narrow", "Helvetica Neue", sans-serif;
+  font-size: 64px; line-height: 1; letter-spacing: 2px;
+  display: flex; gap: 14px; align-items: baseline; font-variant-numeric: tabular-nums;
+}
+.hero-nums b { font-weight: 400; }
+.hero-dash { color: var(--muted); font-size: 40px; }
+.hero-text-score { font-family: inherit; font-size: 22px; letter-spacing: 0; font-weight: 700; }
+.hero-clock {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--accent-soft); font-size: 13px; font-weight: 700;
+  background: var(--accent-dim); border: 1px solid rgba(255, 92, 41, 0.35);
+  padding: 4px 10px; border-radius: 999px; white-space: nowrap;
+}
+.hero-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hero-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 999px;
+  padding: 7px 12px; font-size: 13px; font-weight: 600; white-space: nowrap;
+}
+.hero-streams { color: var(--accent-soft); }
+.hero-star { margin-left: auto; }
+.hero-cta {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: var(--accent); color: #fff; border: none; border-radius: 999px;
+  padding: 11px 20px; font-size: 14.5px; font-weight: 800;
+  transition: filter var(--fast) var(--ease);
+}
+.hero-cta:hover { filter: brightness(1.1); }
+
 /* --- event list --- */
-.event-list { display: flex; flex-direction: column; gap: 22px; }
+.event-list { display: flex; flex-direction: column; gap: 24px; }
 .tournament-group { animation: viewIn var(--slow) var(--ease); }
 .t-head {
   display: flex; align-items: center; gap: 9px;
@@ -138,15 +312,15 @@ input, select { font-family: inherit; }
 }
 .t-logo { width: 22px; height: 22px; object-fit: contain; }
 .t-count { margin-left: auto; color: var(--muted); font-size: 12.5px; font-weight: 600; }
-.event-rows { display: flex; flex-direction: column; gap: 9px; }
+.event-rows { display: flex; flex-direction: column; gap: 8px; }
 .event-row {
   display: flex; align-items: center; gap: 16px;
   background: var(--surface); border: 1px solid var(--border-soft);
   border-radius: var(--radius); padding: 13px 16px; text-align: left; color: var(--text);
   width: 100%;
-  transition: border-color var(--fast) var(--ease), transform var(--fast) var(--ease), background var(--fast) var(--ease);
+  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
-.event-row:hover { border-color: var(--accent); transform: translateY(-1px); background: var(--surface2); }
+.event-row:hover { border-color: var(--accent); background: var(--surface2); }
 .ev-status { flex: none; width: 118px; display: flex; }
 .ev-teams { flex: 1; display: flex; align-items: center; gap: 12px; min-width: 0; }
 .ev-team { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
@@ -163,17 +337,17 @@ input, select { font-family: inherit; }
 .ev-streams { color: var(--accent-soft); font-size: 12.5px; font-weight: 700; flex: none; min-width: 92px; text-align: right; }
 .star { background: none; border: none; font-size: 19px; color: var(--muted); padding: 2px 4px; flex: none; line-height: 1; }
 .star.fav { color: #ffc93c; }
-.star:hover { transform: scale(1.15); }
+.star:hover { color: var(--text); }
 
 /* --- grids / cards --- */
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 13px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
 .card {
   background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius);
-  padding: 14px; cursor: pointer; position: relative; text-align: left; color: var(--text);
+  padding: 16px; cursor: pointer; position: relative; text-align: left; color: var(--text);
   display: flex; flex-direction: column; gap: 9px; min-height: 122px;
-  transition: border-color var(--fast) var(--ease), transform var(--fast) var(--ease), background var(--fast) var(--ease);
+  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
-.card:hover { border-color: var(--accent); transform: translateY(-2px); background: var(--surface2); }
+.card:hover { border-color: var(--accent); background: var(--surface2); }
 .card .logo-row { display: flex; align-items: center; gap: 11px; min-height: 46px; }
 .card img.logo { width: 46px; height: 46px; object-fit: contain; border-radius: 9px; background: var(--surface2); flex: none; }
 .card .logo-fallback {
@@ -266,7 +440,7 @@ input, select { font-family: inherit; }
   display: flex; align-items: center; justify-content: center; padding: 20px;
   animation: viewIn var(--fast) var(--ease);
 }
-.modal-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 22px; max-width: 520px; width: 100%; max-height: calc(100vh - 40px); display: flex; flex-direction: column; }
+.modal-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 24px; max-width: 520px; width: 100%; max-height: calc(100vh - 40px); display: flex; flex-direction: column; }
 .modal-card h2 { margin: 0 0 6px; font-size: 19px; }
 .modal-card p { margin: 0 0 16px; }
 .stream-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; overflow-y: auto; min-height: 0; }
@@ -274,9 +448,16 @@ input, select { font-family: inherit; }
   display: flex; align-items: center; gap: 11px; width: 100%;
   background: var(--surface2); border: 1px solid var(--border);
   border-radius: 11px; padding: 12px 14px; color: var(--text); text-align: left;
-  transition: border-color var(--fast) var(--ease), transform var(--fast) var(--ease);
+  transition: border-color var(--fast) var(--ease);
 }
-.stream-opt:hover { border-color: var(--accent); transform: translateY(-1px); }
+.stream-opt:hover { border-color: var(--accent); }
+.stream-opt.fastest { border-color: rgba(255, 92, 41, 0.7); background: linear-gradient(180deg, rgba(255, 92, 41, 0.16), rgba(255, 92, 41, 0.07)); flex-wrap: wrap; }
+.stream-opt-fastest {
+  background: var(--accent); color: #fff; font-size: 11px; font-weight: 800;
+  padding: 3px 8px; border-radius: 999px; text-transform: uppercase; letter-spacing: 0.4px; white-space: nowrap;
+}
+.stream-opt-lat { margin-left: auto; color: var(--muted); font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stream-opt-auto { flex-basis: 100%; color: var(--muted); font-size: 12px; font-weight: 600; margin: -4px 0 0 39px; }
 .stream-opt.unavailable { opacity: 0.55; border-style: dashed; }
 .stream-opt.unavailable:hover { border-color: var(--border); transform: none; }
 .stream-opt.unavailable .stream-opt-play { background: var(--surface); color: var(--muted); }
@@ -315,17 +496,46 @@ input, select { font-family: inherit; }
 .player-shell { position: relative; width: 100%; height: 100%; overflow: hidden; display: flex; align-items: center; justify-content: center; }
 #video { width: 100%; height: 100%; background: #000; display: block; object-fit: contain; }
 
-/* Slim player title bar: brand + window controls only. Lives inside
-   #player-root, so it stays visible in fullscreen too. */
+/* Single 40px player title bar (v0.2.0): logo + "Krira TV" wordmark,
+   back chevron, match title inline, ONE set of min/max/close. There is
+   no second in-app bar — the old player-sub row was merged here. The
+   window is frameless (tauri.conf decorations:false), so this is the
+   only bar while the player is open; maximised/fullscreen hides it
+   instead (the bar hides entirely, per the existing rule). */
 .player-top {
   position: absolute; top: 0; left: 0; right: 0; z-index: 3;
-  display: flex; align-items: center; gap: 10px;
+  display: flex; align-items: center; gap: 8px;
   height: 40px; padding: 0 8px 0 12px;
   background: #0e1424; border-bottom: 1px solid var(--border-soft);
   transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease), background var(--slow) var(--ease);
+  /* Same as the main bar: no selection / native drag on the title
+     text and logo, so the JS-only window drag always wins. */
+  user-select: none; -webkit-user-select: none;
 }
 .p-tb-brand { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; pointer-events: none; }
 .p-tb-word { font-weight: 800; letter-spacing: -0.25px; font-size: 14px; color: var(--text); }
+.player-top .p-back {
+  width: 28px; height: 28px; flex: 0 0 auto; border-radius: 6px; cursor: pointer;
+  display: grid; place-items: center; padding: 0;
+  color: var(--text); background: transparent; border: none;
+  transition: background var(--fast) var(--ease);
+}
+.player-top .p-back:hover { background: rgba(255, 255, 255, 0.12); }
+.player-top .p-back svg { margin-right: 2px; }
+.player-title {
+  min-width: 0; flex: 1; display: flex; align-items: baseline; gap: 6px;
+  transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.player-title strong {
+  font-size: 13.5px; font-weight: 700; letter-spacing: -0.2px; line-height: 1.25;
+  color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.player-title span {
+  color: rgba(255, 255, 255, 0.65); font-size: 12.5px; font-weight: 600; line-height: 1.25;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none;
+}
+.live-badge { background: var(--live); color: #fff; font-size: 11.5px; font-weight: 800; padding: 3px 9px; border-radius: 999px; letter-spacing: 0.5px; flex: none; }
 .win-controls { display: flex; align-items: center; gap: 2px; }
 .win-btn {
   width: 32px; height: 28px; border: none; background: transparent; color: var(--text);
@@ -334,78 +544,38 @@ input, select { font-family: inherit; }
 .win-btn:hover { background: rgba(255, 255, 255, 0.12); }
 .win-btn.close:hover { background: var(--live); color: #fff; }
 
-/* Row 2 of the player top: back + match title, floating over the picture
-   directly below the title bar. Only its controls take pointer events, so
-   the rest of the strip never blocks clicks on the video. */
-.player-sub {
-  position: absolute; top: 40px; left: 0; right: 0; z-index: 3;
-  display: flex; align-items: center; gap: 10px;
-  padding: 8px 12px; pointer-events: none;
-  transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease);
-}
-.player-sub .p-back, .player-sub .live-badge { pointer-events: auto; }
-.p-back {
-  width: 30px; height: 30px; flex: 0 0 auto; border-radius: 6px; cursor: pointer;
-  display: grid; place-items: center; padding: 0;
-  color: #fff; background: rgba(12, 10, 14, 0.52);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  backdrop-filter: blur(12px) saturate(1.15);
-  transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease), transform var(--fast) var(--ease);
-}
-.p-back:hover { background: rgba(38, 34, 42, 0.86); border-color: rgba(255, 255, 255, 0.4); }
-.p-back:active { transform: scale(0.94); }
-.p-back svg { margin-right: 2px; }
-.player-title { min-width: 0; display: flex; flex-direction: column; transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease); }
-.player-title strong {
-  display: block; font-size: 13.5px; font-weight: 700; letter-spacing: -0.2px; line-height: 1.25;
-  color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
-}
-.player-title span {
-  display: block; color: #fff; font-size: 13px; font-weight: 600; line-height: 1.25;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65), 0 0 3px rgba(0, 0, 0, 0.5);
-}
-.live-badge { background: var(--live); color: #fff; font-size: 11.5px; font-weight: 800; padding: 3px 9px; border-radius: 999px; letter-spacing: 0.5px; }
-
 /* Idle (windowed): the title bar stays — window chrome must stay
    reachable — it just drops its solid surface so it floats over the
-   picture. Row 2 fades its title; the back chip is the way out and stays. */
+   picture. The title text fades; the back chevron is the way out and
+   stays. */
 #player-root.idle .player-top { background: transparent; border-bottom-color: transparent; }
-#player-root.idle .player-sub .player-title { opacity: 0; transform: translateY(-8px); pointer-events: none; }
+#player-root.idle .player-top .player-title { opacity: 0; transform: translateY(-8px); pointer-events: none; }
 
 /* In the player, fullscreen (F / fullscreen button) or a maximised window
-   leaves only the player — the slim title bar (row 1) is gone entirely.
+   leaves only the player — the single title bar is gone entirely.
    Outside the player this never applies: the rules only match inside
    #player-root, so home / channels / other pages keep their title bar
-   when F is pressed or the window is maximised. Row 2 slides up to the
-   top edge where row 1 was. */
+   when F is pressed or the window is maximised. */
 #player-root:fullscreen .player-top,
 #player-root.win-max .player-top { display: none; }
-#player-root:fullscreen .player-sub,
-#player-root.win-max .player-sub { top: 0; }
 
-/* Fullscreen idle hides ALL chrome: row 1 is already gone above; row 2
-   (back chip + title) and the bottom bar fade out as well. Windowed idle
-   keeps the rules above (row 1 stays, the back chip stays). Mouse move or
-   a click wakes it again via the normal idle timer. */
-#player-root:fullscreen.idle .player-sub,
+/* Fullscreen idle hides ALL chrome: the title bar is already gone above;
+   the bottom bar fades out as well. Windowed idle keeps the rules above
+   (the bar stays, the back chevron stays). Mouse move or a click wakes
+   it again via the normal idle timer. */
 #player-root:fullscreen.idle .player-bottom {
   opacity: 0; pointer-events: none;
 }
-#player-root:fullscreen.idle .player-sub .p-back { pointer-events: none; }
 
 /* Right-click clean player: every control hides at once and stays hidden
    while the mouse moves — clean is its own switch, separate from idle, so
    the idle timer cannot wake it; only a second right-click turns it off.
    The cursor hides too, so the picture is truly clean. */
 #player-root.clean .player-top,
-#player-root.clean .player-sub,
 #player-root.clean .player-bottom,
 #player-root.clean .p-menu {
   opacity: 0; pointer-events: none;
 }
-#player-root.clean .player-sub .p-back { pointer-events: none; }
 #player-root.clean { cursor: none; }
 #player-root.idle { cursor: none; }
 
@@ -416,8 +586,14 @@ input, select { font-family: inherit; }
 }
 .player-spinner.on { opacity: 1; }
 
+.player-stage {
+  position: absolute; left: 50%; top: calc(50% + 36px); transform: translateX(-50%); z-index: 4;
+  color: #fff; font-size: 13px; font-weight: 600; letter-spacing: 0.2px;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.7); pointer-events: none; white-space: nowrap;
+}
+
 .p-toast {
-  position: absolute; left: 50%; bottom: 110px; transform: translate(-50%, 8px); z-index: 6;
+  position: absolute; left: 50%; bottom: 130px; transform: translate(-50%, 8px); z-index: 6;
   background: rgba(38, 34, 42, 0.96); border: 1px solid var(--border);
   padding: 12px 16px; border-radius: 10px; font-size: 13px; font-weight: 600; color: #fff;
   opacity: 0; pointer-events: none; transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease);
@@ -435,7 +611,11 @@ input, select { font-family: inherit; }
 @keyframes flashfade { 0% { opacity: 0; } 18% { opacity: 1; } 100% { opacity: 0; } }
 
 .player-overlay {
-  position: absolute; inset: 0; display: flex; flex-direction: column; gap: 12px;
+  /* top: 40px, not inset 0: the overlay must never cover the 40px
+     player title bar — the bar holds the only min/max/close, and an
+     error/DRM overlay that swallows its clicks strands the user in the
+     player with no way to close, minimise or maximise the window. */
+  position: absolute; top: 40px; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; gap: 12px;
   align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.82);
   text-align: center; padding: 20px; z-index: 5;
 }
@@ -444,9 +624,15 @@ input, select { font-family: inherit; }
 .err-body { color: var(--muted); max-width: 480px; line-height: 1.5; }
 .err-actions { display: flex; gap: 10px; }
 
+/* Liquid-glass bottom bar (AniStation recipe, mockup 2): a floating
+   glass pill — thin seekbar with orange fill and a white thumb, time +
+   LIVE, round glass buttons. No centre play circle. */
 .player-bottom {
-  position: absolute; left: 0; right: 0; bottom: 0; padding: 12px 20px; z-index: 3;
-  background: transparent;
+  position: absolute; left: 12px; right: 12px; bottom: 12px; padding: 10px 14px 12px; z-index: 3;
+  background: rgba(20, 20, 22, 0.72);
+  backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
   transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease);
 }
 #player-root.idle .player-bottom { opacity: 0; transform: translateY(14px); pointer-events: none; }
@@ -463,11 +649,10 @@ input, select { font-family: inherit; }
 .seek-buffer { position: absolute; left: 0; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.25); pointer-events: none; }
 .seek-fill { position: absolute; left: 0; height: 4px; border-radius: 999px; background: var(--accent); pointer-events: none; }
 .seek-thumb {
-  position: absolute; left: 0; top: 50%; width: 13px; height: 13px; border-radius: 50%;
+  position: absolute; left: 0; top: 50%; width: 12px; height: 12px; border-radius: 50%;
   background: #fff; transform: translate(-50%, -50%); pointer-events: none;
-  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.6); opacity: 0; transition: opacity var(--fast) var(--ease);
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.6);
 }
-.seek-track:hover .seek-thumb, .seek-track.drag .seek-thumb { opacity: 1; }
 .seek-track:hover .seek-buffer, .seek-track.drag .seek-buffer,
 .seek-track:hover .seek-fill, .seek-track.drag .seek-fill { height: 7px; }
 #p-seek {
@@ -486,32 +671,33 @@ input, select { font-family: inherit; }
 .pbtn {
   width: 36px; height: 36px; border-radius: 50%; flex: 0 0 auto; cursor: pointer; color: #fff;
   display: inline-flex; align-items: center; justify-content: center;
-  background: transparent; border: none;
-  transition: background var(--fast) var(--ease);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease);
 }
-.pbtn:hover { background: rgba(255, 255, 255, 0.14); }
+.pbtn:hover { background: rgba(255, 255, 255, 0.16); border-color: rgba(255, 255, 255, 0.28); }
 .pbtn:active { background: rgba(255, 255, 255, 0.24); }
 #p-play {
-  width: 30px; height: 30px; color: #fff;
-  background: rgba(12, 10, 14, 0.55);
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  backdrop-filter: blur(12px) saturate(1.15);
+  width: 36px; height: 36px; color: #fff;
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.26);
 }
-#p-play:hover { background: rgba(38, 34, 42, 0.72); border-color: rgba(255, 255, 255, 0.4); }
-.controls > .pbtn:first-child { margin-left: -12px; }
-.controls > .pbtn:last-child { margin-right: -9px; }
+#p-play:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.4); }
 .vol-wrap { display: flex; align-items: center; gap: 2px; }
 .vol-wrap .vol { width: 0; opacity: 0; accent-color: var(--accent); transition: width var(--fast) var(--ease), opacity var(--fast) var(--ease); }
 .vol-wrap:hover .vol, .vol-wrap:focus-within .vol { width: 84px; opacity: 1; }
 .ctrl-div { width: 1px; height: 22px; background: rgba(255, 255, 255, 0.22); margin: 0 8px; flex: none; }
 
-/* settings menu */
+/* settings menu — liquid glass (AniStation recipe) */
 .p-menu {
-  position: absolute; right: 16px; bottom: 96px; z-index: 7;
-  min-width: 300px; max-width: 360px; max-height: 70%;
-  overflow-y: auto; background: rgba(19, 27, 48, 0.97);
-  border: 1px solid var(--border); border-radius: 14px; padding: 14px;
-  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.55);
+  position: absolute; right: 16px; bottom: 118px; z-index: 7;
+  min-width: 320px; max-width: 380px; max-height: 70%;
+  overflow-y: auto;
+  background: rgba(20, 20, 22, 0.72);
+  backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  padding: 14px;
   animation: viewIn var(--fast) var(--ease);
 }
 .pm-head { display: flex; align-items: center; justify-content: space-between; font-weight: 800; font-size: 14px; margin-bottom: 10px; }
@@ -519,7 +705,7 @@ input, select { font-family: inherit; }
 .pm-close:hover { color: var(--text); background: rgba(255, 255, 255, 0.1); }
 .pm-field { display: flex; flex-direction: column; gap: 7px; padding: 10px 0; border-top: 1px solid var(--border-soft); }
 .pm-field:first-of-type { border-top: none; }
-.pm-field-label { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+.pm-field-label { font-size: 12px; font-weight: 700; color: var(--muted); }
 .pm-chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .pm-chip {
   padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border);
@@ -530,18 +716,73 @@ input, select { font-family: inherit; }
 .pm-chip.unavailable { opacity: 0.5; border-style: dashed; }
 .pm-empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
 
+/* quality box (mockup 2): Auto + one row per level, highest first;
+   the selected row is a white pill with a check. */
+.pm-field-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 0 8px; border-top: 1px solid var(--border-soft);
+}
+.pm-field-value { color: var(--muted); font-size: 13px; font-weight: 600; }
+.pm-qbox {
+  background: var(--surface2); border: 1px solid var(--border);
+  border-radius: 12px; padding: 4px; display: flex; flex-direction: column;
+}
+.pm-qrow {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  background: transparent; border: none; color: var(--text); text-align: left;
+  padding: 9px 12px; border-radius: 9px; font-size: 14px; font-weight: 600;
+}
+.pm-qrow:hover { background: rgba(255, 255, 255, 0.06); }
+.pm-qrow.on { background: #fff; color: #111; }
+.pm-qrow-label { font-weight: 700; }
+.pm-qrow-sub { color: var(--muted); font-size: 12.5px; font-weight: 600; }
+.pm-qrow.on .pm-qrow-sub { color: #555; }
+.pm-qrow-check { margin-left: auto; display: inline-flex; flex: none; }
+.pm-foot { color: var(--muted); font-size: 12.5px; line-height: 1.5; padding: 10px 2px 2px; }
+
+/* server rows: name + measured latency beside it, fastest badged. */
+.pm-streams { display: flex; flex-direction: column; gap: 6px; }
+.pm-stream-row {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 12px; color: var(--text); text-align: left; font-size: 13.5px; font-weight: 600;
+}
+.pm-stream-row:hover { border-color: var(--accent); }
+.pm-stream-row.on { border-color: var(--accent); background: rgba(255, 92, 41, 0.1); }
+.pm-stream-row.unavailable { opacity: 0.55; border-style: dashed; }
+.pm-stream-label { font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-stream-lat { margin-left: auto; color: var(--muted); font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pm-fastest {
+  background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 800;
+  padding: 2px 7px; border-radius: 999px; text-transform: uppercase; letter-spacing: 0.4px; white-space: nowrap;
+}
+.pm-stream-unavail { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pm-stream-note { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 55%; }
+
 /* --- responsive --- */
 @media (max-width: 1080px) {
-  #tabs { order: 3; }
-  #topbar { flex-wrap: wrap; height: auto; padding: 10px 14px; gap: 10px; }
-  .search-wrap { max-width: none; flex: 1 1 220px; }
-  .top-actions { margin-left: 0; }
-  #main { padding: 14px 14px 32px; }
+  #topbar { padding: 0 14px; }
+  .navrow-inner { padding: 0 14px; flex-wrap: wrap; height: auto; padding-top: 8px; padding-bottom: 8px; gap: 8px; }
+  #navrow { top: 60px; }
+  .search-wrap { width: 240px; }
+  #main { padding: 16px 14px 32px; }
 }
 @media (max-width: 760px) {
+  .search-wrap { width: 200px; }
+  .brand-ver { display: none; }
   .ev-status { width: 84px; }
   .ev-meta .ev-time { display: none; }
   .ev-streams { min-width: 0; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
   .vol-wrap .vol { display: none; }
+}
+
+/* Motion is optional (motion.md › Make motion optional): with reduced
+   motion every entrance, pulse, shimmer and the search sweep become
+   instant. With reduced transparency the glass bars go opaque. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  #topbar, #navrow { background: var(--bg2); backdrop-filter: none; -webkit-backdrop-filter: none; }
 }

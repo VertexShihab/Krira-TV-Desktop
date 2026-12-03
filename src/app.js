@@ -81,7 +81,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'Krira TV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.1.1');
+      return Promise.resolve('0.2.0');
     case 'resolve_stream':
     case 'resolve_channel': {
       const u = new URLSearchParams(location.search).get('mockStream');
@@ -106,8 +106,18 @@ const $ = (id) => document.getElementById(id);
 const els = {
   tabs: document.querySelectorAll('#tabs .tab'),
   search: $('searchInput'),
+  searchWrap: $('searchWrap'),
+  btnSearchToggle: $('btnSearchToggle'),
+  btnSearchClose: $('btnSearchClose'),
+  btnTheme: $('btnTheme'),
+  navrow: $('navrow'),
   favFilter: $('btnFavFilter'),
   refresh: $('btnRefresh'),
+  topbar: $('topbar'),
+  tbWinControls: $('tbWinControls'),
+  tbWinMin: $('tb-win-min'),
+  tbWinMax: $('tb-win-max'),
+  tbWinClose: $('tb-win-close'),
   appVersion: $('appVersion'),
   aboutVersion: $('aboutVersion'),
   // home
@@ -116,6 +126,7 @@ const els = {
   homeStatus: $('homeStatus'),
   homeLoading: $('homeLoading'),
   homeError: $('homeError'),
+  heroSlot: $('heroSlot'),
   eventList: $('eventList'),
   homeEmpty: $('homeEmpty'),
   // channels
@@ -169,11 +180,12 @@ const state = {
   channelCategory: 'all',
   highlights: [],
   scoresCache: {},
+  heroScores: {}, // sport -> get_scores list, for the hero scoreboard only
   scoreSport: 'football',
   config: null,
   dynamicKeysRequired: false,
   dynamicKeysAvailable: true,
-  version: '0.1.1',
+  version: '0.2.0',
   loaded: { home: false, channels: false, highlights: false, scores: false },
   qualityPref: localStorage.getItem('krira.quality') || 'auto',
   forceLow: localStorage.getItem('krira.forceLow') === '1',
@@ -184,6 +196,142 @@ function toast(msg) {
   els.toast.classList.remove('hidden');
   clearTimeout(toast._t);
   toast._t = setTimeout(() => els.toast.classList.add('hidden'), 3000);
+}
+
+/* --- theme switch (v0.2.0 restructure) ------------------------------------
+   The boot script in <head> already applied the saved theme before
+   first paint; this only wires the title-bar toggle. The button shows
+   the theme you switch TO (sun in dark mode, moon in light mode).
+   Persisted as krira.theme in localStorage. */
+const THEME_KEY = 'krira.theme';
+const THEME_SVG = {
+  sun: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>',
+};
+function currentTheme() { return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'; }
+function syncThemeBtn() {
+  if (!els.btnTheme) return;
+  const light = currentTheme() === 'light';
+  els.btnTheme.innerHTML = light ? THEME_SVG.moon : THEME_SVG.sun;
+  const label = light ? 'Switch to dark theme' : 'Switch to light theme';
+  els.btnTheme.title = label;
+  els.btnTheme.setAttribute('aria-label', label);
+}
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem(THEME_KEY, t); } catch { /* private mode */ }
+  syncThemeBtn();
+}
+if (els.btnTheme) {
+  syncThemeBtn();
+  els.btnTheme.addEventListener('click', () => applyTheme(currentTheme() === 'light' ? 'dark' : 'light'));
+}
+
+/* --- animated search (v0.2.0 restructure) ---------------------------------
+   The search icon toggles the expanding pill in the title bar; the
+   pill sweeps in with clip-path (CSS), no layout animation. Closing
+   keeps the query — the filter stays applied, only the field hides.
+   Escape closes the pill when it is open. */
+function setSearchOpen(open) {
+  if (!els.searchWrap) return;
+  els.searchWrap.classList.toggle('open', open);
+  if (els.btnSearchToggle) els.btnSearchToggle.setAttribute('aria-expanded', String(open));
+  if (open) els.search.focus();
+  else els.search.blur();
+}
+function isSearchOpen() { return !!els.searchWrap && els.searchWrap.classList.contains('open'); }
+if (els.btnSearchToggle) els.btnSearchToggle.addEventListener('click', () => setSearchOpen(!isSearchOpen()));
+if (els.btnSearchClose) els.btnSearchClose.addEventListener('click', () => setSearchOpen(false));
+
+/* --- frameless window controls (v0.2.0) ------------------------------------
+   The window is frameless (tauri.conf decorations:false), so this topbar
+   IS the title bar and carries the single min/max/close set (mockup 3).
+   Real Tauri window APIs, same as the player's own controls and the
+   AniStation reference: close closes, minimise minimises, maximise
+   toggles maximise/restore and the glyph flips on the live maximised
+   state (re-read, never trusted from the last click — the OS can also
+   maximise the window). Hidden entirely when the Tauri bridge is
+   absent (static-server smoke test). Drag is JS-only (AniStation
+   lesson): the native data-tauri-drag-region raced the window buttons
+   and the double-click toggle. Drag starts on pointer MOVE >4px, never
+   on pointerdown, so clicks keep working; interactive children are
+   excluded. Double-click on the bar toggles maximise/restore. */
+const TB_WIN_SVG = {
+  min: '<svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 6h8"/></svg>',
+  max: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>',
+  restore: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="4.5" width="6" height="6" rx="1"/><path d="M4 4.5v-3h6v6h-2.5"/></svg>',
+  close: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19"/></svg>',
+};
+function tbWindow() {
+  try { return window.__TAURI__?.window?.getCurrentWindow?.() || null; } catch { return null; }
+}
+async function syncTbWinMax() {
+  const w = tbWindow();
+  if (!w || !els.tbWinMax) return;
+  try {
+    const m = await w.isMaximized();
+    els.tbWinMax.innerHTML = m ? TB_WIN_SVG.restore : TB_WIN_SVG.max;
+    els.tbWinMax.classList.toggle('maximized', !!m);
+    els.tbWinMax.title = m ? 'Restore' : 'Maximise';
+    els.tbWinMax.setAttribute('aria-label', m ? 'Restore' : 'Maximise');
+  } catch { /* no window api */ }
+}
+/* The glyph was reading stale state: toggleMaximize() resolves before
+   the window manager applies the new state, so an immediate re-read
+   returns the old value. Re-sync twice — once on the resize the
+   geometry change always fires (debounced, like the player), and once
+   on a short delay after every toggle, so the glyph follows the live
+   state even if the resize event never arrives. */
+let tbMaxTimer = null;
+function syncTbWinMaxSoon() {
+  clearTimeout(tbMaxTimer);
+  tbMaxTimer = setTimeout(syncTbWinMax, 150);
+}
+window.addEventListener('resize', syncTbWinMaxSoon);
+if (els.tbWinMin && els.tbWinMax && els.tbWinClose) {
+  els.tbWinMin.innerHTML = TB_WIN_SVG.min;
+  els.tbWinMax.innerHTML = TB_WIN_SVG.max;
+  els.tbWinClose.innerHTML = TB_WIN_SVG.close;
+  if (!tbWindow()) {
+    els.tbWinControls.style.display = 'none';
+  } else {
+    els.tbWinMin.onclick = async () => { try { await tbWindow()?.minimize(); } catch { /* no window api */ } };
+    els.tbWinMax.onclick = async () => {
+      const w = tbWindow();
+      if (!w) return;
+      try { await w.toggleMaximize(); await syncTbWinMax(); syncTbWinMaxSoon(); } catch { /* no window api */ }
+    };
+    els.tbWinClose.onclick = async () => { try { await tbWindow()?.close(); } catch { window.close(); } };
+    try {
+      const w = tbWindow();
+      if (w && typeof w.onResized === 'function') w.onResized(() => { syncTbWinMax(); });
+    } catch { /* no window api */ }
+    syncTbWinMax();
+  }
+  let tbPress = null, tbDragging = false;
+  els.topbar.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
+    tbPress = { x: e.clientX, y: e.clientY };
+    tbDragging = false;
+  });
+  window.addEventListener('pointermove', async (e) => {
+    if (!tbPress || tbDragging) return;
+    if (Math.hypot(e.clientX - tbPress.x, e.clientY - tbPress.y) < 4) return;
+    tbDragging = true;
+    tbPress = null;
+    try { await tbWindow()?.startDragging(); } catch { /* no window api */ }
+    tbDragging = false;
+  });
+  const clearTbPress = () => { tbPress = null; };
+  window.addEventListener('pointerup', clearTbPress);
+  window.addEventListener('pointercancel', clearTbPress);
+  els.topbar.addEventListener('dblclick', async (e) => {
+    if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
+    const w = tbWindow();
+    if (!w) return;
+    try { await w.toggleMaximize(); await syncTbWinMax(); syncTbWinMaxSoon(); } catch { /* no window api */ }
+  });
 }
 
 function saveFavs() {
@@ -202,6 +350,31 @@ function asArray(v) {
     }
   }
   return [];
+}
+
+function fmtLatency(ms) {
+  if (ms == null || !isFinite(ms)) return '';
+  return ms < 1000 ? Math.round(ms) + 'ms' : (ms / 1000).toFixed(1) + 's';
+}
+
+// Short, honest reason for a failed resolve — never a URL, key or token
+// (the Rust side never puts those in errors, and this strips any
+// scheme-like text anyway). Shown next to "Unavailable" in the picker
+// so the marking reflects the real cause, not a guess.
+function shortFailReason(e) {
+  let m = (e && e.message ? e.message : String(e || 'resolve failed'));
+  m = m.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
+  if (/no stream url/i.test(m) || /no token/i.test(m) || /no stream with id/i.test(m)) return 'no stream URL in feed';
+  if (/widevine/i.test(m)) return 'needs Widevine DRM';
+  if (/clearkey/i.test(m)) return 'protected, no keys';
+  if (/timed? ?out/i.test(m)) return 'timed out';
+  if (/403|forbidden/i.test(m)) return 'blocked (403)';
+  if (/404|not found/i.test(m)) return 'not found (404)';
+  return (m || 'resolve failed').slice(0, 60);
+}
+
+function normName(n) {
+  return String(n || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
 function fmtTime(ev) {
@@ -231,6 +404,11 @@ function showSkeletons(el, n, cls) {
 function switchTab(tab) {
   state.tab = tab;
   els.tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  // Favourites + the Live/Upcoming/Ended seg filter home events only,
+  // so they hide on the other tabs; tabs and Refresh stay everywhere.
+  const homeOnly = tab === 'home';
+  els.statusSeg.classList.toggle('hidden', !homeOnly);
+  els.favFilter.classList.toggle('hidden', !homeOnly);
   Object.entries(VIEWS).forEach(([key, id]) => {
     const sec = $(id);
     sec.classList.toggle('hidden', key !== tab);
@@ -340,13 +518,137 @@ function updateFeedBanner() {
   els.feedBanner.classList.remove('hidden');
 }
 
+let heroGen = 0;
+
+// The hero scoreboard joins the live event to the Scores feed by team
+// names (the events feed carries no scores itself). A miss just leaves
+// the score area as "vs" + kickoff — never a guessed number.
+function findScoreMatch(ev, list) {
+  const a = normName(ev.team1 && ev.team1.name);
+  const b = normName(ev.team2 && ev.team2.name);
+  if (!a || !b) return null;
+  const hit = (list || []).find((m) => {
+    const f = scoreFields(m);
+    const x = normName(f.t1);
+    const y = normName(f.t2);
+    if ((x === a && y === b) || (x === b && y === a)) return true;
+    if (a.length >= 4 && b.length >= 4 && x.length >= 4 && y.length >= 4) {
+      return ((x.includes(a) || a.includes(x)) && (y.includes(b) || b.includes(y)))
+        || ((x.includes(b) || b.includes(x)) && (y.includes(a) || a.includes(y)));
+    }
+    return false;
+  });
+  return hit || null;
+}
+
+function heroScoreSport(ev) {
+  const s = ((ev.sport && ev.sport.name) || '').toLowerCase();
+  if (s.includes('cricket')) return 'cricket';
+  if (s.includes('football') || s.includes('soccer')) return 'football';
+  return 'other';
+}
+
+async function fillHeroScore(ev, gen) {
+  const sport = heroScoreSport(ev);
+  try {
+    if (!state.heroScores[sport]) {
+      state.heroScores[sport] = asArray(await invoke('get_scores', { sport }));
+    }
+    if (gen !== heroGen) return; // a newer hero has taken the slot
+    const m = findScoreMatch(ev, state.heroScores[sport]);
+    if (!m || gen !== heroGen) return;
+    const f = scoreFields(m);
+    const scoreEl = els.heroSlot.querySelector('.hero-nums');
+    const clockEl = els.heroSlot.querySelector('.hero-clock');
+    const roundEl = els.heroSlot.querySelector('.hero-round');
+    if (!scoreEl) return;
+    const numeric = /^-?\d+$/.test((f.s1 || '').trim()) && /^-?\d+$/.test((f.s2 || '').trim());
+    if (numeric) {
+      scoreEl.innerHTML = `<b>${esc(f.s1)}</b><span class="hero-dash">–</span><b>${esc(f.s2)}</b>`;
+    } else if (f.scoreText) {
+      scoreEl.textContent = f.scoreText;
+      scoreEl.classList.add('hero-text-score');
+    } else if (f.s1 || f.s2) {
+      scoreEl.innerHTML = `<b>${esc(f.s1 || '–')}</b><span class="hero-dash">–</span><b>${esc(f.s2 || '–')}</b>`;
+    }
+    const elapsed = m.status && typeof m.status === 'object' ? m.status.elapsed : null;
+    const clockMatch = String(f.status || '').match(/(\d+)'/);
+    const clock = elapsed != null ? elapsed + "'" : (clockMatch ? clockMatch[0] : '');
+    if (clock && clockEl) {
+      clockEl.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>${esc(clock)}</span>`;
+    }
+    const round = (m.league && m.league.round) || '';
+    if (round && roundEl) roundEl.textContent = round;
+  } catch (_) { /* scores are a bonus — the hero stands without them */ }
+}
+
+function renderHero(ev) {
+  heroGen++;
+  const gen = heroGen;
+  els.heroSlot.innerHTML = '';
+  if (!ev) return;
+  const streams = Array.isArray(ev.streams) ? ev.streams : [];
+  const fav = state.favourites.has('ev:' + ev.id);
+  const card = document.createElement('article');
+  card.className = 'hero-card';
+  card.tabIndex = 0;
+  const tournLogo = ev.tournament && ev.tournament.logo
+    ? `<img class="hero-t-logo" src="${esc(ev.tournament.logo)}" alt="" loading="lazy" onerror="this.remove()">`
+    : '';
+  const round = (ev.match_type && ev.match_type.name) || '';
+  card.innerHTML = `
+    <div class="hero-top">
+      <span class="hero-tourn">${tournLogo}<span>${esc((ev.tournament && ev.tournament.name) || 'Live')}</span></span>
+      <span class="hero-live"><span class="live-dot"></span>LIVE</span>
+    </div>
+    <div class="hero-main">
+      <span class="hero-team">${teamLogo(ev.team1, 'hero-crest')}<span class="hero-team-name">${esc(ev.team1 && ev.team1.name)}</span></span>
+      <span class="hero-score">
+        <span class="hero-nums"><b>–</b><span class="hero-dash">–</span><b>–</b></span>
+        <span class="hero-clock"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>LIVE</span></span>
+      </span>
+      <span class="hero-team">${teamLogo(ev.team2, 'hero-crest')}<span class="hero-team-name">${esc(ev.team2 && ev.team2.name)}</span></span>
+    </div>
+    <div class="hero-foot">
+      ${round ? `<span class="hero-chip hero-round">${esc(round)}</span>` : ''}
+      <span class="hero-chip"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg><span>${esc(fmtTime(ev))}</span></span>
+      <span class="hero-chip hero-streams"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg><span>${esc(streamsLabel(streams))}</span></span>
+      <button class="hero-star star ${fav ? 'fav' : ''}" type="button" title="Favourite" aria-label="Favourite">${fav ? '★' : '☆'}</button>
+      <button class="hero-cta" type="button"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg><span>Play fastest</span></button>
+    </div>`;
+  card.querySelector('.hero-star').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const key = 'ev:' + ev.id;
+    if (state.favourites.has(key)) state.favourites.delete(key);
+    else state.favourites.add(key);
+    saveFavs();
+    renderEvents();
+  });
+  card.querySelector('.hero-cta').addEventListener('click', (e) => {
+    e.stopPropagation();
+    playEventFastest(ev);
+  });
+  card.addEventListener('click', () => playEventFastest(ev));
+  card.addEventListener('pointerenter', () => prefetchEvent(ev));
+  card.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); playEventFastest(ev); }
+  });
+  els.heroSlot.appendChild(card);
+  fillHeroScore(ev, gen);
+}
+
 function renderEvents() {
   const list = filteredEvents();
   els.homeEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.home);
   els.eventList.innerHTML = '';
+  // Hero: the top live match, kept above the groups; it is not repeated
+  // as a row below. Any other status shows rows only.
+  const heroEv = (state.statusFilter === 'live' && list.length) ? list[0] : null;
+  renderHero(heroEv);
+  const rows = heroEv ? list.filter((e) => e !== heroEv) : list;
   // Group by tournament, keeping the feed's order inside each group.
   const groups = new Map();
-  list.forEach((ev) => {
+  rows.forEach((ev) => {
     const name = (ev.tournament && ev.tournament.name) || 'Other';
     if (!groups.has(name)) groups.set(name, { logo: ev.tournament && ev.tournament.logo, items: [] });
     groups.get(name).items.push(ev);
@@ -387,7 +689,8 @@ function renderEvents() {
         saveFavs();
         renderEvents();
       });
-      row.addEventListener('click', () => openEventStreams(ev));
+      row.addEventListener('click', () => playEventFastest(ev));
+      row.addEventListener('pointerenter', () => prefetchEvent(ev));
       rows.appendChild(row);
     });
     gh.appendChild(rows);
@@ -431,28 +734,154 @@ async function loadEvents(force) {
 
 // --- stream picker + playback -----------------------------------------------
 
-function openEventStreams(ev) {
+// --- fastest-play race -----------------------------------------------------
+// Rank is measured LATENCY (resolve + manifest first-byte), never feed
+// order. The race runs the first 3 available servers concurrently with
+// a 5 s cap: the first to yield a manifest wins and plays immediately,
+// the rest keep running in the background so their latencies still land
+// for the picker and for failover order. A server with no measurement
+// yet shows no latency value — never a fake number.
+const RACE_CAP_MS = 5000;
+const RACE_SERVERS = 3;
+
+function buildEventOptions(ev) {
+  const streams = Array.isArray(ev.streams) ? ev.streams : [];
+  return streams.map((s, i) => ({
+    label: s.title || ('Stream ' + (i + 1)),
+    sub: s.stream_type || '',
+    available: streamAvailable(s),
+    latencyMs: null,
+    fastest: false,
+    failReason: null,
+    _resolved: null,
+    resolve: () => invoke('resolve_stream', { eventId: ev.id, streamId: s.id }),
+  }));
+}
+
+// Measured first (fastest first), then available-but-unmeasured, then
+// unavailable. Feed order only breaks ties between unmeasured servers.
+function sortOptionsByLatency(options) {
+  options.sort((a, b) => {
+    if (a.available === false && b.available !== false) return 1;
+    if (a.available !== false && b.available === false) return -1;
+    if (a.latencyMs == null && b.latencyMs == null) return 0;
+    if (a.latencyMs == null) return 1;
+    if (b.latencyMs == null) return -1;
+    return a.latencyMs - b.latencyMs;
+  });
+  return options;
+}
+
+function markFastest(options) {
+  let best = null;
+  options.forEach((o) => {
+    o.fastest = false;
+    if (o.available !== false && o.latencyMs != null && (!best || o.latencyMs < best.latencyMs)) best = o;
+  });
+  if (best) best.fastest = true;
+}
+
+async function raceStreams(options) {
+  const racers = options.filter((o) => o.available !== false).slice(0, RACE_SERVERS);
+  let winner = null;
+  let settleWinner = null;
+  const winnerP = new Promise((r) => { settleWinner = r; });
+  const attempts = racers.map(async (opt) => {
+    const start = performance.now();
+    try {
+      const resolved = await opt.resolve();
+      const url = resolved && (resolved.proxy_url || resolved.url);
+      if (!url) throw new Error('no stream URL');
+      // Manifest first-byte through the loopback proxy (CORS *):
+      // headers arriving proves the manifest, the body is cancelled
+      // so nothing is downloaded twice.
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), RACE_CAP_MS);
+      try {
+        const resp = await fetch(url, { signal: ctrl.signal });
+        if (resp.body && resp.body.cancel) { try { resp.body.cancel(); } catch (_) { /* ignore */ } }
+        if (!resp.ok) throw new Error('manifest HTTP ' + resp.status);
+      } finally { clearTimeout(timer); }
+      opt._resolved = resolved;
+      opt.latencyMs = Math.round(performance.now() - start);
+      if (!winner) { winner = opt; settleWinner(opt); }
+      return opt;
+    } catch (e) {
+      opt.failReason = shortFailReason(e);
+      opt.latencyMs = null;
+      return null;
+    }
+  });
+  const done = Promise.allSettled(attempts).then(() => {
+    sortOptionsByLatency(options);
+    markFastest(options);
+    return options;
+  });
+  const won = await Promise.race([
+    winnerP,
+    new Promise((r) => setTimeout(() => r(null), RACE_CAP_MS)),
+  ]);
+  return { winner: won, done };
+}
+
+// Background pre-resolve: hovering (or focusing) a match row starts the
+// race early so a click usually only needs init + first segment. Cached
+// per event for 60 s; a stale entry re-races on the next hover.
+const prefetchCache = {};
+function prefetchEvent(ev) {
+  if (!ev || !ev.id) return null;
+  const hit = prefetchCache[ev.id];
+  if (hit && Date.now() - hit.at < 60000) return hit.promise;
+  const options = buildEventOptions(ev);
+  const p = raceStreams(options).catch(() => null);
+  prefetchCache[ev.id] = { at: Date.now(), promise: p, options };
+  return p;
+}
+
+async function playEventFastest(ev) {
   const streams = Array.isArray(ev.streams) ? ev.streams : [];
   if (!streams.length) {
     toast('No streams listed for this match yet.');
     return;
   }
   const title = `${(ev.team1 && ev.team1.name) || '?'} vs ${(ev.team2 && ev.team2.name) || '?'}`;
-  // Playable servers first, tokenless ones after (still listed, so the
-  // count stays truthful); the picker header says how many are playable.
-  const ordered = streams
-    .map((s, i) => ({ s, i }))
-    .sort((a, b) => (streamAvailable(b.s) - streamAvailable(a.s)) || (a.s.position || a.i) - (b.s.position || b.i));
-  openStreamPicker(title, ordered.map(({ s, i }) => ({
-    label: s.title || ('Stream ' + (i + 1)),
-    sub: s.stream_type || '',
-    available: streamAvailable(s),
-    resolve: () => invoke('resolve_stream', { eventId: ev.id, streamId: s.id }),
-  })), {
+  const playCtx = {
     title,
     sub: `${(ev.tournament && ev.tournament.name) || ''} · ${fmtTime(ev)}`,
     isLive: (ev.status || '').toLowerCase() === 'live',
-  });
+  };
+  // No playable server at all: straight to the picker so the
+  // unavailable marking (with its real cause) is visible.
+  if (!streams.some(streamAvailable)) {
+    openStreamPicker(title, buildEventOptions(ev), playCtx);
+    return;
+  }
+  const hit = prefetchCache[ev.id];
+  const options = (hit && Date.now() - hit.at < 60000) ? hit.options : buildEventOptions(ev);
+  const raceP = (hit && Date.now() - hit.at < 60000) ? hit.promise : raceStreams(options);
+  const race = await raceP.catch(() => null);
+  const winner = race && race.winner;
+  if (winner) {
+    // Play now; when the stragglers settle, re-sort the player's list
+    // by latency so failover tries the fastest remaining server next.
+    if (race.done) race.done.then(() => { if (window.KriraPlayer) window.KriraPlayer.resortStreams(); });
+    playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, options.indexOf(winner));
+    return;
+  }
+  // Nothing yielded a manifest in 5 s: show the picker immediately
+  // with the results so far (latencies where measured, failure reasons
+  // where not) so the user can still try a server by hand; stragglers
+  // re-render the picker when they settle.
+  if (race && race.done) {
+    race.done.then(() => {
+      if (pickerState && pickerState.options === options) renderPickerRows();
+    });
+  } else { sortOptionsByLatency(options); markFastest(options); }
+  openStreamPicker(title, options, playCtx);
+}
+
+function openEventStreams(ev) {
+  playEventFastest(ev);
 }
 
 function openChannelStreams(ch) {
@@ -482,28 +911,48 @@ function openChannelStreams(ch) {
   openStreamPicker(ch.name || 'Channel', opts, { title: ch.name || 'Channel', sub: ch.category || '', isLive: true });
 }
 
-function openStreamPicker(heading, options, playCtx) {
-  const total = options.length;
-  const available = options.filter((o) => o.available !== false).length;
-  els.streamModalSub.textContent = heading + ` — ${available} of ${total} server${total === 1 ? '' : 's'} available`;
+// Latency-ranked picker: fastest first, each row showing its measured
+// latency beside its name ("DAZN 1 — 240ms") and the fastest carrying
+// its badge. Servers with no measurement yet show no latency value.
+let pickerState = null;
+
+function renderPickerRows() {
+  if (!pickerState) return;
+  const { options, playCtx } = pickerState;
   els.streamOptions.innerHTML = '';
-  options.forEach((opt, i) => {
+  options.forEach((opt) => {
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'stream-opt' + (opt.available === false ? ' unavailable' : '');
-    b.innerHTML = `<span class="stream-opt-play" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg></span><span class="stream-opt-label">${esc(opt.label)}</span>${opt.available === false ? '<span class="stream-opt-unavail">Unavailable</span>' : ''}${opt.sub ? `<span class="stream-opt-sub">${esc(opt.sub)}</span>` : ''}`;
+    b.className = 'stream-opt' + (opt.available === false ? ' unavailable' : '') + (opt.fastest ? ' fastest' : '');
+    const lat = fmtLatency(opt.latencyMs);
+    b.innerHTML = `<span class="stream-opt-play" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg></span><span class="stream-opt-label">${esc(opt.label)}</span>${opt.fastest ? '<span class="stream-opt-fastest">Fastest</span>' : ''}${lat ? `<span class="stream-opt-lat">${esc(lat)}</span>` : ''}${opt.available === false ? `<span class="stream-opt-unavail">Unavailable${opt.failReason ? ' — ' + esc(opt.failReason) : ''}</span>` : (opt.failReason ? `<span class="stream-opt-sub">Failed: ${esc(opt.failReason)}</span>` : (opt.sub ? `<span class="stream-opt-sub">${esc(opt.sub)}</span>` : ''))}`;
+    if (opt.fastest) {
+      const auto = document.createElement('span');
+      auto.className = 'stream-opt-auto';
+      auto.textContent = 'Auto-plays on click';
+      b.appendChild(auto);
+    }
     b.onclick = () => {
       // A tokenless server explains itself instead of failing on a
       // bare resolve error; the player never sees it.
       if (opt.available === false) {
-        toast('“' + opt.label + '” has no stream URL in the feed right now — pick an available server.');
+        toast('“' + opt.label + '” ' + (opt.failReason ? opt.failReason : 'has no stream URL in the feed right now') + ' — pick an available server.');
         return;
       }
       els.streamModal.classList.add('hidden');
-      playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, i);
+      pickerState = null;
+      playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, options.indexOf(opt));
     };
     els.streamOptions.appendChild(b);
   });
+}
+
+function openStreamPicker(heading, options, playCtx) {
+  const total = options.length;
+  const available = options.filter((o) => o.available !== false).length;
+  els.streamModalSub.textContent = heading + ` — ${available} of ${total} server${total === 1 ? '' : 's'} available`;
+  pickerState = { options, playCtx };
+  renderPickerRows();
   els.streamModal.classList.remove('hidden');
 }
 
@@ -818,14 +1267,16 @@ els.search.addEventListener('input', (e) => {
 els.favFilter.addEventListener('click', () => {
   state.favOnly = !state.favOnly;
   els.favFilter.classList.toggle('active', state.favOnly);
+  els.favFilter.setAttribute('aria-pressed', String(state.favOnly));
   if (state.tab === 'home') renderEvents();
   else if (state.tab === 'channels') renderChannels();
 });
 els.refresh.addEventListener('click', refreshAll);
-els.btnCloseStreams.addEventListener('click', () => els.streamModal.classList.add('hidden'));
-els.streamModal.addEventListener('click', (e) => { if (e.target === els.streamModal) els.streamModal.classList.add('hidden'); });
+els.btnCloseStreams.addEventListener('click', () => { els.streamModal.classList.add('hidden'); pickerState = null; });
+els.streamModal.addEventListener('click', (e) => { if (e.target === els.streamModal) { els.streamModal.classList.add('hidden'); pickerState = null; } });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !els.streamModal.classList.contains('hidden')) els.streamModal.classList.add('hidden');
+  if (e.key === 'Escape' && !els.streamModal.classList.contains('hidden')) { els.streamModal.classList.add('hidden'); pickerState = null; }
+  else if (e.key === 'Escape' && isSearchOpen()) setSearchOpen(false);
 });
 
 els.qualityPref.value = state.qualityPref;

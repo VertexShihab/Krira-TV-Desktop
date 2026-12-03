@@ -1,6 +1,6 @@
 [package]
 name = "krira-desktop"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Krira TV for Windows/Linux — Tauri v2 port of the Krira TV Android app (v6.4.3). Live events, channels, highlights and scores, HLS playback through a loopback proxy."
 license = "MIT"
@@ -15,7 +15,7 @@ tauri-build = { version = "2", features = [] }
 # this is a no-op there). rustls-tls-native-roots: trust the OS cert
 # store (and SSL_CERT_FILE), so a MITM egress CA is trusted here while
 # normal public CAs are trusted on the user's PC.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "system-proxy", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }

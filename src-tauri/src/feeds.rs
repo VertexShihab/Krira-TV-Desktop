@@ -41,6 +41,12 @@ use tauri::State;
 
 /// Feed key (native `getFeedKey`). Rust-source constant only.
 pub const FEED_KEY: &[u8] = b"Mb0nSp0rts_F33d!K3y@2026";
+/// Rotated feed key (native `getFeedKey` in v6.4.4; the key above is
+/// `getFeedKeyLegacy` there). The feed decrypt path tries this key
+/// first, then `FEED_KEY`, mirroring the app's own rotation-tolerant
+/// interceptor — so feeds keep decrypting when the server rotates
+/// feed encryption to the new key. Rust-source constant only.
+pub const FEED_KEY_V2: &[u8] = b"QVKSryO9i3cYJ5OqYkAM9d9w";
 /// App key sent to the backend (`app_key=001`).
 pub const APP_KEY: &str = "001";
 /// jsDelivr GitHub CDN base. Feed URLs are `{CDN_BASE}<repo>@main<path>`.
@@ -99,7 +105,9 @@ pub fn now_secs() -> u64 {
 /// The body is raw base64 text; a `{"data": "<base64>"}` envelope is
 /// also accepted. Construction: base64-decode, key = SHA-256 of the feed
 /// key, IV = first 16 bytes of the decoded blob, the rest is AES-256-CBC
-/// / PKCS7 ciphertext. Errors name the failed step and never include any
+/// / PKCS7 ciphertext. Rotation-tolerant (v6.4.4): the new key is
+/// tried first, then the legacy key — the first key that yields valid
+/// JSON wins. Errors name the failed step and never include any
 /// part of the body.
 pub fn decrypt_feed(body: &str) -> Result<serde_json::Value, String> {
     let blob_b64 = match serde_json::from_str::<serde_json::Value>(body.trim()) {
@@ -115,9 +123,24 @@ pub fn decrypt_feed(body: &str) -> Result<serde_json::Value, String> {
     if raw.len() <= 16 {
         return Err("feed blob too short (no IV + ciphertext)".to_string());
     }
-    let key = Sha256::digest(FEED_KEY);
+    // New key first, legacy fallback. Both failing reports the
+    // legacy-key error (the key the current feeds use), so the
+    // failure still names the real step.
+    for key in [FEED_KEY_V2, FEED_KEY] {
+        if let Ok(value) = decrypt_feed_with_key(&raw, key) {
+            return Ok(value);
+        }
+    }
+    decrypt_feed_with_key(&raw, FEED_KEY)
+}
+
+/// Decrypt one decoded feed blob with one key: key = SHA-256 of the
+/// feed key, IV = first 16 bytes, the rest is AES-256-CBC / PKCS7
+/// ciphertext, plaintext must be JSON.
+fn decrypt_feed_with_key(raw: &[u8], key: &[u8]) -> Result<serde_json::Value, String> {
+    let aes_key = Sha256::digest(key);
     let (iv, ciphertext) = raw.split_at(16);
-    let decryptor = cbc::Decryptor::<Aes256>::new(key.as_slice().into(), iv.into());
+    let decryptor = cbc::Decryptor::<Aes256>::new(aes_key.as_slice().into(), iv.into());
     let buf = ciphertext.to_vec();
     let plain = decryptor
         .decrypt_padded_vec_mut::<Pkcs7>(&buf)
@@ -1353,6 +1376,44 @@ mod tests {
         assert!(decrypt_feed(&wrong).is_err());
     }
 
+    /// Encrypt a JSON payload with the documented feed construction
+    /// (IV = bytes 0..16, AES-256-CBC/PKCS7, base64 of IV +
+    /// ciphertext) under `key`. Test-only inverse of `decrypt_feed`.
+    fn encrypt_feed_fixture(payload: &str, key: &[u8]) -> String {
+        use cbc::cipher::{BlockEncryptMut, KeyIvInit};
+        let iv: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let aes_key = Sha256::digest(key);
+        let encryptor =
+            cbc::Encryptor::<Aes256>::new(aes_key.as_slice().into(), iv.as_slice().into());
+        let ciphertext = encryptor.encrypt_padded_vec_mut::<Pkcs7>(payload.as_bytes());
+        let mut raw = iv.to_vec();
+        raw.extend_from_slice(&ciphertext);
+        B64.encode(raw)
+    }
+
+    #[test]
+    fn feed_decrypt_tries_new_key_then_legacy_key() {
+        let payload = r#"{"status":true,"n":7}"#;
+        // The same payload encrypted under each feed key decrypts
+        // through the one public path (new key first, legacy
+        // fallback) — so a server-side rotation to the new key
+        // keeps working, and today's legacy-encrypted feeds keep
+        // working too.
+        for key in [FEED_KEY_V2, FEED_KEY] {
+            let blob = encrypt_feed_fixture(payload, key);
+            let value = decrypt_feed(&blob).expect("decrypts under either feed key");
+            assert_eq!(value.get("status").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(value.get("n").and_then(|v| v.as_i64()), Some(7));
+            // The {"data": ...} envelope form works under both keys.
+            let envelope = format!("{{\"data\": \"{blob}\"}}");
+            assert_eq!(decrypt_feed(&envelope).expect("envelope decrypts"), value);
+        }
+        // A blob under an unrelated key still fails on both
+        // candidates.
+        let bad = encrypt_feed_fixture(payload, b"unrelated-key-material");
+        assert!(decrypt_feed(&bad).is_err());
+    }
+
     #[test]
     fn parse_runtime_config_reads_nested_config() {
         let feed = serde_json::json!({
@@ -1624,7 +1685,7 @@ mod tests {
 
     #[test]
     fn app_version_matches_cargo() {
-        assert_eq!(app_version(), "0.1.1");
+        assert_eq!(app_version(), "0.2.0");
     }
 
     #[tokio::test]

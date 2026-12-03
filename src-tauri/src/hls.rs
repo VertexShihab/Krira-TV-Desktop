@@ -89,8 +89,12 @@ impl ProxyState {
             // Upstream hosts gate on the User-Agent (a bare reqwest UA
             // gets a 403 from several stream hosts); the proxy sends
             // the same browser UA as the feed/resolve client.
+            // The client timeout (30 s) is only the backstop: every
+            // proxy fetch sets its own per-request timeout —
+            // `SEGMENT_TIMEOUT_SECS` for media, `MANIFEST_TIMEOUT_SECS`
+            // for playlists / manifests (see `handle_head`).
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
+                .timeout(std::time::Duration::from_secs(30))
                 .user_agent(crate::feeds::CHROME_UA)
                 .build()
                 .expect("reqwest client builds"),
@@ -527,24 +531,131 @@ struct UpstreamTarget {
     headers: HashMap<String, String>,
     /// Master token, for registering sub-resources under it.
     master: String,
+    /// True when the upstream URL is a playlist / manifest (a
+    /// master HLS/DASH session, or a sub-resource ending in
+    /// `.m3u8` / `.mpd`): manifests get the longer upstream
+    /// timeout and are always buffered for rewriting.
+    is_manifest: bool,
 }
 
-/// One HTTP/1.1 request. Only `GET /hls?token=…` is served; everything
-/// else is 404. Responses are `Connection: close`.
-async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<(), String> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("client closed connection".to_string());
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16_384 {
+/// Upstream timeout for media segments: matches dash.js
+/// `fragmentRequestTimeout` (20 s) so a hung segment fails fast
+/// instead of blocking a segment slot for a minute.
+const SEGMENT_TIMEOUT_SECS: u64 = 20;
+/// Upstream timeout for playlists / manifests (30 s).
+const MANIFEST_TIMEOUT_SECS: u64 = 30;
+/// Idle time after which a keep-alive proxy connection with no
+/// further request is closed (prevents leaked tasks).
+const KEEP_ALIVE_IDLE_SECS: u64 = 60;
+
+/// True when the upstream URL looks like a playlist / manifest
+/// (path ends in `.m3u8` / `.mpd`, ignoring query and fragment).
+pub fn upstream_is_manifest(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".m3u8") || lower.ends_with(".mpd")
+}
+
+/// True when the response Content-Type says playlist / manifest
+/// (parameters such as `; charset=utf-8` are ignored).
+fn content_type_is_manifest(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime == "application/vnd.apple.mpegurl" || mime == "application/dash+xml"
+}
+
+/// True when the first bytes of a body look like a playlist /
+/// manifest start (after leading whitespace): `#EXTM3U`, `<MPD`,
+/// or `<?xml`. A body starting with `<?xml` whose `<MPD` tag lands
+/// in a later chunk is still buffered — the buffered path re-checks
+/// with the full `looks_like_*` helpers before serving it as media.
+fn first_chunk_is_manifest_start(chunk: &[u8]) -> bool {
+    let mut rest = chunk;
+    while let Some((&b, tail)) = rest.split_first() {
+        if b.is_ascii_whitespace() {
+            rest = tail;
+        } else {
             break;
         }
     }
-    let head = String::from_utf8_lossy(&buf);
+    rest.starts_with(b"#EXTM3U") || rest.starts_with(b"<MPD") || rest.starts_with(b"<?xml")
+}
+
+/// One keep-alive connection: serve requests until the client closes
+/// it, sends a malformed head, or idles past `KEEP_ALIVE_IDLE_SECS`.
+/// Responses are `Connection: keep-alive` with `Content-Length` (or
+/// chunked encoding when the upstream length is unknown), so the
+/// player reuses one loopback TCP connection per session instead of
+/// opening one per segment.
+async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<(), String> {
+    // Bytes of a pipelined next request already read from the socket.
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        match handle_request(&mut stream, Arc::clone(&state), &mut pending).await {
+            Ok(true) => continue,
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Serve one HTTP/1.1 request on an already-open connection.
+/// Returns `Ok(true)` to keep the connection open for the next
+/// request, `Ok(false)` to close it (clean client EOF, idle
+/// timeout, or a malformed head after a 400 response).
+async fn handle_request(
+    stream: &mut TcpStream,
+    state: Arc<ProxyState>,
+    pending: &mut Vec<u8>,
+) -> Result<bool, String> {
+    // Read one request head, reusing bytes already buffered from a
+    // pipelined previous read.
+    loop {
+        if let Some(end) = find_head_end(pending) {
+            let head_bytes = pending[..end].to_vec();
+            pending.drain(..end);
+            return handle_head(stream, state, &head_bytes).await;
+        }
+        if pending.len() > 16_384 {
+            // Malformed request head: answer 400 and close.
+            respond(stream, 400, "text/plain", b"bad request").await?;
+            return Ok(false);
+        }
+        let mut chunk = [0u8; 4096];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(KEEP_ALIVE_IDLE_SECS),
+            stream.read(&mut chunk),
+        )
+        .await;
+        match read {
+            Ok(Ok(0)) => return Ok(false), // client closed cleanly
+            Ok(Ok(n)) => pending.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Ok(false), // idle timeout: close quietly
+        }
+    }
+}
+
+/// Offset just past the `\r\n\r\n` that ends a request head, if the
+/// head is complete.
+fn find_head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+/// One HTTP/1.1 request. Only `GET /hls?token=…` is served; everything
+/// else is 404.
+async fn handle_head(
+    stream: &mut TcpStream,
+    state: Arc<ProxyState>,
+    head_bytes: &[u8],
+) -> Result<bool, String> {
+    let head = String::from_utf8_lossy(head_bytes);
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or("");
     let mut headers: HashMap<String, String> = HashMap::new();
@@ -557,7 +668,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if method != "GET" || !target.starts_with("/hls?") {
-        return respond(&mut stream, 404, "text/plain", b"not found").await;
+        respond(stream, 404, "text/plain", b"not found").await?;
+        return Ok(true);
     }
     let query = target.trim_start_matches("/hls?");
     let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
@@ -565,7 +677,10 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
         .collect();
     let token = match params.get("token") {
         Some(t) if !t.is_empty() => t.clone(),
-        _ => return respond(&mut stream, 400, "text/plain", b"missing token").await,
+        _ => {
+            respond(stream, 400, "text/plain", b"missing token").await?;
+            return Ok(true);
+        }
     };
     // Resolve the token to an upstream URL (master session or
     // sub-resource, with DASH template substitution).
@@ -576,19 +691,28 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
                 upstream: s.upstream.clone(),
                 headers: s.headers.clone(),
                 master: token.clone(),
+                // A master session URL is the manifest itself for
+                // HLS / DASH; an MP4 highlight is media.
+                is_manifest: matches!(s.kind, StreamKind::Hls | StreamKind::Dash),
             })
         } else {
             drop(sessions);
             let resources = state.resources.lock().unwrap();
-            resources.get(&token).map(|r| UpstreamTarget {
-                upstream: substitute_template(&r.upstream, &params),
-                headers: r.headers.clone(),
-                master: r.master.clone(),
+            resources.get(&token).map(|r| {
+                let upstream = substitute_template(&r.upstream, &params);
+                let is_manifest = upstream_is_manifest(&upstream);
+                UpstreamTarget {
+                    upstream,
+                    headers: r.headers.clone(),
+                    master: r.master.clone(),
+                    is_manifest,
+                }
             })
         }
     };
     let Some(target) = target else {
-        return respond(&mut stream, 404, "text/plain", b"unknown token").await;
+        respond(stream, 404, "text/plain", b"unknown token").await?;
+        return Ok(true);
     };
     // The session's DRM material (looked up by master token, so
     // variant manifests fetched as sub-resources get it too): it
@@ -598,7 +722,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
         sessions.get(&target.master).and_then(|s| s.drm.clone())
     };
 
-    let mut req = state.client.get(&target.upstream);
+    // Per-request upstream timeout: segments fail fast at 20 s
+    // (dash.js `fragmentRequestTimeout`), manifests get 30 s.
+    let mut req = state
+        .client
+        .get(&target.upstream)
+        .timeout(std::time::Duration::from_secs(if target.is_manifest {
+            MANIFEST_TIMEOUT_SECS
+        } else {
+            SEGMENT_TIMEOUT_SECS
+        }));
     for (k, v) in &target.headers {
         req = req.header(k.as_str(), v.as_str());
     }
@@ -608,24 +741,26 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
     let mut resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            return respond(
-                &mut stream,
+            respond(
+                stream,
                 502,
                 "text/plain",
                 format!("upstream fetch failed: {e}").as_bytes(),
             )
-            .await;
+            .await?;
+            return Ok(true);
         }
     };
     let status = resp.status();
     if !status.is_success() {
-        return respond(
-            &mut stream,
+        respond(
+            stream,
             status.as_u16(),
             "text/plain",
             format!("upstream HTTP {status}").as_bytes(),
         )
-        .await;
+        .await?;
+        return Ok(true);
     }
     let content_type = resp
         .headers()
@@ -644,12 +779,59 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
 
-    // Buffer up to 1 MiB: playlists / manifests are small and need
-    // rewriting; anything bigger is a segment / media file and streams
-    // through after the buffered prefix.
+    // Stream-through for media (BUFFERING-DIAGNOSIS §7): a body
+    // that is not a playlist / manifest is forwarded chunk by chunk
+    // as it arrives — the player sees its first byte in ~100–300 ms
+    // instead of after a full segment download. Only bodies that
+    // need rewriting are buffered: an HLS/DASH Content-Type, or a
+    // first chunk that starts like a playlist / manifest (covers
+    // playlists served with a generic Content-Type). Buffering is
+    // capped at 1 MiB; anything bigger streams after its prefix.
     const REWRITE_CAP: usize = 1_048_576;
     let mut buffered: Vec<u8> = Vec::new();
     let mut stream_ended = false;
+    if !content_type_is_manifest(&content_type) {
+        // Peek at the first chunk to decide: media streams through
+        // immediately, a playlist / manifest start falls back to
+        // buffering for rewriting.
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                if first_chunk_is_manifest_start(&c) {
+                    buffered.extend_from_slice(&c);
+                } else {
+                    let ctype = if content_type.is_empty() {
+                        "video/mp2t"
+                    } else {
+                        content_type.as_str()
+                    };
+                    respond_stream(
+                        stream,
+                        status.as_u16(),
+                        ctype,
+                        content_length,
+                        content_range.as_deref(),
+                        &c,
+                        &mut resp,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+            }
+            Ok(None) => {
+                stream_ended = true;
+            }
+            Err(e) => {
+                respond(
+                    stream,
+                    502,
+                    "text/plain",
+                    format!("upstream read failed: {e}").as_bytes(),
+                )
+                .await?;
+                return Ok(true);
+            }
+        }
+    }
     while buffered.len() < REWRITE_CAP {
         match resp.chunk().await {
             Ok(Some(c)) => buffered.extend_from_slice(&c),
@@ -658,13 +840,14 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
                 break;
             }
             Err(e) => {
-                return respond(
-                    &mut stream,
+                respond(
+                    stream,
                     502,
                     "text/plain",
                     format!("upstream read failed: {e}").as_bytes(),
                 )
-                .await;
+                .await?;
+                return Ok(true);
             }
         }
     }
@@ -680,13 +863,14 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
                 format!("{base}/hls?token={sub}")
             };
             let rewritten = rewrite_playlist(&text, &target.upstream, &mut proxy_url_for);
-            return respond(
-                &mut stream,
+            respond(
+                stream,
                 200,
                 "application/vnd.apple.mpegurl",
                 rewritten.as_bytes(),
             )
-            .await;
+            .await?;
+            return Ok(true);
         }
         if looks_like_mpd(&buffered) {
             let text = String::from_utf8_lossy(&buffered).into_owned();
@@ -731,13 +915,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
                     rewritten = inject_clearkey_protection(&rewritten);
                 }
             }
-            return respond(
-                &mut stream,
-                200,
-                "application/dash+xml",
-                rewritten.as_bytes(),
-            )
-            .await;
+            respond(stream, 200, "application/dash+xml", rewritten.as_bytes()).await?;
+            return Ok(true);
         }
         // Whole body buffered: rewrite playlists / manifests, else serve.
         // Range requests (native <video> fetching an MP4) must keep the
@@ -751,8 +930,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
             content_type.as_str()
         };
         if headers.contains_key("range") {
-            return respond_stream(
-                &mut stream,
+            respond_stream(
+                stream,
                 status.as_u16(),
                 ctype,
                 Some(buffered.len() as u64),
@@ -760,9 +939,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
                 &buffered,
                 &mut resp,
             )
-            .await;
+            .await?;
+            return Ok(true);
         }
-        return respond(&mut stream, 200, ctype, &buffered).await;
+        respond(stream, 200, ctype, &buffered).await?;
+        return Ok(true);
     }
     // Body exceeds the rewrite cap: stream it through (segments /
     // media). The buffered prefix is sent first, then the rest.
@@ -772,7 +953,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
         content_type.as_str()
     };
     respond_stream(
-        &mut stream,
+        stream,
         status.as_u16(),
         ctype,
         content_length,
@@ -780,7 +961,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ProxyState>) -> Result<()
         &buffered,
         &mut resp,
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 async fn respond(
@@ -798,7 +980,7 @@ async fn respond(
         _ => "OK",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
         body.len()
     );
     stream
@@ -812,7 +994,10 @@ async fn respond(
 
 /// Stream a large upstream body through: headers first (relaying the
 /// upstream status, Content-Range and Content-Length when present),
-/// then the buffered prefix, then the remaining chunks.
+/// then the buffered prefix, then the remaining chunks. When the
+/// upstream length is unknown the body is sent chunked
+/// (`Transfer-Encoding: chunked`) so the keep-alive connection still
+/// has a message boundary. `Connection: keep-alive` throughout.
 #[allow(clippy::too_many_arguments)]
 async fn respond_stream(
     stream: &mut TcpStream,
@@ -828,37 +1013,98 @@ async fn respond_stream(
     } else {
         "OK"
     };
+    // Chunked framing when the upstream gave no Content-Length.
+    let chunked = content_length.is_none();
     let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\n");
     if let Some(len) = content_length {
         head.push_str(&format!("Content-Length: {len}\r\n"));
+    } else {
+        head.push_str("Transfer-Encoding: chunked\r\n");
     }
     if let Some(range) = content_range {
         head.push_str(&format!("Content-Range: {range}\r\n"));
     }
     head.push_str(
-        "Accept-Ranges: bytes\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        "Accept-Ranges: bytes\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
     );
     stream
         .write_all(head.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    stream.write_all(prefix).await.map_err(|e| e.to_string())?;
+    if chunked {
+        write_chunk(stream, prefix).await?;
+    } else {
+        stream.write_all(prefix).await.map_err(|e| e.to_string())?;
+    }
     loop {
         match resp.chunk().await {
             Ok(Some(c)) => {
-                stream.write_all(&c).await.map_err(|e| e.to_string())?;
+                if chunked {
+                    write_chunk(stream, &c).await?;
+                } else {
+                    stream.write_all(&c).await.map_err(|e| e.to_string())?;
+                }
             }
             Ok(None) => break,
             Err(e) => return Err(format!("upstream stream failed: {e}")),
         }
     }
+    if chunked {
+        stream
+            .write_all(b"0\r\n\r\n")
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     stream.flush().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Write one chunked-transfer frame: `<hex length>\r\n<data>\r\n`.
+async fn write_chunk(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    stream
+        .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.write_all(data).await.map_err(|e| e.to_string())?;
+    stream.write_all(b"\r\n").await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_sniffing_covers_suffix_content_type_and_first_chunk() {
+        assert!(upstream_is_manifest(
+            "https://cdn.example/live/master.m3u8?token=XYZ"
+        ));
+        assert!(upstream_is_manifest(
+            "https://cdn.example/live/manifest.MPD"
+        ));
+        assert!(!upstream_is_manifest("https://cdn.example/live/seg0.ts"));
+        assert!(!upstream_is_manifest(
+            "https://cdn.example/live/seg-$Number$.m4s"
+        ));
+        assert!(content_type_is_manifest("application/vnd.apple.mpegurl"));
+        assert!(content_type_is_manifest(
+            "application/dash+xml; charset=utf-8"
+        ));
+        assert!(!content_type_is_manifest("video/mp2t"));
+        assert!(!content_type_is_manifest(""));
+        assert!(first_chunk_is_manifest_start(
+            b"#EXTM3U\n#EXT-X-VERSION:3\n"
+        ));
+        assert!(first_chunk_is_manifest_start(
+            b"\n  <?xml version=\"1.0\"?>"
+        ));
+        assert!(first_chunk_is_manifest_start(b"<MPD type=\"dynamic\">"));
+        assert!(!first_chunk_is_manifest_start(b"\x47\x40\x00\x10"));
+        assert!(!first_chunk_is_manifest_start(b""));
+    }
 
     #[test]
     fn resolve_url_handles_absolute_and_relative() {
@@ -1157,5 +1403,254 @@ mod tests {
             .await
             .expect("variant read");
         assert!(body2.contains("#EXTM3U"), "{body2}");
+    }
+
+    /// Trickle upstream for the stream-through tests: serves one
+    /// `video/mp2t` body in two parts — headers + `first_len` bytes
+    /// immediately, then (after `pause`, and once the returned `go`
+    /// sender fires — or the 30 s guard elapses, so a stuck test can
+    /// never hang the upstream task forever) the remaining `rest_len`
+    /// bytes. The body is all 0x47 (TS sync) bytes, so it can never
+    /// be mistaken for a playlist or manifest. Returns the upstream
+    /// URL and the `go` sender.
+    async fn spawn_trickle_upstream(
+        first_len: usize,
+        rest_len: usize,
+        pause: std::time::Duration,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
+        use tokio::io::AsyncWriteExt as _;
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = upstream.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let total = first_len + rest_len;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&vec![0x47u8; first_len]).await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(pause).await;
+            // Wait for the test's go-ahead (bounded: a dropped
+            // sender or the 30 s guard also releases the rest).
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(30), go_rx).await;
+            let _ = sock.write_all(&vec![0x47u8; rest_len]).await;
+            let _ = sock.flush().await;
+        });
+        (format!("http://127.0.0.1:{upstream_port}/seg0.ts"), go_tx)
+    }
+
+    /// Stream-through (BUFFERING-DIAGNOSIS §7): the first chunk of a
+    /// media body must reach the player BEFORE the upstream body is
+    /// complete. The upstream holds the second half until the test
+    /// signals it, so a store-and-forward proxy can never deliver a
+    /// first byte in time — the read below times out and the test
+    /// fails. (Run before the fix to see it fail; after the fix the
+    /// first chunk arrives in milliseconds.)
+    #[tokio::test]
+    async fn proxy_streams_media_first_chunk_before_body_complete() {
+        let (upstream_url, go) =
+            spawn_trickle_upstream(16 * 1024, 16 * 1024, std::time::Duration::ZERO).await;
+        let state = Arc::new(ProxyState::new());
+        let port = start_proxy(Arc::clone(&state)).await.expect("proxy starts");
+        let (proxy_url, _token) =
+            register_session(&state, upstream_url, HashMap::new(), StreamKind::Mp4, None);
+        let _ = port;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client builds");
+        let mut resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.get(&proxy_url).send(),
+        )
+        .await
+        .expect("proxy responds to a media fetch within 10 s")
+        .expect("proxy fetch");
+        // First chunk must arrive while the upstream is still holding
+        // the second half (no `go` sent yet).
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), resp.chunk())
+            .await
+            .expect("first chunk arrives before the upstream body is complete")
+            .expect("chunk read")
+            .expect("first chunk present");
+        assert!(!first.is_empty(), "first chunk is non-empty");
+        assert!(first.iter().all(|b| *b == 0x47), "first chunk is media");
+        // Release the rest and read the whole body through.
+        let _ = go.send(());
+        let mut body = first.to_vec();
+        while let Some(c) = resp.chunk().await.expect("rest reads") {
+            body.extend_from_slice(&c);
+        }
+        assert_eq!(body.len(), 32 * 1024);
+        assert!(body.iter().all(|b| *b == 0x47));
+    }
+
+    /// Timing probe (ignored, run with `-- --ignored --nocapture`):
+    /// a 64 KiB media body whose second half arrives 800 ms after
+    /// the first. Prints time-to-first-byte + total through the
+    /// proxy. Store-and-forward: ttfb == total (~800 ms).
+    /// Stream-through: ttfb is a few ms, total stays ~800 ms.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_stream_through_timing() {
+        let (upstream_url, go) =
+            spawn_trickle_upstream(16 * 1024, 48 * 1024, std::time::Duration::from_millis(800))
+                .await;
+        // No go signal needed: dropping the sender releases the rest
+        // after the pause.
+        drop(go);
+        let state = Arc::new(ProxyState::new());
+        let _port = start_proxy(Arc::clone(&state)).await.expect("proxy starts");
+        let (proxy_url, _token) =
+            register_session(&state, upstream_url, HashMap::new(), StreamKind::Mp4, None);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client builds");
+        let start = tokio::time::Instant::now();
+        let mut resp = client.get(&proxy_url).send().await.expect("proxy fetch");
+        let first = resp
+            .chunk()
+            .await
+            .expect("chunk read")
+            .expect("first chunk");
+        let ttfb = start.elapsed();
+        let mut body = first.to_vec();
+        while let Some(c) = resp.chunk().await.expect("rest reads") {
+            body.extend_from_slice(&c);
+        }
+        let total = start.elapsed();
+        println!(
+            "PROBE stream-through: ttfb={ttfb:?} total={total:?} first_chunk={}B body={}B",
+            first.len(),
+            body.len()
+        );
+        assert_eq!(body.len(), 64 * 1024);
+    }
+
+    /// Read one full HTTP/1.1 response (head + `Content-Length` body)
+    /// from a buffered proxy connection. Used by the keep-alive test.
+    async fn read_proxy_response(
+        reader: &mut tokio::io::BufReader<&mut TcpStream>,
+    ) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+        let mut head = String::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .expect("proxy head line reads");
+            assert!(n > 0, "proxy closed the connection mid-response");
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().expect("content-length parses");
+                }
+            }
+            head.push_str(&line);
+        }
+        let mut body = vec![0u8; content_length];
+        reader
+            .read_exact(&mut body)
+            .await
+            .expect("proxy body reads");
+        (head, body)
+    }
+
+    /// Keep-alive (BUFFERING-DIAGNOSIS §11): two sequential GETs on
+    /// ONE loopback connection must both get 200 responses. With
+    /// `Connection: close` the second request never gets a reply.
+    #[tokio::test]
+    async fn proxy_keeps_connection_alive_across_requests() {
+        use tokio::io::AsyncWriteExt as _;
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvideo.m3u8\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let state = Arc::new(ProxyState::new());
+        let port = start_proxy(Arc::clone(&state)).await.expect("proxy starts");
+        let (_proxy_url, token) = register_session(
+            &state,
+            format!("http://127.0.0.1:{upstream_port}/master.m3u8"),
+            HashMap::new(),
+            StreamKind::Hls,
+            None,
+        );
+        let mut sock = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("proxy connects");
+        let mut reader = tokio::io::BufReader::new(&mut sock);
+        for i in 0..2 {
+            reader
+                .get_mut()
+                .write_all(
+                    format!("GET /hls?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .expect("request writes");
+            reader.get_mut().flush().await.expect("request flushes");
+            let (head, body) = read_proxy_response(&mut reader).await;
+            assert!(head.starts_with("HTTP/1.1 200"), "request {i}: {head}");
+            assert!(
+                head.to_ascii_lowercase().contains("connection: keep-alive"),
+                "request {i} must be keep-alive: {head}"
+            );
+            assert!(
+                String::from_utf8_lossy(&body).starts_with("#EXTM3U"),
+                "request {i} serves the playlist"
+            );
+        }
+    }
+
+    /// HTTP/2 probe (ignored, needs network — run with
+    /// `-- --ignored --nocapture`): reports the HTTP version the
+    /// proxy client negotiates with the feed CDN (a public host that
+    /// offers h2). Print-only, no assert: the VM's egress path may
+    /// terminate TLS itself, which would report HTTP/1.1 even when
+    /// the client negotiates h2 fine end to end. The stream-host
+    /// check is a separate temporary live probe (see the
+    /// BUFFERING-DIAGNOSIS §9 note) — it resolves a real stream at
+    /// runtime and prints only the version.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_proxy_client_negotiates_http2() {
+        let client = ProxyState::new().client;
+        let resp = client
+            .get(crate::feeds::CDN_BASE)
+            .send()
+            .await
+            .expect("feed CDN fetch");
+        println!(
+            "PROBE h2: feed CDN negotiated {:?} (status {})",
+            resp.version(),
+            resp.status()
+        );
     }
 }

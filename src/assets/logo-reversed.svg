@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>Krira TV — Corner Flag (reversed, one-colour white)</title>
+<!-- Reversed / one-colour version of the Corner Flag symbol for dark surfaces.
+     Same geometry as src/assets/logo.svg; every element is white. Transparent background. -->
+<line x1="56" y1="233" x2="208" y2="233" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+<rect x="88" y="48" width="13" height="168" rx="4" fill="#FFFFFF"/>
+<polygon points="101,48 213,78 101,108" fill="#FFFFFF"/>
+<circle cx="140" cy="192" r="38" fill="#FFFFFF"/>
+<line x1="140.0" y1="178.0" x2="140.0" y2="154.0" stroke="#0A0E1A" stroke-width="5" stroke-linecap="round"/>
+<line x1="153.3" y1="187.7" x2="176.1" y2="180.3" stroke="#0A0E1A" stroke-width="5" stroke-linecap="round"/>
+<line x1="148.2" y1="203.3" x2="162.3" y2="222.7" stroke="#0A0E1A" stroke-width="5" stroke-linecap="round"/>
+<line x1="131.8" y1="203.3" x2="117.7" y2="222.7" stroke="#0A0E1A" stroke-width="5" stroke-linecap="round"/>
+<line x1="126.7" y1="187.7" x2="103.9" y2="180.3" stroke="#0A0E1A" stroke-width="5" stroke-linecap="round"/>
+<polygon points="140.0,178.0 153.3,187.7 148.2,203.3 131.8,203.3 126.7,187.7" fill="#0A0E1A"/>
+</svg>

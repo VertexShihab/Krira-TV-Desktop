@@ -37,6 +37,7 @@
     close: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19"/></svg>',
     winMin: '<svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 6h8"/></svg>',
     winMax: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>',
+    winRestore: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="4.5" width="6" height="6" rx="1"/><path d="M4 4.5v-3h6v6h-2.5"/></svg>',
     check: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 12.5 5 5 10-11"/></svg>',
   };
 
@@ -54,6 +55,7 @@
   const ERR_BODY_DEFAULT = 'The stream may be offline right now. Try another stream, or pick a different match or channel.';
   const IDLE_MS = 1800;
   const PREFS_KEY = 'krira.player.prefs';
+  const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
   const fmt = (s) => {
     if (!isFinite(s) || s < 0) s = 0;
@@ -80,9 +82,9 @@
   const els = {
     root: $('player-root'), shell: null, video: $('video'),
     title: $('p-title'), sub: $('p-sub'), liveBadge: $('p-live'),
-    spinner: $('p-spinner'), toastEl: $('p-toast'),
+    spinner: $('p-spinner'), stage: $('p-stage'), toastEl: $('p-toast'),
     flashL: $('p-flash-l'), flashR: $('p-flash-r'),
-    error: $('playerError'), errTitle: $('errTitle'), errBody: $('errBody'), btnRetry: $('btnRetry'), btnBackToList: $('btnBackToList'),
+    error: $('playerError'), errTitle: $('errTitle'), errBody: $('errBody'), btnRetry: $('btnRetry'), btnSwitchServer: $('btnSwitchServer'), btnBackToList: $('btnBackToList'),
     back: $('p-back'), playBtn: $('p-play'), back10: $('p-back10'), fwd10: $('p-fwd10'),
     muteBtn: $('p-mute'), vol: $('p-vol'),
     audioBtn: $('p-audio'), settingsBtn: $('p-settings'), fullBtn: $('p-full'),
@@ -113,6 +115,12 @@
     _failoverTried: null, // Set of stream indexes already tried this open
     _idle: null,
     _stallTimer: null,
+    _watchdog: null,       // 2 s interval while a stream is open
+    _watchLastTime: 0,     // last currentTime that advanced
+    _watchLastBuf: 0,      // last buffered.end that advanced
+    _watchLastAdvance: 0,  // performance.now() of the last advance
+    _watchTrips: 0,        // stall trips this stream (1 = resync, 2 = failover)
+    _tpSamples: [],        // last 3 measured throughputs, bits/s
     _overChrome: false,
     _wasFullscreen: false,
     _leavingFullscreen: false,
@@ -155,6 +163,12 @@
     node.classList.add('go');
   };
 
+  P._setStage = function (text) {
+    if (!els.stage) return;
+    if (text) { els.stage.textContent = text; els.stage.hidden = false; }
+    else els.stage.hidden = true;
+  };
+
   /* ------------------------------ open / close ------------------------------ */
 
   P.open = async function (ctx) {
@@ -163,6 +177,8 @@
     P.ctx = { ...ctx, streamIndex: ctx.streamIndex || 0 };
     P._failoverTried = new Set();
     P.qualityPick = null;
+    P._tpSamples = [];
+    P._watchTrips = 0;
     els.root.hidden = false;
     els.root.classList.remove('clean', 'idle');
     P._syncMaximized();
@@ -173,10 +189,12 @@
     els.seekRow.style.display = ctx.isLive ? 'none' : '';
     els.error.classList.add('hidden');
     els.spinner.classList.add('on');
+    P._setStage('Resolving…');
     els.video.playbackRate = P.speed;
     P._paintPlay();
     P._paintMute();
     P._paintFullscreen();
+    P._startWatchdog();
     await P._loadStream(gen);
     if (gen !== P._gen) return; // closed while loading
     P._wake();
@@ -203,6 +221,8 @@
 
   P._stopPlayback = function () {
     clearTimeout(P._stallTimer);
+    P._stopWatchdog();
+    P._setStage(null);
     els.video.pause();
     if (P.hls) { try { P.hls.destroy(); } catch { /* ignore */ } P.hls = null; }
     if (P.dash) { try { P.dash.reset(); } catch { /* ignore */ } P.dash = null; }
@@ -227,13 +247,181 @@
     els.error.classList.remove('hidden');
   };
 
-  P._armStallTimer = function () {
+  // Pre-play stall timer: fires only while nothing is playable yet
+  // (readyState < 2). The first load gets 30 s (resolve + cold manifest
+  // + first segments); every `playing` event re-arms it at 20 s, so a
+  // stall that drops the video back below readyState 2 mid-stream is
+  // still surfaced instead of spinning forever. The mid-stream watchdog
+  // below is the primary stall detector once frames are flowing.
+  // On firing, a stalling server FAILS OVER to the next available
+  // server (same rule as the watchdog's second trip and the resolve /
+  // DRM failovers): only when every server has been tried does the
+  // generic error overlay appear.
+  P._armStallTimer = function (ms) {
     clearTimeout(P._stallTimer);
     P._stallTimer = setTimeout(() => {
-      // Still nothing playable after 20s and no error is shown yet: say so
-      // instead of leaving a black video element on screen.
-      if (els.video.readyState < 2 && els.error.classList.contains('hidden')) P._showError();
-    }, 20000);
+      if (els.root.hidden || !P.ctx) return;
+      if (els.video.readyState >= 2 || !els.error.classList.contains('hidden')) return;
+      if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
+      const next = P._nextAvailableStream(P.ctx.streamIndex);
+      if (next >= 0) {
+        const cur = P.ctx.streams[P.ctx.streamIndex];
+        P._toast('“' + ((cur && cur.label) || 'Server') + '” is not responding — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
+        P.ctx.streamIndex = next;
+        P._watchTrips = 0;
+        P._tpSamples = [];
+        P._renderMenu();
+        // Invalidate the abandoned load: its resolve may still return
+        // later, and without a new generation it would attach the old
+        // server over the new one (the post-resolve `gen !== P._gen`
+        // guard is the only thing standing between the two loads).
+        P._gen++;
+        P._loadStream(P._gen);
+        return;
+      }
+      P._showError();
+    }, ms || 30000);
+  };
+
+  /* ------------------------------ stall watchdog ------------------------------
+     2 s tick while a stream is open. While playing with readyState >= 2,
+     if neither currentTime nor buffered.end advanced for >10 s the stream
+     is starved: trip 1 re-syncs to the live edge (+ "Buffering…" toast),
+     trip 2 auto-failovers to the next available server, and when every
+     server has been tried the error overlay appears. Any advance resets
+     the clock, and a fresh stream resets the trip count. */
+
+  P._startWatchdog = function () {
+    P._stopWatchdog();
+    const v = els.video;
+    P._watchLastTime = v.currentTime || 0;
+    P._watchLastBuf = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
+    P._watchLastAdvance = performance.now();
+    P._watchdog = setInterval(() => P._watchdogTick(), 2000);
+  };
+
+  P._stopWatchdog = function () {
+    if (P._watchdog) { clearInterval(P._watchdog); P._watchdog = null; }
+  };
+
+  // Rolling throughput sample (bits/s): hls.js's ABR estimate, or
+  // dash.js's measured average. Kept to the last 3 samples — the
+  // top-quality lock guard only trusts a settled picture.
+  P._sampleThroughput = function () {
+    let t = NaN;
+    try {
+      if (P.hls && typeof P.hls.bandwidthEstimate === 'number') t = P.hls.bandwidthEstimate;
+      else if (P.dash && typeof P.dash.getAverageThroughput === 'function') t = P.dash.getAverageThroughput('video');
+    } catch (_) { /* estimate is best-effort */ }
+    if (isFinite(t) && t > 0) {
+      P._tpSamples.push(t);
+      if (P._tpSamples.length > 3) P._tpSamples.shift();
+    }
+  };
+
+  P._avgThroughput = function () {
+    if (!P._tpSamples.length) return null;
+    return P._tpSamples.reduce((a, b) => a + b, 0) / P._tpSamples.length;
+  };
+
+  P._watchdogTick = function () {
+    const v = els.video;
+    if (els.root.hidden || v.paused || v.ended) return;
+    P._sampleThroughput();
+    if (v.readyState < 2) return; // pre-play: the stall timer owns this
+    const now = performance.now();
+    const t = v.currentTime || 0;
+    const buf = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
+    if (t > P._watchLastTime + 0.05 || buf > P._watchLastBuf + 0.05) {
+      P._watchLastTime = t;
+      P._watchLastBuf = buf;
+      P._watchLastAdvance = now;
+      return;
+    }
+    if (now - P._watchLastAdvance <= 10000) return;
+    P._watchTrips++;
+    P._watchLastAdvance = now; // give the recovery below its own 10 s
+    if (P._watchTrips === 1) {
+      // A locked level that cannot keep up drops one rung first — a
+      // lower level the connection can actually sustain beats a
+      // re-sync at a level that starves again in seconds.
+      P._dropOneLevel();
+      P._resyncLive();
+      P._toast('Buffering…');
+    } else {
+      // Second trip in the same stream: this server is not recovering.
+      if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
+      const next = P._nextAvailableStream(P.ctx.streamIndex);
+      if (next >= 0) {
+        P._toast('“' + ((P.ctx.streams[P.ctx.streamIndex] || {}).label || 'Server') + '” stalled — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
+        P.ctx.streamIndex = next;
+        P._watchTrips = 0;
+        P._tpSamples = [];
+        P._renderMenu();
+        P._loadStream(P._gen);
+      } else {
+        P._showError();
+      }
+    }
+  };
+
+  // Live edge via the element's own seekable range — engine-agnostic
+  // (dash.js 5.x has no getCurrentLiveTime). VOD has no edge: just kick
+  // the loader instead of seeking anywhere.
+  P._resyncLive = function () {
+    const v = els.video;
+    if (!P.ctx || !P.ctx.isLive) {
+      if (P.hls) { try { P.hls.startLoad(); } catch (_) { /* ignore */ } }
+      else if (v.currentTime != null) { try { v.currentTime = v.currentTime + 0.01; } catch (_) { /* ignore */ } }
+      return;
+    }
+    if (P.hls) { try { P.hls.startLoad(); } catch (_) { /* ignore */ } }
+    try {
+      if (v.seekable && v.seekable.length) {
+        const edge = v.seekable.end(v.seekable.length - 1);
+        if (isFinite(edge) && edge > 0) v.currentTime = Math.max(0, edge - 2);
+      }
+    } catch (_) { /* a failed resync is the watchdog's next trip */ }
+  };
+
+  // One rung down from the currently locked level (Auto is untouched).
+  // Returns true when a level was actually dropped.
+  P._dropOneLevel = function () {
+    if (P.qualityPick == null || !P.levels || P.levels.length < 2) return false;
+    const cur = P.levels[P.qualityPick];
+    if (!cur) return false;
+    let lower = -1;
+    P.levels.forEach((l, i) => {
+      if (l.height < cur.height && (lower < 0 || l.height > P.levels[lower].height)) lower = i;
+    });
+    if (lower < 0) return false;
+    P._setQualityLevel(lower);
+    P._toast('Dropped to ' + (P.levels[lower].height ? P.levels[lower].height + 'p' : 'a lower level') + ' — connection is slow');
+    P._renderMenu();
+    return true;
+  };
+
+  // Never lock the top level when the first 3 segments' measured
+  // throughput is under 1.5x the top bitrate — the top rung would
+  // rebuffer on every jitter spike (see BUFFERING-DIAGNOSIS.md).
+  // Returns the index that may be locked (the requested one, or one
+  // rung down). Auto (null) and non-top picks pass through untouched.
+  P._guardTopLock = function (i) {
+    if (i == null || !P.levels || P.levels.length < 2) return i;
+    const avg = P._avgThroughput();
+    if (avg == null || P._tpSamples.length < 3) return i;
+    let top = 0;
+    P.levels.forEach((l, j) => { if (l.height > P.levels[top].height) top = j; });
+    if (i !== top) return i;
+    const topRate = P.levels[top].bitrate || 0;
+    if (!topRate || avg >= topRate * 1.5) return i;
+    let lower = -1;
+    P.levels.forEach((l, j) => {
+      if (l.height < P.levels[top].height && (lower < 0 || l.height > P.levels[lower].height)) lower = j;
+    });
+    if (lower < 0) return i;
+    P._toast('Top quality needs a faster connection — using ' + (P.levels[lower].height ? P.levels[lower].height + 'p' : 'a lower level') + ' instead');
+    return lower;
   };
 
   // Next stream worth trying after a resolve failure: the next
@@ -252,16 +440,54 @@
     return -1;
   };
 
+  // Re-sort the open player's server list by measured latency
+  // (fastest first) once the race stragglers have settled, keeping the
+  // currently playing stream selected. Called from app.js.
+  P.resortStreams = function () {
+    if (!P.ctx || !P.ctx.streams) return;
+    const cur = P.ctx.streams[P.ctx.streamIndex];
+    P.ctx.streams.sort((a, b) => {
+      const la = a.latencyMs, lb = b.latencyMs;
+      if (a.available === false && b.available !== false) return 1;
+      if (a.available !== false && b.available === false) return -1;
+      if (la == null && lb == null) return 0;
+      if (la == null) return 1;
+      if (lb == null) return -1;
+      return la - lb;
+    });
+    P.ctx.streamIndex = Math.max(0, P.ctx.streams.indexOf(cur));
+    P._renderMenu();
+  };
+
   P._loadStream = async function (gen) {
     const stream = P.ctx.streams[P.ctx.streamIndex];
     if (!stream) { P._showError(); return; }
     P._stopPlayback();
+    P._startWatchdog();
     els.error.classList.add('hidden');
     els.spinner.classList.add('on');
+    P._setStage('Resolving…');
+    // Arm the stall timer BEFORE the resolve: a resolve that hangs
+    // (no timeout on the invoke) would otherwise sit on "Resolving…"
+    // forever — the timer used to arm only in the attach step, after
+    // the resolve had already returned. The attach step re-arms it,
+    // so the manifest phase keeps its own window.
+    P._armStallTimer();
     let resolved;
     try {
-      resolved = await stream.resolve();
+      // A race winner (or a hover prefetch) already holds its resolve
+      // result — reuse it instead of resolving the same server twice.
+      resolved = stream._resolved || await stream.resolve();
+      stream._resolved = resolved;
     } catch (e) {
+      // Record the real failure cause on the stream itself so the
+      // settings server list can show it ("Unavailable — …") instead
+      // of a generic mark. The message is sanitised: no URLs, keys
+      // or tokens ever reach the UI (the Rust side never puts them
+      // in errors, and this strips any scheme-like text anyway).
+      const raw = (e && e.message ? e.message : String(e || 'resolve failed'))
+        .replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
+      stream.failReason = raw.slice(0, 60) || 'resolve failed';
       // Fail over to the next AVAILABLE server in picker order before
       // giving up: one dead server must not look like "nothing plays"
       // while a working server is listed beside it. Only when no
@@ -281,6 +507,7 @@
     if (gen !== P._gen) return; // closed while resolving
     const url = resolved && (resolved.proxy_url || resolved.url);
     if (!url) { P._showError(); return; }
+    P._setStage('Manifest…');
     // The backend sniffs the resolved URL's kind: live events are
     // DASH, channels HLS, highlights MP4. Each gets its own engine.
     // `resolved.drm` (when present) is the ClearKey material parsed
@@ -291,12 +518,37 @@
     else P._attachHls(url, gen);
   };
 
+  // A stream this build cannot decrypt (no CDM / no EME / no keys) is a
+  // dead end for THIS server, not for the match: fail over to the next
+  // available server exactly like a resolve failure does, and only show
+  // the error when no server is left. The ClearKey path itself is
+  // untouched — on an EME-capable machine the stream plays and this
+  // never triggers.
+  P._drmFailover = function (gen, title, body) {
+    const stream = P.ctx ? P.ctx.streams[P.ctx.streamIndex] : null;
+    if (stream) stream.failReason = title;
+    if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
+    const next = P._nextAvailableStream(P.ctx.streamIndex);
+    if (next >= 0) {
+      P._toast('“' + ((stream && stream.label) || 'Server') + '” cannot play here — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
+      P.ctx.streamIndex = next;
+      P._renderMenu();
+      P._loadStream(gen);
+      return;
+    }
+    P._showErrorWith(title, body);
+  };
+
   P._attachHls = function (url, gen) {
     const v = els.video;
     P.levels = null;
     P._renderMenu();
     if (window.Hls && Hls.isSupported()) {
-      const hls = new Hls({ maxBufferLength: 30, liveSyncDurationCount: 3 });
+      // fragLoadingTimeOut is a real hls.js 1.6.x key (default 20 s):
+      // a hung fragment fails fast at ~15 s so hls.js retries / drops
+      // a level instead of hanging the loader. Other timeouts stay at
+      // their defaults (manifest/level 10 s).
+      const hls = new Hls({ maxBufferLength: 30, liveSyncDurationCount: 3, fragLoadingTimeOut: 15000 });
       P.hls = hls;
       hls.loadSource(url);
       hls.attachMedia(v);
@@ -306,8 +558,10 @@
         P._applyQualityPref();
         P._renderMenu();
         els.spinner.classList.remove('on');
+        P._setStage('First frame…');
         v.play().catch(() => P._autoplayBlocked());
       });
+      hls.on(Hls.Events.FRAG_LOADED, () => P._sampleThroughput());
       hls.on(Hls.Events.LEVEL_SWITCHED, () => P._paintQuality());
       hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => P._renderMenu());
       hls.on(Hls.Events.ERROR, (_e, data) => {
@@ -349,7 +603,7 @@
     let clearkeys = null;
     if (drmScheme && drmScheme !== 'clearkey') {
       const name = drmScheme === 'widevine' ? 'Widevine' : drmScheme;
-      P._showErrorWith(
+      P._drmFailover(gen,
         'This stream needs ' + name + ' DRM',
         'This build has no ' + name + ' CDM, so the protected stream cannot be played here. Try another stream.'
       );
@@ -365,7 +619,7 @@
         }
       });
       if (!haveKeys) {
-        P._showErrorWith(
+        P._drmFailover(gen,
           'Protected stream, no keys',
           'The stream is ClearKey-protected but no usable key arrived with it. Try another stream.'
         );
@@ -374,7 +628,7 @@
       // EME is the gate: without requestMediaKeySystemAccess there is
       // no key session at all (WebKitGTK builds without EME hit this).
       if (typeof navigator.requestMediaKeySystemAccess !== 'function') {
-        P._showErrorWith(
+        P._drmFailover(gen,
           'Protected playback is unavailable here',
           'This browser has no Encrypted Media Extensions (EME) support, so the ClearKey-protected stream cannot be decrypted.'
         );
@@ -389,22 +643,46 @@
       // server) before ever reaching the local keys.
       player.setProtectionData({ 'org.w3.clearkey': { clearkeys: clearkeys, priority: 0 } });
     }
+    // Buffer/ABR tuning (BUFFERING-DIAGNOSIS.md §2). updateSettings MUST
+    // run before initialize — every name below was verified against the
+    // vendored dash.js 5.x bundle. 12 s live delay is ~6 segments of
+    // cushion; live catch-up pulls the player back to the edge after a
+    // stall instead of drifting further behind. There is NO
+    // `stableBufferTime` in dash.js 5.x — do not add it, it is a dead
+    // setting here.
+    if (typeof player.updateSettings === 'function') {
+      try {
+        player.updateSettings({
+          streaming: {
+            delay: { liveDelay: 12 },
+            buffer: { bufferTimeAtTopQuality: 30, bufferTimeDefault: 18 },
+            liveCatchup: { enabled: true },
+            abr: { initialBitrate: { video: 1000, audio: 128 } },
+          },
+        });
+      } catch (_) { /* defaults stand if a setting name ever drifts */ }
+    }
     player.initialize(v, url, false);
     player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
       if (gen !== P._gen) return;
-      const infos = player.getBitrateInfoListFor('video') || [];
-      P.levels = infos.map((b) => ({ height: b.height || 0, bitrate: b.bitrate || 0 }));
+      // dash.js 5.x has NO getBitrateInfoListFor (that was the 4.x name):
+      // the old call threw here, so v.play() below never ran and a DASH
+      // stream sat paused forever. _dashLevels falls back to [] and
+      // play() always runs.
+      P.levels = P._dashLevels(player);
       P._applyQualityPref();
       P._renderMenu();
       els.spinner.classList.remove('on');
+      P._setStage('First frame…');
       v.play().catch(() => P._autoplayBlocked());
     });
     player.on(dashjs.MediaPlayer.events.QUALITY_CHANGE_RENDERED, () => P._paintQuality());
     if (dashjs.MediaPlayer.events.KEY_SYSTEM_SELECTED) {
       player.on(dashjs.MediaPlayer.events.KEY_SYSTEM_SELECTED, (e) => {
         if (e && e.error) {
+          if (gen !== P._gen) return; // moved on already
           const detail = (e.error && (e.error.message || e.error.code)) || e.error;
-          P._showErrorWith(
+          P._drmFailover(gen,
             'Protected playback failed',
             'The browser refused the key system' + (detail ? ': ' + detail : '') + '. Try another stream.'
           );
@@ -425,6 +703,7 @@
     P.levels = null;
     P._renderMenu();
     v.src = url;
+    P._setStage('First frame…');
     v.play().catch(() => P._autoplayBlocked());
     P._armStallTimer();
   };
@@ -446,6 +725,49 @@
     P._applyQualityPref();
   };
 
+  // dash.js quality API, version-tolerant: the vendored bundle is
+  // dash.js 5.x, which has NO getBitrateInfoListFor / setQualityFor /
+  // setAutoSwitchQualityFor (those were the 4.x names). 5.x reads levels
+  // via getRepresentationsByType, picks one via
+  // setRepresentationForTypeByIndex, and toggles ABR via updateSettings.
+  // Every helper degrades gracefully (old names first, then 5.x) and
+  // never throws — quality selection must never break playback.
+  P._dashLevels = function (player) {
+    try {
+      if (typeof player.getBitrateInfoListFor === 'function') {
+        return (player.getBitrateInfoListFor('video') || [])
+          .map((b) => ({ height: b.height || 0, bitrate: b.bitrate || 0 }));
+      }
+      if (typeof player.getRepresentationsByType === 'function') {
+        return (player.getRepresentationsByType('video') || [])
+          .map((r) => ({ height: r.height || 0, bitrate: r.bandwidth || r.bitrate || 0 }));
+      }
+    } catch (_) { /* fall through to [] */ }
+    return [];
+  };
+
+  P._dashSetAuto = function (on) {
+    const d = P.dash;
+    if (!d) return;
+    try {
+      if (typeof d.setAutoSwitchQualityFor === 'function') { d.setAutoSwitchQualityFor('video', on); return; }
+      if (typeof d.updateSettings === 'function') {
+        d.updateSettings({ streaming: { abr: { autoSwitchBitrate: { video: !!on } } } });
+      }
+    } catch (_) { /* quality toggle is best-effort */ }
+  };
+
+  P._dashSetLevel = function (i) {
+    const d = P.dash;
+    if (!d) return;
+    try {
+      if (typeof d.setQualityFor === 'function') { d.setQualityFor('video', i); return; }
+      if (typeof d.setRepresentationForTypeByIndex === 'function') {
+        d.setRepresentationForTypeByIndex('video', i);
+      }
+    } catch (_) { /* quality pick is best-effort */ }
+  };
+
   P._applyQualityPref = function () {
     if (P.dash) {
       const infos = P.levels;
@@ -453,25 +775,27 @@
       if (P.forceLow) {
         let lowest = 0;
         infos.forEach((l, i) => { if (l.height < infos[lowest].height) lowest = i; });
-        P.dash.setAutoSwitchQualityFor('video', false);
-        P.dash.setQualityFor('video', lowest);
+        P._dashSetAuto(false);
+        P._dashSetLevel(lowest);
         P.qualityPick = lowest;
         return;
       }
       if (P.qualityPick != null) {
-        P.dash.setAutoSwitchQualityFor('video', false);
-        P.dash.setQualityFor('video', P.qualityPick);
+        P._dashSetAuto(false);
+        P._dashSetLevel(P.qualityPick);
         return;
       }
-      if (P.qualityPref === 'auto') { P.dash.setAutoSwitchQualityFor('video', true); return; }
+      if (P.qualityPref === 'auto') { P._dashSetAuto(true); return; }
       const want = parseInt(P.qualityPref, 10);
       let best = -1;
       infos.forEach((l, i) => {
         if (l.height <= want && (best < 0 || l.height > infos[best].height)) best = i;
       });
-      P.dash.setAutoSwitchQualityFor('video', false);
-      P.dash.setQualityFor('video', best < 0 ? 0 : best);
-      P.qualityPick = best < 0 ? 0 : best;
+      best = best < 0 ? 0 : best;
+      best = P._guardTopLock(best);
+      P._dashSetAuto(false);
+      P._dashSetLevel(best);
+      P.qualityPick = best;
       return;
     }
     const hls = P.hls;
@@ -490,8 +814,9 @@
     P.levels.forEach((l, i) => {
       if (l.height <= want && (best < 0 || l.height > P.levels[best].height)) best = i;
     });
-    hls.currentLevel = best < 0 ? 0 : best;
-    P.qualityPick = best < 0 ? 0 : best;
+    best = P._guardTopLock(best < 0 ? 0 : best);
+    hls.currentLevel = best;
+    P.qualityPick = best;
   };
 
   P._paintQuality = function () {
@@ -502,15 +827,16 @@
   // Quality / audio selection, engine-agnostic: hls.js levels and
   // dash.js bitrate-info lists are both indexed the same way.
   P._setQualityAuto = function () {
-    if (P.dash) P.dash.setAutoSwitchQualityFor('video', true);
+    if (P.dash) P._dashSetAuto(true);
     else if (P.hls) P.hls.currentLevel = -1;
     P.qualityPick = null;
   };
 
   P._setQualityLevel = function (i) {
+    i = P._guardTopLock(i);
     if (P.dash) {
-      P.dash.setAutoSwitchQualityFor('video', false);
-      P.dash.setQualityFor('video', i);
+      P._dashSetAuto(false);
+      P._dashSetLevel(i);
     } else if (P.hls) P.hls.currentLevel = i;
     P.qualityPick = i;
   };
@@ -666,11 +992,17 @@
   // The window can be maximised outside the player's own button, so the
   // title-bar rule is re-read from the window whenever the state may have
   // changed — on open, on fullscreen changes, and on window resizes.
+  // The maximise glyph flips with the live state (single square when
+  // windowed, overlapping squares when maximised), like the main bar.
   P._syncMaximized = function () {
     const w = tauriWindow();
     if (!w || !w.isMaximized) return;
     w.isMaximized()
-      .then((m) => els.root.classList.toggle('win-max', !!m))
+      .then((m) => {
+        els.root.classList.toggle('win-max', !!m);
+        els.winMax.innerHTML = m ? SVG.winRestore : SVG.winMax;
+        els.winMax.classList.toggle('maximized', !!m);
+      })
       .catch(() => {});
   };
 
@@ -731,27 +1063,113 @@
     return row;
   };
 
-  P._renderMenu = function () {
-    if (!P.menuOpen) return;
-    const speedChips = SPEEDS.map((s) => P._chip(String(s), P.speed === s, () => P._setSpeed(s)));
+  P._latencyText = function (s) {
+    if (!s || s.latencyMs == null || !isFinite(s.latencyMs)) return '';
+    return s.latencyMs < 1000 ? Math.round(s.latencyMs) + 'ms' : (s.latencyMs / 1000).toFixed(1) + 's';
+  };
 
-    const qualityChips = [P._chip('Auto', P.qualityPick == null, () => {
+  // Quality box (mockup 2): Auto + one row per level, highest first,
+  // the selected row a white pill with a check. Clicking a row locks
+  // that level for this server; Auto hands control back to ABR.
+  P._qualityBox = function () {
+    const box = document.createElement('div');
+    box.className = 'pm-qbox';
+    const sub = (h) => (h >= 1080 ? 'Full HD' : h >= 720 ? 'HD' : h >= 480 ? 'SD' : h > 0 ? 'Low' : '');
+    const mkRow = (label, sublabel, active, onclick) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'pm-qrow' + (active ? ' on' : '');
+      const lab = document.createElement('span');
+      lab.className = 'pm-qrow-label';
+      lab.textContent = label;
+      b.appendChild(lab);
+      if (sublabel) {
+        const s = document.createElement('span');
+        s.className = 'pm-qrow-sub';
+        s.textContent = sublabel;
+        b.appendChild(s);
+      }
+      if (active) {
+        const c = document.createElement('span');
+        c.className = 'pm-qrow-check';
+        c.innerHTML = SVG.check;
+        b.appendChild(c);
+      }
+      b.onclick = (e) => { e.stopPropagation(); onclick(); };
+      return b;
+    };
+    box.appendChild(mkRow('Auto', 'Best available', P.qualityPick == null, () => {
       P._setQualityAuto();
       P._renderMenu();
-    })];
-    (P.levels || []).forEach((l, i) => {
-      qualityChips.push(P._chip(l.height ? l.height + 'p' : Math.round(l.bitrate / 1000) + 'k', P.qualityPick === i, () => {
-        P._setQualityLevel(i);
-        P._renderMenu();
-      }));
+    }));
+    const order = (P.levels || []).map((l, i) => ({ l, i })).sort((a, b) => (b.l.height || 0) - (a.l.height || 0));
+    order.forEach(({ l, i }, pos) => {
+      // A level with no height and no bitrate is still a real, selectable
+      // level — label it by position, never as "0k": a zero bitrate is
+      // unknown, not a measurement, and "0k" reads as a fake number.
+      const label = l.height ? l.height + 'p'
+        : l.bitrate > 0 ? Math.round(l.bitrate / 1000) + 'k'
+        : 'Level ' + (pos + 1);
+      box.appendChild(mkRow(
+        label,
+        sub(l.height),
+        P.qualityPick === i,
+        () => { P._setQualityLevel(i); P._renderMenu(); },
+      ));
     });
+    return box;
+  };
 
+  // Server rows for the settings sheet: name + measured latency beside
+  // it ("DAZN 1 — 240ms"), the fastest carrying its badge. A server with
+  // no measurement yet shows no latency value — never a fake number.
+  P._streamRows = function () {
+    const wrap = document.createElement('div');
+    wrap.className = 'pm-streams';
     const streams = P.ctx ? P.ctx.streams : [];
-    const streamChips = streams.map((s, i) => {
-      const chip = P._chip((s.label || ('Stream ' + (i + 1))) + (s.available === false ? ' ✕' : ''), P.ctx.streamIndex === i, () => {
-        // A tokenless server explains itself; it is never loaded.
+    streams.forEach((s, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'pm-stream-row' + (P.ctx.streamIndex === i ? ' on' : '') + (s.available === false ? ' unavailable' : '');
+      const lab = document.createElement('span');
+      lab.className = 'pm-stream-label';
+      lab.textContent = s.label || ('Stream ' + (i + 1));
+      b.appendChild(lab);
+      const lat = P._latencyText(s);
+      if (lat) {
+        const l = document.createElement('span');
+        l.className = 'pm-stream-lat';
+        l.textContent = lat;
+        b.appendChild(l);
+      }
+      if (s.fastest) {
+        const f = document.createElement('span');
+        f.className = 'pm-fastest';
+        f.textContent = 'Fastest';
+        b.appendChild(f);
+      }
+      if (s.available === false) {
+        const u = document.createElement('span');
+        u.className = 'pm-stream-unavail';
+        u.textContent = s.failReason ? 'Unavailable — ' + s.failReason : 'Unavailable';
+        b.appendChild(u);
+      } else if (s.failReason) {
+        // A server that failed a resolve/play attempt keeps its row
+        // (it may recover) but carries the real cause beside its name.
+        const n = document.createElement('span');
+        n.className = 'pm-stream-note';
+        n.textContent = 'Failed: ' + s.failReason;
+        b.appendChild(n);
+      } else if (P.ctx.streamIndex === i) {
+        const c = document.createElement('span');
+        c.className = 'pm-qrow-check';
+        c.innerHTML = SVG.check;
+        b.appendChild(c);
+      }
+      b.onclick = (e) => {
+        e.stopPropagation();
         if (s.available === false) {
-          P._toast('“' + (s.label || 'Server') + '” has no stream URL in the feed right now.');
+          P._toast('“' + (s.label || 'Server') + '” ' + (s.failReason ? s.failReason : 'has no stream URL in the feed right now.'));
           return;
         }
         if (i === P.ctx.streamIndex) return;
@@ -759,10 +1177,15 @@
         P._failoverTried = new Set();
         P.closeMenu();
         P._loadStream(P._gen);
-      });
-      if (s.available === false) chip.classList.add('unavailable');
-      return chip;
+      };
+      wrap.appendChild(b);
     });
+    return wrap;
+  };
+
+  P._renderMenu = function () {
+    if (!P.menuOpen) return;
+    const speedChips = SPEEDS.map((s) => P._chip(String(s), P.speed === s, () => P._setSpeed(s)));
 
     const tracks = P._audioTracks();
     const audioChips = tracks.map((t) => P._chip(t.label, P._audioTrackActive(t.index), () => {
@@ -770,11 +1193,7 @@
       P._renderMenu();
     }));
 
-    const groups = [];
-    groups.push(P._field('Speed', speedChips));
-    if (P.levels && P.levels.length) groups.push(P._field('Quality', qualityChips));
-    if (tracks.length > 1) groups.push(P._field('Audio', audioChips));
-    if (streams.length > 1) groups.push(P._field('Stream', streamChips));
+    const streams = P.ctx ? P.ctx.streams : [];
 
     els.menu.replaceChildren();
     const head = document.createElement('div');
@@ -791,8 +1210,49 @@
     head.appendChild(ht);
     head.appendChild(close);
     els.menu.appendChild(head);
-    groups.forEach((g) => els.menu.appendChild(g));
-    if (!groups.length) {
+
+    els.menu.appendChild(P._field('Speed', speedChips));
+
+    if (P.levels && P.levels.length) {
+      const qHead = document.createElement('div');
+      qHead.className = 'pm-field-head';
+      const qLab = document.createElement('span');
+      qLab.className = 'pm-field-label';
+      qLab.textContent = 'Quality';
+      const qCur = document.createElement('span');
+      qCur.className = 'pm-field-value';
+      qCur.textContent = P.qualityPick == null
+        ? 'Auto'
+        : (P.levels[P.qualityPick] && P.levels[P.qualityPick].height ? P.levels[P.qualityPick].height + 'p' : 'Auto');
+      qHead.appendChild(qLab);
+      qHead.appendChild(qCur);
+      els.menu.appendChild(qHead);
+      els.menu.appendChild(P._qualityBox());
+      // Quality is per server: the footer names this server's ceiling
+      // so "no 1080p" is a fact about the server, not a bug.
+      const maxH = Math.max.apply(null, P.levels.map((l) => l.height || 0));
+      const cur = streams[P.ctx.streamIndex];
+      const foot = document.createElement('div');
+      foot.className = 'pm-foot';
+      foot.textContent = 'Quality is per server' + (cur && cur.label && maxH
+        ? ' — ' + cur.label + ' tops out at ' + maxH + 'p.'
+        : '.');
+      els.menu.appendChild(foot);
+    }
+
+    if (tracks.length > 1) els.menu.appendChild(P._field('Audio', audioChips));
+    if (streams.length > 1) {
+      const sHead = document.createElement('div');
+      sHead.className = 'pm-field-head';
+      const sLab = document.createElement('span');
+      sLab.className = 'pm-field-label';
+      sLab.textContent = 'Server';
+      sHead.appendChild(sLab);
+      els.menu.appendChild(sHead);
+      els.menu.appendChild(P._streamRows());
+    }
+
+    if (!els.menu.querySelector('.pm-field, .pm-qbox, .pm-streams')) {
       const empty = document.createElement('div');
       empty.className = 'pm-empty';
       empty.textContent = 'No playback options for this stream yet.';
@@ -823,15 +1283,53 @@
       els.winMin.onclick = () => { const w = tauriWindow(); if (w && w.minimize) w.minimize().catch(() => {}); };
       els.winMax.onclick = async () => {
         const w = tauriWindow();
-        if (!w || !w.isMaximized || !w.maximize || !w.unmaximize) { P._toggleFullscreen(); return; }
+        // toggleMaximize, not isMaximized() → maximize()/unmaximize():
+        // the read-then-act sequence never maximised (the maximise call
+        // silently no-ops after the read), while the main bar's plain
+        // toggleMaximize() works. Same call, same delayed re-sync.
+        if (!w || !w.toggleMaximize) { P._toggleFullscreen(); return; }
         try {
-          const max = await w.isMaximized();
-          if (max) await w.unmaximize(); else await w.maximize();
-          const now = await w.isMaximized();
-          els.root.classList.toggle('win-max', !!now);
+          await w.toggleMaximize();
+          setTimeout(P._syncMaximized, 250);
         } catch { /* ignore */ }
       };
       els.winClose.onclick = () => { const w = tauriWindow(); if (w && w.close) w.close().catch(() => {}); };
+    }
+
+    // Frameless drag (v0.2.0): the window is frameless, so the player
+    // bar is the drag handle. JS-only, same pattern as the main topbar
+    // (AniStation lesson): drag starts on pointer MOVE >4px, never on
+    // pointerdown, so the back chevron and window buttons keep their
+    // clicks; interactive children are excluded.
+    const pTop = els.root.querySelector('.player-top');
+    if (pTop) {
+      let pPress = null, pDragging = false;
+      pTop.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
+        pPress = { x: e.clientX, y: e.clientY };
+        pDragging = false;
+      });
+      window.addEventListener('pointermove', async (e) => {
+        if (!pPress || pDragging) return;
+        if (Math.hypot(e.clientX - pPress.x, e.clientY - pPress.y) < 4) return;
+        pDragging = true;
+        pPress = null;
+        try { const w = tauriWindow(); if (w && w.startDragging) await w.startDragging(); } catch { /* no window api */ }
+        pDragging = false;
+      });
+      const clearPPress = () => { pPress = null; };
+      window.addEventListener('pointerup', clearPPress);
+      window.addEventListener('pointercancel', clearPPress);
+      pTop.addEventListener('dblclick', async (e) => {
+        if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
+        const w = tauriWindow();
+        if (!w || !w.toggleMaximize) return;
+        try {
+          await w.toggleMaximize();
+          setTimeout(P._syncMaximized, 250);
+        } catch { /* ignore */ }
+      });
     }
 
     // The way out must answer on the FIRST press, not the first click.
@@ -868,7 +1366,14 @@
     v.addEventListener('play', () => { P._paintPlay(); P._wake(); });
     v.addEventListener('pause', () => { P._paintPlay(); P._wake(true); });
     v.addEventListener('waiting', () => els.spinner.classList.add('on'));
-    v.addEventListener('playing', () => { els.spinner.classList.remove('on'); clearTimeout(P._stallTimer); });
+    v.addEventListener('playing', () => {
+      els.spinner.classList.remove('on');
+      P._setStage(null);
+      // Re-arm the pre-play timer on every `playing`: a stall that
+      // drops the video back below readyState 2 mid-stream is still
+      // surfaced within 20 s instead of spinning forever.
+      P._armStallTimer(20000);
+    });
     v.addEventListener('canplay', () => els.spinner.classList.remove('on'));
     v.addEventListener('loadedmetadata', () => { P._paintTime(); });
     v.addEventListener('timeupdate', () => P._paintTime());
@@ -949,7 +1454,7 @@
     // keeps it up — hiding the bar out from under the button being aimed at
     // is the one case where going quiet is worse than clutter.
     els.root.addEventListener('mousemove', (e) => {
-      P._overChrome = !!(e.target.closest && e.target.closest('.player-top, .player-sub, .player-bottom, #p-menu'));
+      P._overChrome = !!(e.target.closest && e.target.closest('.player-top, .player-bottom, #p-menu'));
       P._wake();
     });
     // Any control click keeps the chrome up. The picture is not a control
@@ -1024,6 +1529,12 @@
       P._failoverTried = new Set();
       P._loadStream(P._gen);
     };
+    // The error overlay covers the bottom bar, so the gear is not
+    // reachable from an error state — this button is the way to the
+    // server list (with each server's measured latency and failure
+    // reason) instead. Picking a server there loads it and hides
+    // the error via _loadStream.
+    els.btnSwitchServer.onclick = () => P.openMenu('stream');
     els.btnBackToList.onclick = () => P.close();
   }
 
