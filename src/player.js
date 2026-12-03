@@ -1,48 +1,41 @@
 // Krira TV Desktop — player.
-// Behaviour ported from AniFam's player (src/renderer/player.js):
-//   - left-click on the video = fullscreen + hide controls, and NEVER pauses
+// Behaviour ported from AniStation v0.5.2's player (src/player.js,
+// player.css — read line by line, copied, not redesigned):
+//   - two bars: the app #topbar stays above the player (trimmed in
+//     player mode), the in-player .p-top/.p-bottom are FULLY
+//     transparent chrome with hardcoded-white 44x44 buttons
+//   - left-click on the video NEVER pauses and NEVER fullscreens; it
+//     toggles ALL chrome (top + bottom bars together); mouse move or
+//     a click brings it back; 3 s idle hides it on its own
 //   - Space / K = pause / resume (bottom button is the other control)
-//   - F / maximise hides the slim title bar in the player only; other
+//   - F / maximise hides the app title bar in the player only; other
 //     pages keep their title bar
-//   - fullscreen idle hides ALL chrome (title bar + back + seekbar, no
-//     cursor); mouse move / click brings it back
-//   - right-click on the video toggles the clean player (all chrome
-//     hide/show), context menu suppressed
 //   - NO centre play/pause circle — paused shows just the video frame
-//   - slim player title bar (brand + window controls), quality + audio
-//     pickers, error overlay with Retry / Back — never a silent black screen
+//   - NO native title tooltips anywhere (solid black boxes in
+//     WebKitGTK) — aria-labels only; no right-click clean mode
+//   - settings sheet: top-right Liquid Glass panel + shared
+//     #pSheetPop submenu boxes (Quality / Server / Aspect / Speed),
+//     collapsible keyboard shortcuts, diagnostics footer
+//   - VLC speed keys (+ / - 0.25x, [ / ] 0.1x, 0.25–4x, one shared
+//     toast), T time overlay, S stop (back to the list), wheel volume
+//     over the video (gated to discrete notches — touchpads ignored),
+//     double-click left/right third seeks ±10 s on VOD (highlights)
+//     only, centre double-click = fullscreen
+//   - A-key aspect-ratio cycling (fullscreen only, 16:10 first),
+//     video-element resizing per ratio (16:9 = contain, no scorebug
+//     crop), PiP, mini player (corner box WITH its chrome usable)
+//   - Deliberately NOT ported: subtitles/CC and skip intro/outro
+//     (sports streams carry neither), resume and auto-next (no
+//     episodes; live has no position), download, hold-to-2x (live
+//     cannot fast-forward), speed reset to 1x per stream (Krira
+//     persists speed by design).
 //
-// AniStation v0.5.2 port (2026-12-03): picture-in-picture, mini player
-// (floating corner box over the list), VLC speed keys (+ / - 0.25x,
-// [ / ] 0.1x, 0.25–4x, big speed toast), T time overlay, S stop (back
-// to the list), wheel volume over the video, diagnostics footer in the
-// settings sheet ("Stream started in Xs"), collapsible keyboard
-// shortcuts list, double-click left/right third seeks ±10 s on VOD
-// (highlights) only. Deliberately NOT ported: aspect ratio (would crop
-// the scorebug — the contain rule stands), subtitles/CC and skip
-// intro/outro (sports streams carry neither), resume and auto-next
-// (no episodes; live has no position), download (no Rust commands in
-// this scope), hold-to-2x (live cannot fast-forward), speed reset to
-// 1x per stream (Krira persists speed by design).
-//
-// v0.3.0 PLAYER PORT (2026-12-04, PLAYER-PORT-SPEC.md): AniStation
-// v0.5.2's settings sheet (top-right Liquid Glass panel + shared
-// #pSheetPop submenu boxes for Quality / Server / Speed / Aspect),
-// A-key aspect-ratio cycling (fullscreen only, 16:10 first), the
-// syncTopBars fullscreen title-bar rule, and the click-toggle rule —
-// a left-click NEVER pauses and NEVER fullscreens; it toggles ALL
-// player chrome (idle class) in both windowed and fullscreen modes.
-// Fullscreen stays F / maximise / title-bar double-click / centre
-// double-click only. Touchpad: overscroll-behavior none + touch-action
-// rules (see styles.css) and wheel-volume gated to discrete wheel
-// notches so two-finger trackpad scroll does not change volume.
-// Audio-track / CC / download rows are gone from the player.
-//
-// FIX 2 (2026-12-03): the fullscreen / maximised title-bar hide is
-// IDLE-GATED, not unconditional — the old rule hid the bar (and the
-// back chevron with it) in every fullscreen/maximised frame, so there
-// was no mouse way back. The bar now hides on idle and returns on
-// mouse move; entering fullscreen hides the chrome at once.
+// v0.3.1 PLAYER REBUILD (DIVERGENCE-v031.md, P-01–P-10): split the
+// merged bar, transparent chrome, AniStation ICO set at stroke 1.75,
+// seek row kept visible for live (LIVE label, non-seekable track),
+// always-visible volume slider, instant player (the shell opens
+// synchronously in the click handler — the latency race runs behind
+// the spinner, never gating the shell).
 //
 // The player knows nothing about events or channels: app.js opens it with
 // { title, sub, isLive, streams: [{ label, resolve }] } where resolve()
@@ -54,28 +47,34 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // ONE shared icon set, copied from AniStation's icons.js (P-08):
+  // 24x24 viewBox, stroke 1.75, round caps/joins, currentColor,
+  // fill="none" — the player buttons are 44x44 transparent, so the
+  // glyphs carry their own drop-shadow (CSS .p-btn svg). No text
+  // glyphs, no filled play/pause, no second icon system.
+  const _svgStroke = (inner) =>
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + '</svg>';
   const SVG = {
-    play: '<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg>',
-    pause: '<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
-    volume: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6.5 9H3v6h3.5L11 19V5Z" fill="currentColor" stroke="none"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18 6a8.5 8.5 0 0 1 0 12"/></svg>',
-    volumeOff: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6.5 9H3v6h3.5L11 19V5Z" fill="currentColor" stroke="none"/><path d="m16 9 5 6M21 9l-5 6"/></svg>',
-    fullscreen: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
-    exitFullscreen: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>',
-    gear: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87c.26.6.85 1 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>',
-    gauge: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20a8 8 0 1 1 8-8"/><path d="M12 12l4.5-4.5"/><path d="M20 16v4M18 18h4"/></svg>',
-    server: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
-    clock: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
-    back10: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 2.6-6.3"/><path d="M3 4v5h5"/><text x="12" y="16" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">10</text></svg>',
-    fwd10: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.3"/><path d="M21 4v5h-5"/><text x="12" y="16" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">10</text></svg>',
-    chevronLeft: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 6-6 6 6 6"/></svg>',
-    chevronDown: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
-    pip: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="6" height="4" rx="1" fill="currentColor" stroke="none"/></svg>',
-    mini: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h8M4 4v8"/><rect x="12" y="12" width="8" height="8" rx="1.5"/></svg>',
-    close: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19"/></svg>',
-    winMin: '<svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 6h8"/></svg>',
-    winMax: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>',
-    winRestore: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="4.5" width="6" height="6" rx="1"/><path d="M4 4.5v-3h6v6h-2.5"/></svg>',
-    check: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 12.5 5 5 10-11"/></svg>',
+    play: _svgStroke('<polygon points="7 4.5 20 12 7 19.5 7 4.5"/>'),
+    pause: _svgStroke('<line x1="9" y1="5" x2="9" y2="19"/><line x1="15" y1="5" x2="15" y2="19"/>'),
+    volume: _svgStroke('<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>'),
+    volumeOff: _svgStroke('<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>'),
+    fullscreen: _svgStroke('<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>'),
+    exitFullscreen: _svgStroke('<path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/>'),
+    gear: _svgStroke('<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>'),
+    gauge: _svgStroke('<path d="M4 14a8 8 0 1 1 16 0"/><line x1="12" y1="14" x2="15.5" y2="9.5"/>'),
+    server: _svgStroke('<rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>'),
+    clock: _svgStroke('<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>'),
+    chevronLeft: _svgStroke('<polyline points="15 18 9 12 15 6"/>'),
+    chevronRight: _svgStroke('<polyline points="9 18 15 12 9 6"/>'),
+    chevronDown: _svgStroke('<polyline points="6 9 12 15 18 9"/>'),
+    pip: _svgStroke('<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="8" height="5" rx="1" fill="currentColor" stroke="none"/>'),
+    // Mini keeps Krira's own pop-out glyph (AniStation reuses the PiP
+    // glyph for Mini, which would put two identical glyphs side by
+    // side in the top bar here) — restroked to 1.75 to match the set.
+    mini: _svgStroke('<path d="M4 4h8M4 4v8"/><rect x="12" y="12" width="8" height="8" rx="1.5"/>'),
+    close: _svgStroke('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'),
+    check: _svgStroke('<polyline points="20 6 9 17 4 12"/>'),
   };
 
   // 16 raw bytes, hex-encoded, as unpadded base64url — the JWK form
@@ -126,23 +125,20 @@
     root: $('player-root'), shell: null, video: $('video'),
     title: $('p-title'), sub: $('p-sub'), liveBadge: $('p-live'),
     spinner: $('p-spinner'), stage: $('p-stage'), toastEl: $('p-toast'),
-    bigToast: $('p-bigtoast'),
     miniBar: $('p-mini-bar'), miniTitle: $('p-mini-title'),
     miniRestore: $('p-mini-restore'), miniClose: $('p-mini-close'),
     flashL: $('p-flash-l'), flashR: $('p-flash-r'),
     error: $('playerError'), errTitle: $('errTitle'), errBody: $('errBody'), btnRetry: $('btnRetry'), btnSwitchServer: $('btnSwitchServer'), btnBackToList: $('btnBackToList'),
-    back: $('p-back'), playBtn: $('p-play'), back10: $('p-back10'), fwd10: $('p-fwd10'),
+    back: $('p-back'), playBtn: $('p-play'),
     muteBtn: $('p-mute'), vol: $('p-vol'),
     settingsBtn: $('p-settings-top'), pipTopBtn: $('p-pip-top'), fullBtn: $('p-full'),
     aspectBtn: $('p-aspect'),
     pipBtn: $('p-pip'), miniBtn: $('p-mini'),
     seekRow: $('seekRow'), track: $('p-track'), fill: $('p-fill'), buffer: $('p-buffer'),
-    thumb: $('p-thumb'), tip: $('p-tip'), seek: $('p-seek'),
-    cur: $('p-cur'), dur: $('p-dur'),
+    thumb: $('p-thumb'), tip: $('p-tip'),
+    time: $('p-time'),
     sheet: $('pSheet'), sheetBody: $('sheetBody'), sheetBackdrop: $('pSheetBackdrop'),
     sheetPop: $('pSheetPop'), sheetClose: $('sheetClose'),
-    winMin: $('p-win-min'), winMax: $('p-win-max'), winClose: $('p-win-close'),
-    winControls: $('winControls'),
   };
   els.shell = els.root.querySelector('.player-shell');
 
@@ -164,7 +160,6 @@
     _downAt: 0, // pointerdown time on the video (hold guard for clicks)
     mini: false,          // mini player: floating corner box over the list
     _diag: null,          // { tOpen, tManifest, tFirstFrame } per open()
-    _bigToastTimer: null,
     scrubbing: false,
     pendingSeek: null,
     _gen: 0,
@@ -178,7 +173,6 @@
     _watchTrips: 0,        // stall trips this stream (1 = resync, 2 = failover)
     _tpSamples: [],        // last 3 measured throughputs, bits/s
     _overChrome: false,
-    _wasFullscreen: false,
     _leavingFullscreen: false,
     _maxTimer: null,
     _toastTimer: null,
@@ -207,17 +201,33 @@
     P._syncTopBars();
   };
 
-  // Fullscreen title-bar rule (AniStation syncTopBars, player.js:171-183):
-  // hide the player title bar iff the player is open AND (true fullscreen
-  // OR (window maximised AND idle)). True fullscreen hides IMMEDIATELY
-  // on entry — not after the idle timer. A windowed, non-maximised player
-  // never hides the bar. The bar is .player-top inside #player-root
-  // (Krira's #topbar is covered by #player-root's fixed overlay anyway),
-  // so the hide is a class on the root, not on <body>.
+  // Fullscreen title-bar rule (AniStation syncTopBars, player.js:171-183,
+  // re-pointed at the app bar in P-01): hide the APP #topbar iff the
+  // player is open AND (true fullscreen OR (window maximised AND idle)).
+  // True fullscreen hides IMMEDIATELY on entry — not after the idle
+  // timer. A windowed, non-maximised player never hides the bar, and
+  // mini mode restores the full bar (the player is a corner box then).
+  // The hide is a class on <body>, never on #player-root.
   P._syncTopBars = function () {
-    if (els.root.hidden) return;
-    const hide = P._fsOn || (P._winMax && els.root.classList.contains('idle'));
-    els.root.classList.toggle('top-hidden', hide);
+    const hide = !els.root.hidden && !P.mini
+      && (P._fsOn || (P._winMax && els.root.classList.contains('idle')));
+    document.body.classList.toggle('player-top-hidden', hide);
+  };
+
+  // Minimal main titlebar in player mode (AniStation syncPlayerTitlebar):
+  // while the player is open the app bar stays visible but trimmed
+  // (search + theme hidden by CSS, body.player-mode); mini restores
+  // the full bar. Called after every open / close / mini transition.
+  P._syncPlayerTitlebar = function () {
+    document.body.classList.toggle('player-mode', !els.root.hidden && !P.mini);
+    P._syncTopBars();
+  };
+
+  // Whether the player is open as a full player (not mini) — app.js
+  // routes the app-bar maximise button + title-bar double-click to
+  // fullscreen only in this state (AniStation app.js pattern).
+  P.isPlayerOpen = function () {
+    return !els.root.hidden && !P.mini;
   };
 
   // A-key aspect ratio (AniStation v0.5.2, player.js:672-691).
@@ -250,9 +260,22 @@
 
   P._toast = function (msg, ms) {
     els.toastEl.textContent = msg;
+    els.toastEl.classList.remove('speed');
     els.toastEl.classList.add('on');
     clearTimeout(P._toastTimer);
     P._toastTimer = setTimeout(() => els.toastEl.classList.remove('on'), ms || 3200);
+  };
+
+  // Speed toast (AniStation speedToast): the SAME toast element as
+  // _toast, with the .speed class — big text, 1.4 s. There is no
+  // second toast element any more (P-09).
+  P._speedToast = function (rate, limit) {
+    const t = els.toastEl;
+    t.textContent = limit ? rate + '× (' + limit + ')' : rate + '×';
+    t.classList.add('speed');
+    t.classList.add('on');
+    clearTimeout(P._toastTimer);
+    P._toastTimer = setTimeout(() => { t.classList.remove('on'); t.classList.remove('speed'); }, 1400);
   };
 
   P._flash = function (side, text) {
@@ -280,19 +303,20 @@
     P._tpSamples = [];
     P._watchTrips = 0;
     els.root.hidden = false;
-    els.root.classList.remove('clean', 'idle');
+    els.root.classList.remove('idle');
     P.mini = false;
     els.root.classList.remove('mini');
     els.miniBar.hidden = true;
     P._diag = { tOpen: performance.now(), tManifest: 0, tFirstFrame: 0 };
     P._syncMaximized();
     P._applyAspect();
-    P._syncTopBars();
+    P._syncPlayerTitlebar(); // trimmed app bar above the player (P-01)
     els.title.textContent = ctx.title || '';
     els.sub.textContent = ctx.sub || '';
     els.liveBadge.hidden = !ctx.isLive;
-    // Live streams have no meaningful seek: hide the seek row, show LIVE.
-    els.seekRow.style.display = ctx.isLive ? 'none' : '';
+    // Live streams have no meaningful seek, but the seek row STAYS
+    // visible (P-03): the time label reads LIVE and the track is
+    // display-only — hiding the whole row hid the clock too (D-09).
     els.error.classList.add('hidden');
     els.spinner.classList.add('on');
     P._setStage('Resolving…');
@@ -321,10 +345,11 @@
     P.closeMenu();
     els.root.hidden = true;
     clearTimeout(P._idle);
-    els.root.classList.remove('idle', 'clean');
+    els.root.classList.remove('idle');
     P.mini = false;
     els.root.classList.remove('mini');
     els.miniBar.hidden = true;
+    P._syncPlayerTitlebar(); // full app bar returns
     if (P.onClose) P.onClose();
   };
 
@@ -983,11 +1008,12 @@
       P.pendingSeek = null;
     }
     if (P.scrubbing) return;
+    // One label, AniStation paintTime: `current / duration`; live has
+    // no duration, so the label reads LIVE (the seek row stays visible
+    // for live — P-03).
     const live = !isFinite(v.duration);
-    els.cur.textContent = live ? 'LIVE' : fmt(v.currentTime);
-    els.dur.textContent = live ? '' : fmt(v.duration);
+    els.time.textContent = live ? 'LIVE' : fmt(v.currentTime) + ' / ' + fmt(v.duration);
     const ratio = v.duration ? v.currentTime / v.duration : 0;
-    els.seek.value = Math.round(ratio * 1000);
     els.fill.style.width = (ratio * 100) + '%';
     els.thumb.style.left = (ratio * 100) + '%';
   };
@@ -999,8 +1025,11 @@
     els.buffer.style.width = Math.min(100, end * 100) + '%';
   };
 
-  P._seekValue = function () {
-    return (Number(els.seek.value) / 1000) * (els.video.duration || 0);
+  // Seek position (0..1) from a pointer event on the track
+  // (AniStation seekRatio): the track's own box, clamped.
+  P._seekRatio = function (e) {
+    const r = els.track.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
   };
 
   P._beginScrub = function () {
@@ -1008,32 +1037,6 @@
     P.pendingSeek = null;
     clearTimeout(P._seekGuard);
     els.track.classList.add('drag');
-  };
-
-  P._scrubTo = function (t) {
-    if (!els.video.duration) return;
-    const ratio = Math.max(0, Math.min(1, t / els.video.duration));
-    els.fill.style.width = (ratio * 100) + '%';
-    els.thumb.style.left = (ratio * 100) + '%';
-    els.cur.textContent = fmt(t);
-    els.tip.textContent = fmt(t);
-    els.tip.style.left = (ratio * 100) + '%';
-    els.tip.classList.add('on');
-  };
-
-  P._endScrub = function () {
-    if (!P.scrubbing) return;
-    P.scrubbing = false;
-    els.track.classList.remove('drag');
-    els.tip.classList.remove('on');
-    if (!els.video.duration) return;
-    const t = P._seekValue();
-    P.pendingSeek = t;
-    P._scrubTo(t);
-    els.video.currentTime = Math.max(0, Math.min(els.video.duration, t));
-    // If the stream never reports the new position, stop holding the bar.
-    clearTimeout(P._seekGuard);
-    P._seekGuard = setTimeout(() => { P.pendingSeek = null; P._paintTime(); }, 5000);
   };
 
   P.nudge = function (delta) {
@@ -1054,16 +1057,10 @@
 
   // VLC-style speed (AniStation v0.4.5): + / = steps 0.25x, - steps down
   // 0.25x, [ / ] fine-step 0.1x, all clamped to 0.25x–4x. Every change
-  // shows a big centred speed toast ("1.5x", "(fastest)"/"(slowest)" at
-  // the limits). Unlike AniStation the rate PERSISTS across streams here
-  // — Krira's speed is a user setting (savePrefs), not a per-episode one.
-  P._bigToast = function (text, ms) {
-    els.bigToast.textContent = text;
-    els.bigToast.hidden = false;
-    clearTimeout(P._bigToastTimer);
-    P._bigToastTimer = setTimeout(() => { els.bigToast.hidden = true; }, ms || 1400);
-  };
-
+  // shows a big speed toast on the ONE shared toast element ("1.5x",
+  // "(fastest)"/"(slowest)" at the limits). Unlike AniStation the rate
+  // PERSISTS across streams here — Krira's speed is a user setting
+  // (savePrefs), not a per-episode one.
   P._setSpeed = function (s) {
     const want = Math.round(s * 100) / 100;
     const next = Math.max(SPEED_MIN, Math.min(SPEED_MAX, want));
@@ -1071,7 +1068,7 @@
     P.speed = next;
     savePrefs({ speed: next });
     if (P.menuOpen) P._renderMenu();
-    P._bigToast(next + '×' + (next !== want ? (next >= SPEED_MAX ? ' (fastest)' : ' (slowest)') : ''));
+    P._speedToast(next, next !== want ? (next >= SPEED_MAX ? 'fastest' : 'slowest') : null);
   };
 
   P._changeSpeed = function (d) { P._setSpeed(P.speed + d); };
@@ -1114,10 +1111,13 @@
 
   /* ------------------------------ mini player ------------------------------ */
 
-  // Mini player (AniStation "Pop"): the player shrinks to a floating
-  // corner box over the list while the stream keeps playing. The normal
-  // chrome is replaced by a small restore/close strip that never hides.
-  // Entering fullscreen exits mini mode; closing the player clears it.
+  // Mini player (AniStation "Pop", P-07 minimum port): the player
+  // shrinks to a floating corner box over the list while the stream
+  // keeps playing — and the chrome STAYS usable (top + bottom bars
+  // render over the mini box; only the sheet/popover hide). The
+  // restore/close strip never hides. Entering fullscreen exits mini
+  // mode; closing the player clears it. Mini restores the full app
+  // title bar (player-mode off) so the list is browsable.
   P._enterMini = function () {
     if (document.fullscreenElement) P._toggleFullscreen();
     P.mini = true;
@@ -1125,6 +1125,7 @@
     els.miniTitle.textContent = (P.ctx && P.ctx.title) || '';
     els.miniBar.hidden = false;
     P.closeMenu();
+    P._syncPlayerTitlebar();
     P._wake(true);
   };
 
@@ -1132,6 +1133,7 @@
     P.mini = false;
     els.root.classList.remove('mini');
     els.miniBar.hidden = true;
+    P._syncPlayerTitlebar();
     P._wake();
   };
 
@@ -1140,18 +1142,15 @@
   // The window can be maximised outside the player's own button, so the
   // title-bar rule is re-read from the window whenever the state may have
   // changed — on open, on fullscreen changes, and on window resizes.
-  // The maximise glyph flips with the live state (single square when
-  // windowed, overlapping squares when maximised), like the main bar.
-  // Also feeds syncTopBars (maximised + idle hides the title bar).
+  // The maximise glyph itself lives on the app bar and is app.js's
+  // syncTbWinMax; this only feeds syncTopBars (maximised + idle hides
+  // the title bar).
   P._syncMaximized = function () {
     const w = tauriWindow();
     if (!w || !w.isMaximized) { P._winMax = false; P._syncTopBars(); return; }
     w.isMaximized()
       .then((m) => {
         P._winMax = !!m;
-        els.root.classList.toggle('win-max', !!m);
-        els.winMax.innerHTML = m ? SVG.winRestore : SVG.winMax;
-        els.winMax.classList.toggle('maximized', !!m);
         P._syncTopBars();
       })
       .catch(() => { P._winMax = false; P._syncTopBars(); });
@@ -1176,10 +1175,10 @@
       P._leavingFullscreen = false;
       return;
     }
-    // Left fullscreen without the fullscreen button (Esc or the system):
-    // the first Escape only exits fullscreen, so say so.
-    if (P._wasFullscreen) P._toast('Press Esc again to go back');
-    P._wasFullscreen = false;
+    // Left fullscreen without the fullscreen button (Esc or the system).
+    // No "Press Esc again" hint here (AniStation deliberately removed
+    // it): the exit event cannot tell an F-exit from an Esc-exit in
+    // this WebKitGTK, so the hint fired wrongly after every F-exit.
   };
 
   /* ------------------------------ settings sheet ------------------------------
@@ -1335,7 +1334,7 @@
   P._setRow = function (icon, label, value, kind) {
     return '<button type="button" class="p-set-row" data-pop="' + kind + '" aria-haspopup="true" aria-expanded="false">'
       + '<span class="row-ico">' + icon + '</span><span class="lbl">' + escHtml(label) + '</span>'
-      + '<span class="row-val">' + escHtml(value) + '</span><span class="row-chev">' + SVG.chevronDown + '</span></button>';
+      + '<span class="row-val">' + escHtml(value) + '</span><span class="row-chev">' + SVG.chevronRight + '</span></button>';
   };
 
   // Every entry maps to a real handler in the keydown listener (or a
@@ -1434,12 +1433,7 @@
   function wire() {
     const v = els.video;
     els.back.innerHTML = SVG.chevronLeft;
-    els.winMin.innerHTML = SVG.winMin;
-    els.winMax.innerHTML = SVG.winMax;
-    els.winClose.innerHTML = SVG.close;
     els.playBtn.innerHTML = SVG.play;
-    els.back10.innerHTML = SVG.back10;
-    els.fwd10.innerHTML = SVG.fwd10;
     els.muteBtn.innerHTML = SVG.volume;
     els.settingsBtn.innerHTML = SVG.gear;
     els.pipTopBtn.innerHTML = SVG.pip;
@@ -1451,54 +1445,10 @@
     els.miniRestore.innerHTML = SVG.fullscreen;
     els.miniClose.innerHTML = SVG.close;
 
-    // Window controls: hidden entirely when the Tauri window API is absent.
-    if (!tauriWindow()) {
-      els.winControls.style.display = 'none';
-    } else {
-      els.winMin.onclick = () => { const w = tauriWindow(); if (w && w.minimize) w.minimize().catch(() => {}); };
-      // Maximise in player mode routes to fullscreen (AniStation app.js
-      // pattern): in the player the maximise button is a fullscreen
-      // entry, like F and the title-bar double-click. Outside the
-      // player the main bar's plain toggleMaximize still applies.
-      // The button is hidden while fullscreen (no title bar), so this
-      // path only ever ENTERS fullscreen; exiting is F / Esc / the
-      // on-screen fullscreen button.
-      els.winMax.onclick = () => P._toggleFullscreen();
-      els.winClose.onclick = () => { const w = tauriWindow(); if (w && w.close) w.close().catch(() => {}); };
-    }
-
-    // Frameless drag (v0.2.0): the window is frameless, so the player
-    // bar is the drag handle. JS-only, same pattern as the main topbar
-    // (AniStation lesson): drag starts on pointer MOVE >4px, never on
-    // pointerdown, so the back chevron and window buttons keep their
-    // clicks; interactive children are excluded.
-    const pTop = els.root.querySelector('.player-top');
-    if (pTop) {
-      let pPress = null, pDragging = false;
-      pTop.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
-        if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
-        pPress = { x: e.clientX, y: e.clientY };
-        pDragging = false;
-      });
-      window.addEventListener('pointermove', async (e) => {
-        if (!pPress || pDragging) return;
-        if (Math.hypot(e.clientX - pPress.x, e.clientY - pPress.y) < 4) return;
-        pDragging = true;
-        pPress = null;
-        try { const w = tauriWindow(); if (w && w.startDragging) await w.startDragging(); } catch { /* no window api */ }
-        pDragging = false;
-      });
-      const clearPPress = () => { pPress = null; };
-      window.addEventListener('pointerup', clearPPress);
-      window.addEventListener('pointercancel', clearPPress);
-      pTop.addEventListener('dblclick', (e) => {
-        if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
-        // Title-bar double-click in the player = fullscreen (AniStation),
-        // not maximise — same entry as F and the maximise button.
-        P._toggleFullscreen();
-      });
-    }
+    // Window controls live on the app #topbar above the player now
+    // (P-01) — app.js owns them, including the maximise → fullscreen
+    // routing while the player is open. The in-player top bar holds
+    // no window controls and is not a drag handle (the app bar is).
 
     // The way out must answer on the FIRST press, not the first click.
     // A click can be swallowed while the chrome is waking or the stream is
@@ -1509,8 +1459,6 @@
     els.back.onclick = () => P.close();
 
     els.playBtn.onclick = () => P._toggle();
-    els.back10.onclick = () => P.nudge(-10);
-    els.fwd10.onclick = () => P.nudge(10);
     els.fullBtn.onclick = () => P._toggleFullscreen();
     els.aspectBtn.onclick = () => P._cycleAspect();
     // Picture-in-picture (AniStation): the real PiP window, toggled.
@@ -1641,32 +1589,53 @@
       P._volumeBy(dy < 0 ? 0.05 : -0.05);
     }, { passive: false });
 
-    // Right-click on the picture toggles the clean player: every control
-    // hides, and a second right-click brings it all back. The browser
-    // context menu never appears in the player. Separate from idle:
-    // moving the mouse does not wake clean mode; turning clean off hands
-    // the picture back to the normal idle rules, chrome up.
-    v.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      if (P.menuOpen) P.closeMenu();
-      const clean = els.root.classList.toggle('clean');
-      if (!clean) P._wake(true);
-    });
+    // (No right-click clean mode any more — AniStation has none, and
+    // it contradicted "mouse move → show all". Right-click does
+    // nothing in the player now; the browser menu stays suppressed
+    // only where the video handlers need it — nowhere.)
 
     els.track.addEventListener('mousemove', (e) => {
       if (P.scrubbing || !isFinite(v.duration)) return;
-      const r = els.track.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      const ratio = P._seekRatio(e);
       els.tip.textContent = fmt(ratio * (v.duration || 0));
       els.tip.style.left = (ratio * 100) + '%';
       els.tip.classList.add('on');
     });
     els.track.addEventListener('mouseleave', () => { if (!P.scrubbing) els.tip.classList.remove('on'); });
-    els.seek.addEventListener('pointerdown', () => P._beginScrub());
-    els.seek.addEventListener('input', () => P._scrubTo(P._seekValue()));
-    els.seek.addEventListener('change', () => P._endScrub());
-    els.seek.addEventListener('pointerup', () => P._endScrub());
-    els.seek.addEventListener('pointercancel', () => P._endScrub());
+    // Seek (AniStation track-pointer pattern): pointerdown on the
+    // track → document pointermove / pointerup, pendingSeek + 5 s
+    // seekGuard. Live has no duration, so the track is display-only
+    // there — pointerdown on it does nothing.
+    els.track.addEventListener('pointerdown', (e) => {
+      if (!isFinite(v.duration)) return;
+      P._beginScrub();
+      const ratio = P._seekRatio(e);
+      els.fill.style.width = (ratio * 100) + '%';
+      els.thumb.style.left = (ratio * 100) + '%';
+      els.time.textContent = fmt(ratio * (v.duration || 0)) + ' / ' + fmt(v.duration);
+      const move = (ev) => {
+        const rr = P._seekRatio(ev);
+        els.fill.style.width = (rr * 100) + '%';
+        els.thumb.style.left = (rr * 100) + '%';
+        els.tip.textContent = fmt(rr * (v.duration || 0));
+        els.tip.style.left = (rr * 100) + '%';
+      };
+      const up = (ev) => {
+        document.removeEventListener('pointermove', move);
+        document.removeEventListener('pointerup', up);
+        P.scrubbing = false;
+        els.track.classList.remove('drag');
+        els.tip.classList.remove('on');
+        if (!v.duration) return;
+        const t = P._seekRatio(ev) * v.duration;
+        P.pendingSeek = t;
+        v.currentTime = Math.max(0, Math.min(v.duration, t));
+        clearTimeout(P._seekGuard);
+        P._seekGuard = setTimeout(() => { P.pendingSeek = null; P._paintTime(); }, 5000);
+      };
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', up);
+    });
     v.addEventListener('seeked', () => {
       if (P.pendingSeek != null) { clearTimeout(P._seekGuard); P.pendingSeek = null; P._paintTime(); }
     });
@@ -1675,7 +1644,7 @@
     // keeps it up — hiding the bar out from under the button being aimed at
     // is the one case where going quiet is worse than clutter.
     els.root.addEventListener('mousemove', (e) => {
-      P._overChrome = !!(e.target.closest && e.target.closest('.player-top, .player-bottom, #pSheet, #pSheetPop'));
+      P._overChrome = !!(e.target.closest && e.target.closest('.p-top, .p-bottom, #pSheet, #pSheetPop'));
       P._wake();
     });
     // Any control click keeps the chrome up. The picture is not a control

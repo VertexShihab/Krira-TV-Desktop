@@ -13,13 +13,21 @@
 </head>
 <body>
 <div id="app">
-  <!-- Sidebar (v0.3.0: A3 Paper Play rail structure in A2 Skyline
-       colours — replaces the v0.2.0 top nav row). Nav sections, then a
-       MATCHES section whose Live / Upcoming / Ended rows act as the
-       home filter and carry live feed-count badges. The topbar above
-       the content keeps brand, search, theme switch and window
-       controls; the sidebar is not a window-drag region. -->
+  <!-- Sidebar (v0.3.1: A3 Paper Play rail structure in A2 Skyline
+       colours — replaces the v0.2.0 top nav row). Brand at the very
+       top (v0.3.1), nav sections, then a MATCHES section whose Live /
+       Upcoming / Ended rows act as the home filter and carry live
+       feed-count badges, Settings + version pinned at the bottom. The
+       topbar above the content keeps brand, refresh, search, theme
+       switch and window controls; the sidebar is not a window-drag
+       region. -->
   <aside id="sidebar" aria-label="Navigation">
+    <!-- Sidebar brand (v0.3.1): logo + name at the VERY TOP of the rail,
+         so the app is identified in the sidebar as well as the bar. -->
+    <div class="side-brand">
+      <span class="brand-mark" aria-hidden="true"><img class="brand-logo" src="assets/logo.svg" width="22" height="22" alt="" draggable="false"></span>
+      <span class="brand-name">Krira TV</span>
+    </div>
     <nav class="side-nav" aria-label="Sections">
       <button class="side-item active" data-tab="home" type="button">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>
@@ -36,10 +44,6 @@
       <button class="side-item" data-tab="scores" type="button">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
         <span>Scores</span>
-      </button>
-      <button class="side-item" data-tab="settings" type="button">
-        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg>
-        <span>Settings</span>
       </button>
       <button class="side-item" id="btnFavFilter" type="button" title="Show favourites only" aria-pressed="false">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 14.9 8.6l5.6.8-4 4 .9 5.6L12 16.2 6.6 19l.9-5.6-4-4 5.6-.8Z"/></svg>
@@ -59,18 +63,21 @@
       </button>
     </div>
     <div class="side-foot">
-      <button id="btnRefresh" class="side-refresh" type="button" title="Re-fetch all feeds" aria-label="Refresh">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.4 8.1 16.4 1.3 21.2 1.3 19.63 4.64A10.6 10.6 0 0 1 17.3 21.18"/><path d="M7.6 15.9 7.6 22.7 2.8 22.7 4.37 19.36A10.6 10.6 0 0 1 6.7 2.82"/></svg>
-        <span>Refresh</span>
+      <!-- Settings takes Refresh's old place at the bottom of the
+           sidebar (v0.3.1); it keeps .side-item + data-tab so the tab
+           wiring in app.js picks it up unchanged. -->
+      <button class="side-item" data-tab="settings" type="button">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg>
+        <span>Settings</span>
       </button>
-      <span class="side-ver">Krira TV · <span id="sideVersion">0.3.0</span></span>
+      <span class="side-ver">Krira TV · <span id="sideVersion">0.3.1</span></span>
     </div>
   </aside>
   <div class="app-main">
-  <!-- Slim title bar (v0.2.0 restructure): ONLY logo, name, search
-       icon, theme switch, min/max/close. Tabs, Favourites and Refresh
-       live in the sidebar now; the search field expands from the
-       search icon (animated, clip-path — no layout animation). -->
+  <!-- Slim title bar (v0.2.0 restructure): ONLY logo, name, refresh,
+       search icon, theme switch, min/max/close. Tabs and Favourites
+       live in the sidebar; the search field expands from the search
+       icon (animated, clip-path — no layout animation). -->
   <header id="topbar">
     <div class="brand">
       <!-- Logo slot: Round 3 Option E (Corner Flag) — swap this one <img> when the mark changes. -->
@@ -79,6 +86,12 @@
       <span class="brand-ver" id="appVersion"></span>
     </div>
     <div class="tb-right">
+      <!-- Refresh moved out of the sidebar (v0.3.1) — it lives in the
+           top bar next to the search icon now. Same id, so app.js
+           wiring (els.refresh) is unchanged. -->
+      <button id="btnRefresh" class="icon-btn" type="button" title="Refresh feeds" aria-label="Refresh feeds">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.4 8.1 16.4 1.3 21.2 1.3 19.63 4.64A10.6 10.6 0 0 1 17.3 21.18"/><path d="M7.6 15.9 7.6 22.7 2.8 22.7 4.37 19.36A10.6 10.6 0 0 1 6.7 2.82"/></svg>
+      </button>
       <!-- The pill is absolutely positioned inside .search-box, opening
            leftwards from the toggle — the toggle stays visible and
            clickable while the pill is open, so clicking it again
@@ -120,7 +133,6 @@
       <div id="feedBanner" class="feed-banner hidden"></div>
       <div id="homeLoading" class="skel-list" aria-label="Loading matches"></div>
       <div id="homeError" class="error hidden"></div>
-      <div id="heroSlot"></div>
       <div id="eventList" class="event-list"></div>
       <p id="homeEmpty" class="muted empty hidden">No matches here — try another status, sport or search.</p>
     </section>
@@ -185,7 +197,7 @@
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.3.0</span></p>
+          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.3.1</span></p>
           <p class="muted">Desktop port of the Krira TV Android app. Live events, channels, highlights and scores, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
@@ -198,40 +210,33 @@
   </div>
 </div>
 
-<!-- PLAYER (AniFam behaviour ported: see player.js) -->
+<!-- PLAYER (AniStation v0.5.2 chrome, v0.3.1 port: transparent top +
+     bottom bars over the video, app title bar above — see player.js).
+     No native title tooltips anywhere in the player (they render as
+     solid black boxes in WebKitGTK); buttons keep aria-labels only. -->
 <div id="player-root" hidden>
   <div class="player-shell">
     <video id="video" playsinline></video>
 
-    <div class="player-top">
-      <div class="p-tb-brand" aria-hidden="true">
-        <!-- Logo slot: Round 3 Option E (Corner Flag) — swap this one <img> when the mark changes. -->
-        <img class="brand-logo" src="assets/logo.svg" width="18" height="18" alt="" draggable="false">
-        <span class="p-tb-word">Krira TV</span>
+    <!-- In-player top bar (AniStation .p-top): back chevron, stacked
+         title + sub, Mini, PiP, settings gear. NO brand, NO window
+         controls (they live on the app #topbar above, P-01), NO CC
+         button anywhere — sports streams carry no subtitles. The
+         LIVE badge sits next to the title, not in the sub line. -->
+    <div class="p-chrome p-top">
+      <button id="p-back" class="p-btn" type="button" aria-label="Back"></button>
+      <div class="p-title-block">
+        <div class="p-title-row"><div class="p-title" id="p-title"></div><span id="p-live" class="live-badge" hidden>LIVE</span></div>
+        <div class="p-sub" id="p-sub"></div>
       </div>
-      <button id="p-back" class="p-back" type="button" title="Back (Esc)" aria-label="Back"></button>
-      <div class="player-title">
-        <strong id="p-title"></strong><span id="p-sub"></span>
-      </div>
-      <span id="p-live" class="live-badge" hidden>LIVE</span>
-      <span class="grow"></span>
-      <!-- Top-right player controls (AniStation v0.5.2 port): PiP,
-           settings gear, then the window controls (min/max/close).
-           No CC button anywhere in the player — sports streams carry
-           no subtitles. -->
-      <button id="p-pip-top" class="pbtn" type="button" title="Picture in picture" aria-label="Picture in picture"></button>
-      <button id="p-settings-top" class="pbtn" type="button" title="Playback settings" aria-label="Playback settings"></button>
-      <div class="win-controls" id="winControls" role="group" aria-label="Window controls">
-        <button id="p-win-min" class="win-btn" type="button" title="Minimise" aria-label="Minimise"></button>
-        <button id="p-win-max" class="win-btn" type="button" title="Maximise" aria-label="Maximise"></button>
-        <button id="p-win-close" class="win-btn close" type="button" title="Close" aria-label="Close"></button>
-      </div>
+      <button id="p-mini" class="p-btn" type="button" aria-label="Mini player"></button>
+      <button id="p-pip-top" class="p-btn" type="button" aria-label="Picture in picture"></button>
+      <button id="p-settings-top" class="p-btn" type="button" aria-label="Playback settings"></button>
     </div>
 
     <div class="player-spinner" id="p-spinner"></div>
     <div class="player-stage" id="p-stage" hidden></div>
     <div class="p-toast" id="p-toast"></div>
-    <div class="p-bigtoast" id="p-bigtoast" hidden></div>
     <div class="p-flash left" id="p-flash-l"></div>
     <div class="p-flash right" id="p-flash-r"></div>
 
@@ -245,41 +250,35 @@
       </div>
     </div>
 
-    <div class="player-bottom">
-      <div class="seek-row" id="seekRow">
-        <span id="p-cur" class="ptime">0:00</span>
-        <div class="seek-track" id="p-track">
-          <div class="seek-buffer" id="p-buffer"></div>
-          <div class="seek-fill" id="p-fill"></div>
-          <div class="seek-thumb" id="p-thumb"></div>
-          <input id="p-seek" type="range" min="0" max="1000" value="0" aria-label="Seek">
-          <div class="seek-tip" id="p-tip">0:00</div>
-        </div>
-        <span id="p-dur" class="ptime">0:00</span>
+    <!-- Bottom bar (AniStation .p-bottom): seek row FIRST — one
+         current / duration label + full-width track (kept VISIBLE
+         for live matches with a LIVE label; the track is just not
+         seekable there) — then the controls row in AniStation order:
+         play, mute, always-visible volume slider, spacer, PiP,
+         aspect pill (fullscreen only), fullscreen. No ±10s buttons
+         (seek is double-click sides / arrow keys), no glass pill. -->
+    <div class="p-chrome p-bottom">
+      <div class="p-seek-row" id="seekRow">
+        <span class="p-time" id="p-time">LIVE</span>
+        <div class="p-seek" id="p-track"><div class="track"><div class="buf" id="p-buffer"></div><div class="fill" id="p-fill"></div><div class="thumb" id="p-thumb"></div></div><div class="tip" id="p-tip"></div></div>
       </div>
-      <div class="controls">
-        <button id="p-play" class="pbtn" type="button" title="Play / pause (Space)"></button>
-        <button id="p-back10" class="pbtn" type="button" title="Back 10 seconds (Left arrow)"></button>
-        <button id="p-fwd10" class="pbtn" type="button" title="Forward 10 seconds (Right arrow)"></button>
-        <span class="grow"></span>
-        <div class="vol-wrap">
-          <button id="p-mute" class="pbtn" type="button" title="Mute (M)"></button>
-          <input id="p-vol" type="range" min="0" max="100" value="100" class="vol" aria-label="Volume">
-        </div>
-        <span class="ctrl-div"></span>
-        <button id="p-pip" class="pbtn" type="button" title="Picture in picture"></button>
-        <button id="p-mini" class="pbtn" type="button" title="Mini player"></button>
+      <div class="p-controls">
+        <button id="p-play" class="p-btn" type="button" aria-label="Play or pause"></button>
+        <button id="p-mute" class="p-btn" type="button" aria-label="Mute"></button>
+        <input id="p-vol" class="p-vol" type="range" min="0" max="100" value="100" aria-label="Volume">
+        <span class="spacer"></span>
+        <button id="p-pip" class="p-btn" type="button" aria-label="Picture in picture"></button>
         <!-- Aspect ratio pill (AniStation): text label, fullscreen only,
              hidden windowed by applyAspect(). -->
-        <button id="p-aspect" class="pbtn p-aspect hidden" type="button" title="Aspect ratio (A)" aria-label="Aspect ratio">16:10</button>
-        <button id="p-full" class="pbtn" type="button" title="Fullscreen (F)"></button>
+        <button id="p-aspect" class="p-btn p-aspect hidden" type="button" aria-label="Aspect ratio">16:10</button>
+        <button id="p-full" class="p-btn" type="button" aria-label="Fullscreen"></button>
       </div>
     </div>
 
     <div id="p-mini-bar" class="p-mini-bar" hidden>
       <span id="p-mini-title" class="p-mini-title"></span>
-      <button id="p-mini-restore" class="pbtn" type="button" title="Restore player" aria-label="Restore player"></button>
-      <button id="p-mini-close" class="pbtn" type="button" title="Close player" aria-label="Close player"></button>
+      <button id="p-mini-restore" class="p-btn" type="button" aria-label="Restore player"></button>
+      <button id="p-mini-close" class="p-btn" type="button" aria-label="Close player"></button>
     </div>
 
     <!-- Settings sheet (AniStation v0.5.2 port): top-right Liquid Glass

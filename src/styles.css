@@ -1,17 +1,21 @@
 /* Krira TV Desktop — dark sports theme.
    Slim glass title bar (logo, search icon, theme switch, min/max/close)
    + left sidebar rail (sections, MATCHES filter with count badges),
-   A2 Skyline light theme (sky-blue accent) / v0.2.0 dark theme,
+   A2 Skyline light theme (sky-blue accent) / dark theme sharing the
+   SAME sky-blue accent (v0.3.1: the blaze-orange accent is gone from
+   dark — both themes use #0E7CC7; LIVE badges stay red),
    mini-card match rows, LIVE pulse, skeleton shimmer, tab
-   transitions. Player chrome rules ported from AniFam (slim title bar,
-   idle / clean / win-max / fullscreen states). System font stack only.
+   transitions. Player chrome rules ported from AniStation v0.5.2
+   (transparent top/bottom bars, idle / win-max / fullscreen states).
+   System font stack only.
    No emoji. Glass lives only on the floating functional layer (title
-   bar, player bars, sheets) — content surfaces are opaque. */
+   bar, settings sheet) — content surfaces are opaque, and the player
+   bars themselves are fully transparent with drop-shadow glyphs. */
 
 :root {
-  --accent: #ff5c29;
-  --accent-soft: #ff8a66;
-  --accent-dim: rgba(255, 92, 41, 0.14);
+  --accent: #0e7cc7;
+  --accent-soft: #5aa9e0;
+  --accent-dim: rgba(14, 124, 199, 0.14);
   --live: #e5484d;
   --green: #2fd47a;
   --bg: #0a0e1a;
@@ -30,9 +34,11 @@
 }
 /* Light theme (set data-theme="light" on <html>): A2 Skyline —
    sky-wash background, white cards, sky-blue accent, dark sky-blue
-   for the hero score. Icons use currentColor, so every glyph follows
+   for accent text on white. Icons use currentColor, so every glyph follows
    --text — dark on light, light on dark — with no per-icon overrides.
-   Dark theme keeps the v0.2.0 look (orange accent, navy surfaces). */
+   Dark theme shares the same sky-blue accent (v0.3.1) on navy
+   surfaces; --accent-soft is a lighter sky blue there so small
+   accent text still reads on dark. */
 :root[data-theme="light"] {
   --accent: #0e7cc7;
   --accent-soft: #0b5e96;
@@ -76,8 +82,8 @@ input, select { font-family: inherit; }
    Functional layer only (liquid-glass.md › The two layers): the bar is
    translucent glass over scrolling content — regular variant, 24px blur
    + saturate, hairline bottom edge, no solid fill. Light theme uses a
-   white glass fill. The bar holds ONLY brand, search icon, theme
-   switch and the window controls. */
+   white glass fill. The bar holds ONLY brand, refresh, search icon,
+   theme switch and the window controls. */
 #topbar {
   display: flex; align-items: center; gap: 18px;
   padding: 0 20px; height: 60px;
@@ -163,13 +169,15 @@ input, select { font-family: inherit; }
 #topbar .win-controls { margin-left: 2px; padding-left: 12px; border-left: 1px solid var(--border-soft); flex: none; }
 
 /* --- sidebar (v0.3.0: A3 Paper Play rail structure, A2 Skyline
-   colours) ------------------------------------------------------------
-   232px left rail, full height, sticky. Nav sections on top, the
-   MATCHES filter section below, Refresh + version pinned at the
-   bottom. The active nav item takes the accent (sky blue in light,
-   orange in dark); the active MATCHES row takes a tinted surface with
-   an accent count badge. The rail is a touch darker than the content
-   wash in light, a touch lighter than the background in dark. */
+   colours; v0.3.1: brand at the very top, Settings pinned at the
+   bottom, Refresh moved to the top bar) ------------------------------
+   232px left rail, full height, sticky. Brand on top, nav sections
+   below, the MATCHES filter section under that, Settings + version
+   pinned at the bottom. The active nav item takes the accent (sky
+   blue in both themes); the active MATCHES row takes a tinted surface
+   with an accent count badge. The rail is a touch darker than the
+   content wash in light, a touch lighter than the background in
+   dark. */
 #app { display: flex; align-items: stretch; }
 #sidebar {
   width: 232px; flex: none;
@@ -181,6 +189,9 @@ input, select { font-family: inherit; }
   z-index: 20;
 }
 :root[data-theme="light"] #sidebar { background: #e9f2f9; }
+/* Sidebar brand (v0.3.1): logo + name at the VERY TOP of the rail,
+   same mark and wordmark as the title bar. */
+.side-brand { display: flex; align-items: center; gap: 9px; padding: 2px 12px 16px; flex: none; }
 .app-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .side-nav { display: flex; flex-direction: column; gap: 2px; }
 .side-item {
@@ -220,14 +231,9 @@ input, select { font-family: inherit; }
 }
 .side-match.active .side-count { background: var(--accent); color: #fff; }
 .side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; padding: 0 4px; }
-.side-refresh {
-  display: inline-flex; align-items: center; gap: 8px;
-  height: 36px; padding: 0 12px; border-radius: 10px;
-  border: 1px solid var(--border); background: var(--surface);
-  color: var(--text); font-size: 13.5px; font-weight: 600;
-  transition: border-color var(--fast) var(--ease);
-}
-.side-refresh:hover { border-color: var(--accent); }
+/* Settings lives in the foot (v0.3.1) but is a nav item, so it keeps
+   the .side-item look and the tab wiring. */
+.side-foot .side-item { width: 100%; }
 .side-ver { color: var(--muted); font-size: 12px; font-weight: 600; padding: 0 8px; }
 
 /* --- layout / views --- */
@@ -274,97 +280,14 @@ input, select { font-family: inherit; }
   50% { box-shadow: 0 0 0 5px rgba(229, 72, 77, 0); }
 }
 
-/* --- hero scoreboard card (v0.3.0: A2 Skyline) -------------------------
-   Big card, team-colour bands on the left edge, a 72px score, LIVE +
-   "Featured · League · Round" eyebrow, meta line (clock • kickoff •
-   streams) and the Play fastest button. Light theme: white card, ink
-   text, sky-blue score. Dark theme keeps the v0.2.0 navy card. */
-.hero-card {
-  background: linear-gradient(180deg, #16203a, #111a2e);
-  border: 1px solid var(--border); border-radius: 18px;
-  padding: 18px 24px 18px 30px; margin-bottom: 22px; cursor: pointer; position: relative; overflow: hidden;
-  transition: border-color var(--fast) var(--ease);
-  /* The card background is always dark navy, so its tokens stay
-     dark-theme even under the light theme — otherwise the team names,
-     score and chips render dark-on-dark and are unreadable there. */
-  --text: #eef1f8;
-  --muted: #93a0bb;
-  --surface2: #1a2440;
-  --border: #26304d;
-  color: var(--text);
-  animation: heroIn var(--slow) var(--ease);
-}
-@keyframes heroIn { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
-:root[data-theme="light"] .hero-card {
-  background: #ffffff;
-  border-color: #dbe6f0;
-  --text: #0b1526;
-  --muted: #5b6b7f;
-  --surface2: #e8f1f8;
-  --border: #dbe6f0;
-  box-shadow: 0 1px 3px rgba(11, 21, 38, 0.06), 0 8px 24px rgba(11, 21, 38, 0.06);
-}
-.hero-card:hover { border-color: var(--accent); }
-.hero-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* Team-colour bands: two 5px vertical bands on the left edge, one per
-   team (colours come from the team names, see teamBandColor). */
-.hero-bands { position: absolute; left: 0; top: 0; bottom: 0; width: 10px; display: flex; }
-.hero-bands i { flex: 1; display: block; }
-.hero-top { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
-.hero-live {
-  display: inline-flex; align-items: center; gap: 6px;
-  background: var(--live); color: #fff; font-size: 11.5px; font-weight: 800;
-  padding: 4px 10px; border-radius: 999px; letter-spacing: 0.5px;
-}
-.hero-eyebrow {
-  font-size: 12.5px; font-weight: 700; letter-spacing: 1.1px;
-  text-transform: uppercase; color: var(--muted);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.hero-eyebrow .hero-league, .hero-eyebrow .hero-round { color: var(--text); }
-.hero-main { display: flex; align-items: center; gap: 24px; justify-content: center; padding: 6px 0 14px; }
-.hero-team-name { font-weight: 800; font-size: 21px; line-height: 1.25; flex: 1; min-width: 0; }
-.hero-team-name:first-child { text-align: right; }
-.hero-team-name:last-child { text-align: left; }
-.hero-team-name.hero-team-single { text-align: center; }
-.hero-score { display: flex; flex-direction: column; align-items: center; gap: 7px; flex: none; }
-.hero-nums {
-  font-family: "Bebas Neue", Oswald, "Arial Narrow", "Helvetica Neue", sans-serif;
-  font-size: 72px; line-height: 1; letter-spacing: 2px;
-  display: flex; gap: 14px; align-items: baseline; font-variant-numeric: tabular-nums;
-  color: var(--text);
-}
-:root[data-theme="light"] .hero-nums { color: #0b5e96; }
-.hero-nums b { font-weight: 400; }
-.hero-dash { color: var(--muted); font-size: 44px; }
-.hero-text-score { font-family: inherit; font-size: 22px; letter-spacing: 0; font-weight: 700; }
-.hero-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.hero-meta {
-  display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  color: var(--muted); font-size: 13.5px; font-weight: 600; min-width: 0;
-}
-.hero-sep { color: var(--muted); }
-.hero-clock {
-  display: inline-flex; align-items: center; gap: 6px;
-  color: var(--accent-soft); font-size: 13px; font-weight: 700;
-  background: var(--accent-dim); border: 1px solid rgba(255, 92, 41, 0.35);
-  padding: 4px 10px; border-radius: 999px; white-space: nowrap;
-}
-:root[data-theme="light"] .hero-clock { border-color: rgba(14, 124, 199, 0.35); }
-.hero-star { margin-left: auto; }
-.hero-cta {
-  display: inline-flex; align-items: center; gap: 8px;
-  background: var(--accent); color: #fff; border: none; border-radius: 999px;
-  padding: 11px 20px; font-size: 14.5px; font-weight: 800;
-  transition: filter var(--fast) var(--ease);
-}
-.hero-cta:hover { filter: brightness(1.1); }
-
-/* --- event list: mini-cards (v0.3.0, LIVE NOW rail) --------------------
+/* --- event list: mini-cards (v0.3.0, LIVE NOW rail; v0.3.1: 2-per-row
+   grid) ----------------------------------------------------------------
    Every match in every list is the same card: crest circles + two team
    names stacked on the left, a BIG score on the right, clock •
-   streams underneath. League groups are white cards (light) with a
-   hairline header; groups stagger in 80ms apart (A2 motion). */
+   streams underneath the score (right-aligned, like the LIVE NOW
+   rail). League groups are white cards (light) with a hairline
+   header; the grid sits inside each group and groups stagger in
+   80ms apart (A2 motion). */
 .event-list { display: flex; flex-direction: column; gap: 24px; }
 .tournament-group { animation: viewIn var(--slow) var(--ease); }
 .tournament-group:nth-child(2) { animation-delay: 80ms; }
@@ -383,9 +306,9 @@ input, select { font-family: inherit; }
   font-size: 13px; font-weight: 700;
 }
 .t-viewall:hover { color: var(--accent); }
-.event-rows { display: flex; flex-direction: column; gap: 8px; }
+.event-rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .event-row {
-  display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 30px; align-items: center; gap: 14px;
+  display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 26px; align-items: center; gap: 14px;
   background: var(--surface); border: 1px solid var(--border-soft);
   border-radius: var(--radius); padding: 12px 16px; text-align: left; color: var(--text);
   width: 100%;
@@ -401,10 +324,13 @@ input, select { font-family: inherit; }
   font-weight: 800; font-size: 13px; color: var(--accent-soft);
 }
 .team-name { font-weight: 700; font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Right block (v0.3.1, LIVE NOW rail): the BIG score with the
+   clock • streams meta right-aligned underneath it. */
+.mc-right { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 0; }
 .mc-meta {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   color: var(--muted); font-size: 12.5px; font-weight: 600;
-  margin-top: 4px;
+  justify-content: flex-end; text-align: right;
 }
 .mc-live { display: inline-flex; align-items: center; gap: 5px; color: var(--live); font-weight: 800; font-size: 11.5px; letter-spacing: 0.5px; }
 .mc-sep { color: var(--muted); }
@@ -529,9 +455,18 @@ input, select { font-family: inherit; }
 /* ==========================================================================
    PLAYER — chrome rules ported from AniFam (round 8–10)
    ========================================================================== */
+/* Player mode (AniStation v0.5.2, P-01): the player sits BELOW the
+   60px app title bar, which stays visible above it but trimmed —
+   search and theme switch hide, brand + refresh + window controls
+   stay. In true fullscreen, or maximised + idle, the app bar hides
+   too (player-top-hidden) and the player expands to top: 0. */
 #player-root {
-  position: fixed; inset: 0; z-index: 40; background: #000;
+  position: fixed; left: 0; right: 0; bottom: 0; top: 60px; z-index: 40; background: #000;
 }
+body.player-mode #topbar .search-box,
+body.player-mode #topbar #btnTheme { display: none; }
+body.player-mode.player-top-hidden #topbar { display: none; }
+body.player-mode.player-top-hidden #player-root { top: 0; }
 #player-root[hidden] { display: none !important; }
 .player-shell { position: relative; width: 100%; height: 100%; overflow: hidden; display: flex; align-items: center; justify-content: center; overscroll-behavior: none; }
 #video { width: 100%; height: 100%; background: #000; display: block; object-fit: contain; touch-action: none; }
@@ -547,46 +482,62 @@ input, select { font-family: inherit; }
 #player-root.fs[data-aspect="1:1"] #video { width: 100vh; height: 100%; }
 #player-root.fs[data-aspect="5:4"] #video { width: calc(100vh * 5 / 4); height: 100%; }
 
-/* Single 40px player title bar (v0.2.0): logo + "Krira TV" wordmark,
-   back chevron, match title inline, ONE set of min/max/close. There is
-   no second in-app bar — the old player-sub row was merged here. The
-   window is frameless (tauri.conf decorations:false), so this is the
-   only bar while the player is open; maximised/fullscreen hides it
-   instead (the bar hides entirely, per the existing rule). */
-.player-top {
-  position: absolute; top: 0; left: 0; right: 0; z-index: 3;
-  display: flex; align-items: center; gap: 8px;
-  height: 40px; padding: 0 8px 0 12px;
-  background: #0e1424; border-bottom: 1px solid var(--border-soft);
-  transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease), background var(--slow) var(--ease);
-  /* Same as the main bar: no selection / native drag on the title
-     text and logo, so the JS-only window drag always wins. */
-  user-select: none; -webkit-user-select: none;
-}
-.p-tb-brand { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; pointer-events: none; }
-.p-tb-word { font-weight: 800; letter-spacing: -0.25px; font-size: 14px; color: var(--text); }
-.player-top .p-back {
-  width: 28px; height: 28px; flex: 0 0 auto; border-radius: 6px; cursor: pointer;
-  display: grid; place-items: center; padding: 0;
-  color: var(--text); background: transparent; border: none;
-  transition: background var(--fast) var(--ease);
-}
-.player-top .p-back:hover { background: rgba(255, 255, 255, 0.12); }
-.player-top .p-back svg { margin-right: 2px; }
-.player-title {
-  min-width: 0; flex: 1; display: flex; align-items: baseline; gap: 6px;
-  transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.player-title strong {
-  font-size: 13.5px; font-weight: 700; letter-spacing: -0.2px; line-height: 1.25;
-  color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.player-title span {
-  color: rgba(255, 255, 255, 0.65); font-size: 12.5px; font-weight: 600; line-height: 1.25;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none;
-}
+/* --- chrome: fully transparent top + bottom bars (AniStation
+ * player.css, v0.3.1 P-02/P-03) — NO glass, NO black, NO blur: the
+ * video frame shows straight through. The glyphs/text carry their
+ * own drop-shadows so they stay readable over any frame, bright or
+ * dark. The settings sheet keeps its Liquid Glass treatment — it is
+ * a floating panel, not a bar. Player glyphs are hardcoded white in
+ * both themes (the v0.3.0 light-theme bug was var(--text) on a dark
+ * bar); the app title bar above keeps its own theme. --- */
+.p-chrome { transition: opacity .25s; z-index: 6;
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none; }
+.p-top { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px;
+  padding: 14px 22px; border-bottom: none;
+  user-select: none; -webkit-user-select: none; }
+.p-title-block { flex: 1; min-width: 0; margin-left: 2px; }
+.p-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.p-title { color: #fff; font-size: 17px; font-weight: 700; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;
+  text-shadow: 0 1px 4px rgba(0,0,0,.85), 0 0 12px rgba(0,0,0,.55); }
+.p-sub { color: rgba(255,255,255,.72); font-size: 12px; margin-top: 1px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-shadow: 0 1px 4px rgba(0,0,0,.85), 0 0 12px rgba(0,0,0,.55); }
 .live-badge { background: var(--live); color: #fff; font-size: 11.5px; font-weight: 800; padding: 3px 9px; border-radius: 999px; letter-spacing: 0.5px; flex: none; }
+
+/* --- buttons: SVG only, no disc behind them — the glyphs float
+ * directly over the video with their own drop-shadow. 44×44
+ * transparent, hover is light and transient only. --- */
+.p-btn { background: transparent; border: none; color: #fff; font-size: 20px; width: 44px; height: 44px;
+  border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  text-shadow: 0 1px 3px rgba(0,0,0,.85); flex: none; }
+.p-btn:hover { background: rgba(255,255,255,.22); }
+.p-btn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.p-btn svg { width: 20px; height: 20px; filter: drop-shadow(0 1px 3px rgba(0,0,0,.85)); }
+.p-btn.fs-on { background: rgba(255,255,255,.28); }
+.p-aspect { width: auto; padding: 0 12px; border-radius: 19px; font-size: 13px; font-weight: 700; }
+
+/* --- bottom bar: seek + controls (AniStation .p-bottom) --- */
+.p-bottom { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 22px 18px;
+  border-top: none; }
+.p-seek-row { display: flex; align-items: center; gap: 10px; }
+.p-time { color: #eee; font-size: 12px; white-space: nowrap;
+  text-shadow: 0 1px 3px rgba(0,0,0,.85), 0 0 10px rgba(0,0,0,.5); }
+.p-seek { flex: 1; position: relative; height: 18px; display: flex; align-items: center; cursor: pointer; }
+.p-seek .track { position: relative; width: 100%; height: 5px; background: rgba(255,255,255,.35); border-radius: 3px;
+  box-shadow: 0 1px 4px rgba(0,0,0,.6); }
+.p-seek .buf { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(255,255,255,.5); border-radius: 3px; width: 0; }
+.p-seek .fill { position: absolute; left: 0; top: 0; bottom: 0; background: #FF2D55; border-radius: 3px; width: 0; }
+.p-seek .thumb { position: absolute; top: 50%; width: 13px; height: 13px; background: #FF2D55;
+  border-radius: 50%; transform: translate(-50%, -50%); left: 0; }
+.p-seek .tip { position: absolute; bottom: 20px; transform: translateX(-50%); background: rgba(0,0,0,.85);
+  color: #fff; font-size: 11px; padding: 3px 8px; border-radius: 6px; opacity: 0; pointer-events: none; white-space: nowrap; }
+.p-seek .tip.on { opacity: 1; }
+.p-controls { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
+.p-controls .spacer { flex: 1; }
+.p-vol { width: 80px; accent-color: #fff; filter: drop-shadow(0 1px 3px rgba(0,0,0,.85)); flex: none; }
 .win-controls { display: flex; align-items: center; gap: 2px; }
 .win-btn {
   width: 32px; height: 28px; border: none; background: transparent; color: var(--text);
@@ -594,66 +545,43 @@ input, select { font-family: inherit; }
 }
 .win-btn:hover { background: rgba(255, 255, 255, 0.12); }
 .win-btn.close:hover { background: var(--live); color: #fff; }
-/* Top-bar PiP / gear buttons (v0.3.0): the .pbtn glass pill is too
-   tall for the 40px bar, so in the top bar the buttons are flat and
-   32px, like the back chevron beside them. */
-.player-top .pbtn { width: 32px; height: 32px; background: transparent; border: none; box-shadow: none; }
-.player-top .pbtn:hover { background: rgba(255, 255, 255, 0.12); }
-
-/* Idle (windowed): the title bar stays — window chrome must stay
-   reachable — it just drops its solid surface so it floats over the
-   picture. The title text fades; the back chevron is the way out and
-   stays. */
-#player-root.idle .player-top { background: transparent; border-bottom-color: transparent; }
-#player-root.idle .player-top .player-title { opacity: 0; transform: translateY(-8px); pointer-events: none; }
-
-/* Fullscreen title-bar rule (AniStation syncTopBars, v0.3.0): the bar
-   is GONE entirely when .top-hidden is set — true fullscreen hides it
-   immediately on entry, maximised + idle hides it via the same class
-   (JS re-derives it on wake / idle / fullscreenchange / maximise).
-   A windowed, non-maximised player never gets the class, so the bar
-   stays. Outside the player this never applies: the rule only matches
-   inside #player-root, so home / channels / other pages keep their
-   title bar when F is pressed or the window is maximised. */
-#player-root.top-hidden .player-top { display: none; }
-
-/* Fullscreen idle hides ALL chrome: the title bar is gone above; the
-   bottom bar fades out as well. Windowed idle keeps the rules above
-   (the bar stays, the back chevron stays). Mouse move or a click wakes
-   it again via the normal idle timer. */
-#player-root:fullscreen.idle .player-bottom {
-  opacity: 0; pointer-events: none;
-}
-
-/* Right-click clean player: every control hides at once and stays hidden
-   while the mouse moves — clean is its own switch, separate from idle, so
-   the idle timer cannot wake it; only a second right-click turns it off.
-   The cursor hides too, so the picture is truly clean. */
-#player-root.clean .player-top,
-#player-root.clean .player-bottom,
-#player-root.clean .p-sheet,
-#player-root.clean .p-sheet-backdrop,
-#player-root.clean .p-sheet-pop {
-  opacity: 0; pointer-events: none;
-}
-#player-root.clean { cursor: none; }
+/* Idle (AniStation player.css:33-39): idle hides the WHOLE in-player
+   chrome — top bar and bottom bar together, windowed and fullscreen
+   alike. The app #topbar above is governed separately by syncTopBars
+   (P-01): fullscreen hides it at once, maximised + idle hides it
+   with the chrome. Mouse move or a click wakes everything again. */
 #player-root.idle { cursor: none; }
+#player-root.idle .p-chrome { opacity: 0; pointer-events: none; }
+#player-root.idle .p-sheet, #player-root.idle .p-sheet-backdrop,
+#player-root.idle .p-sheet-pop { opacity: 0; pointer-events: none; }
 
 /* Mini player (AniStation "Pop"): the player shrinks to a floating
    corner box over the list while the stream keeps playing, so the user
-   can browse matches without stopping the match. The normal chrome is
-   replaced by a small restore/close strip that NEVER hides — it is the
-   only way back. Entering fullscreen exits mini mode. */
+   can browse matches without stopping the match. Unlike the v0.3.0
+   mini, the top and bottom chrome STAY rendered here — pause, seek,
+   volume and settings keep working without restoring first. Only the
+   sheet + popover hide (they would cover the whole box). The bottom
+   bar rides 32px up so it clears the restore/close strip, which
+   NEVER hides — it is the way back. Entering fullscreen exits
+   mini mode. */
 #player-root.mini {
   inset: auto 16px 16px auto; width: 360px; height: 236px;
   border-radius: 12px; overflow: hidden;
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.6);
 }
-#player-root.mini .player-top,
-#player-root.mini .player-bottom,
 #player-root.mini .p-sheet,
 #player-root.mini .p-sheet-backdrop,
 #player-root.mini .p-sheet-pop { display: none; }
+#player-root.mini #playerError { display: none; } /* error text is laid
+  out for a full-size player and collides with the chrome in the
+  360x236 box; restore to see it. Spinner/stage are separate and
+  keep showing. */
+#player-root.mini .player-stage { display: none; } /* stage text sits
+  36px below centre, i.e. inside the bottom-bar zone of the short
+  box; the spinner alone says "loading". */
+#player-root.mini .p-bottom { bottom: 40px; }
+#player-root.mini .p-mini-bar .p-btn { width: 32px; height: 32px; }
+#player-root.mini .p-mini-bar .p-btn svg { width: 16px; height: 16px; }
 #player-root.mini.idle { cursor: default; }
 #player-root.mini .p-mini-bar { display: flex; }
 .p-mini-bar {
@@ -680,21 +608,18 @@ input, select { font-family: inherit; }
   text-shadow: 0 1px 8px rgba(0, 0, 0, 0.7); pointer-events: none; white-space: nowrap;
 }
 
+/* In-player toast (AniStation .p-toast): top-centre, one element —
+   the speed keys reuse this same element with the .speed class
+   (big centred text, 1.4 s), never a second toast element. */
 .p-toast {
-  position: absolute; left: 50%; bottom: 130px; transform: translate(-50%, 8px); z-index: 6;
-  background: rgba(38, 34, 42, 0.96); border: 1px solid var(--border);
-  padding: 12px 16px; border-radius: 10px; font-size: 13px; font-weight: 600; color: #fff;
+  position: absolute; top: 64px; left: 50%; transform: translate(-50%, 8px); z-index: 9;
+  background: rgba(0, 0, 0, 0.8);
+  padding: 7px 14px; border-radius: 16px; font-size: 13px; font-weight: 600; color: #fff;
   opacity: 0; pointer-events: none; transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease);
+  white-space: nowrap;
 }
 .p-toast.on { opacity: 1; transform: translate(-50%, 0); }
-
-/* Big centred toast (AniStation speed toast): the VLC speed keys
-   announce here, large over the picture, 1.4 s. */
-.p-bigtoast {
-  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6;
-  color: #fff; font-size: 30px; font-weight: 800; letter-spacing: 0.5px;
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85); pointer-events: none; white-space: nowrap;
-}
+.p-toast.speed { font-size: 20px; font-weight: 800; padding: 10px 20px; border-radius: 20px; }
 
 .p-flash {
   position: absolute; top: 0; bottom: 0; width: 34%; z-index: 5; pointer-events: none; opacity: 0;
@@ -707,11 +632,10 @@ input, select { font-family: inherit; }
 @keyframes flashfade { 0% { opacity: 0; } 18% { opacity: 1; } 100% { opacity: 0; } }
 
 .player-overlay {
-  /* top: 40px, not inset 0: the overlay must never cover the 40px
-     player title bar — the bar holds the only min/max/close, and an
-     error/DRM overlay that swallows its clicks strands the user in the
-     player with no way to close, minimise or maximise the window. */
-  position: absolute; top: 40px; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; gap: 12px;
+  /* inset: 0 (P-10): with the P-01 split the window controls live on
+     the app bar above the player, so the overlay may cover the whole
+     player surface — the way out is never behind it. */
+  position: absolute; inset: 0; display: flex; flex-direction: column; gap: 12px;
   align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.82);
   text-align: center; padding: 20px; z-index: 5;
 }
@@ -720,69 +644,8 @@ input, select { font-family: inherit; }
 .err-body { color: var(--muted); max-width: 480px; line-height: 1.5; }
 .err-actions { display: flex; gap: 10px; }
 
-/* Liquid-glass bottom bar (AniStation recipe, mockup 2): a floating
-   glass pill — thin seekbar with orange fill and a white thumb, time +
-   LIVE, round glass buttons. No centre play circle. */
-.player-bottom {
-  position: absolute; left: 12px; right: 12px; bottom: 12px; padding: 10px 14px 12px; z-index: 3;
-  background: rgba(20, 20, 22, 0.72);
-  backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
-  border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 20px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-  transition: opacity var(--slow) var(--ease), transform var(--slow) var(--ease);
-}
-#player-root.idle .player-bottom { opacity: 0; transform: translateY(14px); pointer-events: none; }
-
-.seek-row { display: flex; align-items: center; gap: 12px; margin-bottom: 2px; }
-.ptime { font-variant-numeric: tabular-nums; color: #f2f0f5; font-size: 12.5px; min-width: 44px; font-weight: 600; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75); }
-#p-dur { text-align: right; color: var(--muted); font-weight: 500; }
-.seek-track { position: relative; flex: 1; height: 18px; display: flex; align-items: center; cursor: pointer; }
-.seek-track::before {
-  content: ""; position: absolute; left: 0; right: 0; height: 4px; border-radius: 999px;
-  background: rgba(255, 255, 255, 0.28); transition: height var(--fast) var(--ease);
-}
-.seek-track:hover::before, .seek-track.drag::before { height: 7px; }
-.seek-buffer { position: absolute; left: 0; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.25); pointer-events: none; }
-.seek-fill { position: absolute; left: 0; height: 4px; border-radius: 999px; background: var(--accent); pointer-events: none; }
-.seek-thumb {
-  position: absolute; left: 0; top: 50%; width: 12px; height: 12px; border-radius: 50%;
-  background: #fff; transform: translate(-50%, -50%); pointer-events: none;
-  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.6);
-}
-.seek-track:hover .seek-buffer, .seek-track.drag .seek-buffer,
-.seek-track:hover .seek-fill, .seek-track.drag .seek-fill { height: 7px; }
-#p-seek {
-  position: absolute; inset: 0; width: 100%; height: 100%;
-  opacity: 0; cursor: pointer; margin: 0; -webkit-appearance: none; appearance: none;
-}
-.seek-tip {
-  position: absolute; bottom: 22px; transform: translateX(-50%);
-  background: rgba(0, 0, 0, 0.85); border: 1px solid var(--border);
-  color: #fff; font-size: 12px; font-weight: 700; padding: 4px 8px; border-radius: 6px;
-  opacity: 0; pointer-events: none; transition: opacity var(--fast) var(--ease); white-space: nowrap;
-}
-.seek-tip.on { opacity: 1; }
-
-.controls { display: flex; align-items: center; gap: 4px; }
-.pbtn {
-  width: 36px; height: 36px; border-radius: 50%; flex: 0 0 auto; cursor: pointer; color: #fff;
-  display: inline-flex; align-items: center; justify-content: center;
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease);
-}
-.pbtn:hover { background: rgba(255, 255, 255, 0.16); border-color: rgba(255, 255, 255, 0.28); }
-.pbtn:active { background: rgba(255, 255, 255, 0.24); }
-#p-play {
-  width: 36px; height: 36px; color: #fff;
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.26);
-}
-#p-play:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.4); }
-.vol-wrap { display: flex; align-items: center; gap: 2px; }
-.vol-wrap .vol { width: 0; opacity: 0; accent-color: var(--accent); transition: width var(--fast) var(--ease), opacity var(--fast) var(--ease); }
-.vol-wrap:hover .vol, .vol-wrap:focus-within .vol { width: 84px; opacity: 1; }
-.ctrl-div { width: 1px; height: 22px; background: rgba(255, 255, 255, 0.22); margin: 0 8px; flex: none; }
+/* (The bottom bar lives in the chrome block above: .p-bottom,
+   .p-seek-row, .p-seek, .p-controls — transparent, AniStation.) */
 
 /* Settings sheet — AniStation v0.5.2 recipe (player.css): top-right
    Liquid Glass panel, Android-style rows; picker rows open the shared
@@ -792,8 +655,8 @@ input, select { font-family: inherit; }
    sheet too (pure video), but the sheet being open prevents idle. */
 .p-sheet-backdrop { position: absolute; inset: 0; z-index: 9; background: transparent; }
 .p-sheet {
-  position: absolute; top: 56px; right: 16px; left: auto; transform: none; z-index: 10;
-  width: min(330px, calc(100% - 32px)); max-height: calc(100% - 76px); overflow-y: auto;
+  position: absolute; top: 76px; right: 16px; left: auto; transform: none; z-index: 10;
+  width: min(330px, calc(100% - 32px)); max-height: calc(100% - 96px); overflow-y: auto;
   padding: 14px 16px 16px; touch-action: pan-y;
   background: rgba(20, 20, 22, 0.72);
   backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
@@ -877,14 +740,8 @@ input, select { font-family: inherit; }
   background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 800;
   padding: 2px 7px; border-radius: 999px; text-transform: uppercase; letter-spacing: 0.4px; white-space: nowrap; flex: none;
 }
-/* Idle hides the sheet + popover with the rest of the chrome (pure
-   video); the sheet being open prevents idle from engaging at all. */
-#player-root.idle .p-sheet,
-#player-root.idle .p-sheet-backdrop,
-#player-root.idle .p-sheet-pop { opacity: 0; pointer-events: none; }
-/* Aspect-ratio pill in the bottom bar (AniStation .p-aspect): text
-   label, fullscreen only — hidden windowed by applyAspect(). */
-.p-aspect { width: auto; padding: 0 12px; border-radius: 19px; font-size: 13px; font-weight: 700; }
+/* (Idle hides the sheet + popover with the rest of the chrome —
+   see the idle block with the other chrome rules, above.) */
 
 /* --- responsive --- */
 @media (max-width: 1080px) {
@@ -896,17 +753,20 @@ input, select { font-family: inherit; }
 @media (max-width: 760px) {
   /* Narrow rail: icons only, labels and count badges hidden. */
   #sidebar { width: 60px; padding: 14px 8px 12px; }
+  .side-brand { justify-content: center; padding: 2px 0 16px; }
+  .side-brand .brand-name { display: none; }
   .side-item { justify-content: center; padding: 0; }
   .side-item span, .side-match span:not(.live-dot):not(.side-count), .side-sec, .side-ver { display: none; }
   .side-match { justify-content: center; padding: 0; }
   .side-count { display: none; }
-  .side-refresh span { display: none; }
-  .side-refresh { justify-content: center; padding: 0; }
   .search-wrap { width: 200px; }
   .brand-ver { display: none; }
+  /* One card per row on a narrow rail — two would be unreadable. */
+  .event-rows { grid-template-columns: 1fr; }
   .mc-score { font-size: 21px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
-  .vol-wrap .vol { display: none; }
+  /* (No volume rule here: the player volume slider is always
+     visible — never hover-only, at any width.) */
 }
 
 /* Motion is optional (motion.md › Make motion optional): with reduced

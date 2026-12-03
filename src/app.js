@@ -81,7 +81,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'Krira TV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.3.0');
+      return Promise.resolve('0.3.1');
     case 'resolve_stream':
     case 'resolve_channel': {
       const u = new URLSearchParams(location.search).get('mockStream');
@@ -129,7 +129,6 @@ const els = {
   homeStatus: $('homeStatus'),
   homeLoading: $('homeLoading'),
   homeError: $('homeError'),
-  heroSlot: $('heroSlot'),
   eventList: $('eventList'),
   homeEmpty: $('homeEmpty'),
   // channels
@@ -156,7 +155,7 @@ const els = {
   qualityPref: $('qualityPref'),
   forceLow: $('forceLow'),
   toast: $('toast'),
-  // feed health banner (degraded feed only — v0.3.0 removed the
+  // feed health banner (degraded feed only — v0.3.1 removed the
   // dynamic-keys note; the limitation is no longer announced)
   feedBanner: $('feedBanner'),
 };
@@ -179,10 +178,10 @@ const state = {
   channelCategory: 'all',
   highlights: [],
   scoresCache: {},
-  heroScores: {}, // sport -> get_scores list, for the hero scoreboard only
+  heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.3.0',
+  version: '0.3.1',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false },
   qualityPref: localStorage.getItem('krira.quality') || 'auto',
@@ -297,6 +296,14 @@ if (els.tbWinMin && els.tbWinMax && els.tbWinClose) {
     els.tbWinMax.onclick = async () => {
       const w = tbWindow();
       if (!w) return;
+      // Maximise in player mode routes to fullscreen (AniStation app.js
+      // pattern): in the player the maximise button is a fullscreen
+      // entry, like F and the title-bar double-click. Outside the
+      // player the plain toggleMaximize still applies.
+      if (window.KriraPlayer && window.KriraPlayer.isPlayerOpen && window.KriraPlayer.isPlayerOpen()) {
+        window.KriraPlayer.toggleFullscreen();
+        return;
+      }
       try { await w.toggleMaximize(); await syncTbWinMax(); syncTbWinMaxSoon(); } catch { /* no window api */ }
     };
     els.tbWinClose.onclick = async () => { try { await tbWindow()?.close(); } catch { window.close(); } };
@@ -326,6 +333,12 @@ if (els.tbWinMin && els.tbWinMax && els.tbWinClose) {
   window.addEventListener('pointercancel', clearTbPress);
   els.topbar.addEventListener('dblclick', async (e) => {
     if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
+    // Title-bar double-click in the player = fullscreen (AniStation),
+    // not maximise — same entry as F and the maximise button.
+    if (window.KriraPlayer && window.KriraPlayer.isPlayerOpen && window.KriraPlayer.isPlayerOpen()) {
+      window.KriraPlayer.toggleFullscreen();
+      return;
+    }
     const w = tbWindow();
     if (!w) return;
     try { await w.toggleMaximize(); await syncTbWinMax(); syncTbWinMaxSoon(); } catch { /* no window api */ }
@@ -449,7 +462,7 @@ function buildSportChips() {
 }
 
 // Sidebar MATCHES rows are the Live / Upcoming / Ended filter (the
-// v0.2.0 status pills moved here in v0.3.0). Same filter, same
+// v0.2.0 status pills moved here in v0.3.1). Same filter, same
 // render — only the control moved.
 function setStatusFilter(status) {
   state.statusFilter = status;
@@ -481,12 +494,12 @@ function filteredEvents() {
   });
 }
 
-// --- row scores (v0.3.0 mini-cards) --------------------------------------
+// --- row scores (v0.3.1 mini-cards) --------------------------------------
 // The events feed carries no scores, so each row's big score comes
-// from the Scores feed, joined on team names — the same join the hero
-// already does. Exact-name index per sport (O(1) per row, so a
-// 600-row Upcoming list stays cheap); live rows fall back to the
-// hero's fuzzy join, since a live score is the one users watch.
+// from the Scores feed, joined on team names. Exact-name index per
+// sport (O(1) per row, so a 600-row Upcoming list stays cheap); live
+// rows fall back to the fuzzy join, since a live score is the one
+// users watch.
 function buildScoreIndex(list) {
   const idx = new Map();
   (list || []).forEach((m) => {
@@ -546,16 +559,6 @@ function fmtKickoffTime(ev) {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-// Deterministic band colour per team name (A2 hero's team-colour
-// bands): the feed carries no team colours, so a name hash picks a
-// stable hue — the same team always gets the same band.
-function teamBandColor(name) {
-  let h = 0;
-  const s = String(name || '?');
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-  return `hsl(${h % 360} 55% 42%)`;
-}
-
 // --- stream availability ---------------------------------------------------
 // The backend flags every stream with has_token / token_source; a
 // missing flag (mock data only) counts as available so the demo still
@@ -579,7 +582,7 @@ function streamsLabel(streams) {
 
 // Degraded-feed banner: shown when the live list has streams but none
 // of them carries a token anywhere the app can fetch — the feed is
-// degraded upstream and no client-side retry will fix it. (v0.3.0: the
+// degraded upstream and no client-side retry will fix it. (v0.3.1: the
 // dynamic-keys note is gone — that limitation is no longer announced,
 // some servers just stay unplayable silently.)
 function updateFeedBanner() {
@@ -598,11 +601,10 @@ function updateFeedBanner() {
   els.feedBanner.classList.remove('hidden');
 }
 
-let heroGen = 0;
-
-// The hero scoreboard joins the live event to the Scores feed by team
-// names (the events feed carries no scores itself). A miss just leaves
-// the score area as "vs" + kickoff — never a guessed number.
+// The Scores-feed join (findScoreMatch + heroScoreSport) is shared
+// by the row scores above — the rows are the only consumer now that
+// the hero is gone (v0.3.1). A miss leaves the row unscored — never a
+// guessed number.
 function findScoreMatch(ev, list) {
   const a = normName(ev.team1 && ev.team1.name);
   const b = normName(ev.team2 && ev.team2.name);
@@ -628,112 +630,14 @@ function heroScoreSport(ev) {
   return 'other';
 }
 
-async function fillHeroScore(ev, gen) {
-  const sport = heroScoreSport(ev);
-  try {
-    if (!state.heroScores[sport]) {
-      state.heroScores[sport] = asArray(await invoke('get_scores', { sport }));
-    }
-    if (gen !== heroGen) return; // a newer hero has taken the slot
-    const m = findScoreMatch(ev, state.heroScores[sport]);
-    if (!m || gen !== heroGen) return;
-    const f = scoreFields(m);
-    const scoreEl = els.heroSlot.querySelector('.hero-nums');
-    const clockEl = els.heroSlot.querySelector('.hero-clock');
-    const roundEl = els.heroSlot.querySelector('.hero-round');
-    if (!scoreEl) return;
-    const numeric = /^-?\d+$/.test((f.s1 || '').trim()) && /^-?\d+$/.test((f.s2 || '').trim());
-    if (numeric) {
-      scoreEl.innerHTML = `<b>${esc(f.s1)}</b><span class="hero-dash">–</span><b>${esc(f.s2)}</b>`;
-    } else if (f.scoreText) {
-      scoreEl.textContent = f.scoreText;
-      scoreEl.classList.add('hero-text-score');
-    } else if (f.s1 || f.s2) {
-      scoreEl.innerHTML = `<b>${esc(f.s1 || '–')}</b><span class="hero-dash">–</span><b>${esc(f.s2 || '–')}</b>`;
-    }
-    const elapsed = m.status && typeof m.status === 'object' ? m.status.elapsed : null;
-    const clockMatch = String(f.status || '').match(/(\d+)'/);
-    const clock = elapsed != null ? elapsed + "'" : (clockMatch ? clockMatch[0] : '');
-    if (clock && clockEl) {
-      clockEl.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>${esc(clock)}</span>`;
-    }
-    const round = (m.league && m.league.round) || '';
-    if (round && roundEl) roundEl.textContent = round;
-  } catch (_) { /* scores are a bonus — the hero stands without them */ }
-}
-
-// A2 Skyline hero (v0.3.0): a big white card (light) / dark card with
-// the two teams' colours as thin bands on its left edge, a 72px
-// sky-blue score, LIVE + "FEATURED • LEAGUE • ROUND" eyebrow, and a
-// meta line (clock • kickoff • streams) with the Play fastest button.
-// The score still comes from the Scores feed join (fillHeroScore) —
-// a miss leaves the score as dashes, never a guessed number.
-function renderHero(ev) {
-  heroGen++;
-  const gen = heroGen;
-  els.heroSlot.innerHTML = '';
-  if (!ev) return;
-  const streams = Array.isArray(ev.streams) ? ev.streams : [];
-  const fav = state.favourites.has('ev:' + ev.id);
-  const card = document.createElement('article');
-  card.className = 'hero-card';
-  card.tabIndex = 0;
-  const round = (ev.match_type && ev.match_type.name) || '';
-  const league = (ev.tournament && ev.tournament.name) || 'Live';
-  const sportName = (ev.sport && ev.sport.name) || '';
-  const t1name = (ev.team1 && ev.team1.name) || '';
-  const t2name = (ev.team2 && ev.team2.name) || '';
-  // Some events (snooker, darts) carry no team names at all — the feed
-  // has nothing to show. The hero then carries the tournament as one
-  // centred title instead of two blank names and a meaningless score.
-  const nameless = !t1name && !t2name;
-  card.innerHTML = `
-    <span class="hero-bands" aria-hidden="true"><i style="background:${teamBandColor(t1name || league)}"></i><i style="background:${teamBandColor(t2name || sportName || league)}"></i></span>
-    <div class="hero-top">
-      <span class="hero-live"><span class="live-dot"></span>LIVE</span>
-      <span class="hero-eyebrow">Featured · <span class="hero-league">${esc(league)}</span>${round ? ` · <span class="hero-round">${esc(round)}</span>` : ''}</span>
-    </div>
-    <div class="hero-main">
-      ${nameless
-        ? `<span class="hero-team-name hero-team-single">${esc(league)}</span>`
-        : `<span class="hero-team-name">${esc(t1name)}</span>
-      <span class="hero-score">
-        <span class="hero-nums"><b>–</b><span class="hero-dash">–</span><b>–</b></span>
-      </span>
-      <span class="hero-team-name">${esc(t2name)}</span>`}
-    </div>
-    <div class="hero-foot">
-      <span class="hero-meta"><span class="hero-clock"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>LIVE</span></span><span class="hero-sep">·</span><span>Kickoff ${esc(fmtTime(ev))}</span><span class="hero-sep">·</span><span>${esc(streamsLabel(streams))} available</span></span>
-      <button class="hero-star star ${fav ? 'fav' : ''}" type="button" title="Favourite" aria-label="Favourite">${fav ? '★' : '☆'}</button>
-      <button class="hero-cta" type="button"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M8 5.5v13c0 .8.9 1.3 1.6.9l10-6.5c.6-.4.6-1.4 0-1.8l-10-6.5c-.7-.4-1.6.1-1.6.9Z"/></svg><span>Play fastest</span></button>
-    </div>`;
-  card.querySelector('.hero-star').addEventListener('click', (e) => {
-    e.stopPropagation();
-    const key = 'ev:' + ev.id;
-    if (state.favourites.has(key)) state.favourites.delete(key);
-    else state.favourites.add(key);
-    saveFavs();
-    renderEvents();
-  });
-  card.querySelector('.hero-cta').addEventListener('click', (e) => {
-    e.stopPropagation();
-    playEventFastest(ev);
-  });
-  card.addEventListener('click', () => playEventFastest(ev));
-  card.addEventListener('pointerenter', () => prefetchEvent(ev));
-  card.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); playEventFastest(ev); }
-  });
-  els.heroSlot.appendChild(card);
-  fillHeroScore(ev, gen);
-}
-
-// Mini-card rows (v0.3.0, from the user's LIVE NOW rail): every match
-// in every list — Live, Upcoming, Ended, every league group — is the
-// same card: crest circles + two team names stacked on the left, a BIG
-// score on the right, clock • streams underneath. Live shows the score
-// (or dashes when the Scores feed has no join); upcoming shows the
-// kickoff time instead of a score; ended shows the final score (or FT).
+// Mini-card rows (v0.3.1, from the user's LIVE NOW rail; v0.3.1: a
+// 2-per-row grid inside each league group): every match in every
+// list — Live, Upcoming, Ended, every league group — is the same
+// card: crest circles + two team names stacked on the left, a BIG
+// score on the right, clock • streams underneath the score. Live
+// shows the score (or dashes when the Scores feed has no join);
+// upcoming shows the kickoff time instead of a score; ended shows
+// the final score (or FT).
 const GROUP_CAP = 5;
 
 function renderEvents() {
@@ -741,11 +645,8 @@ function renderEvents() {
   els.homeEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.home);
   els.eventList.innerHTML = '';
   updateMatchCounts();
-  // Hero: the top live match, kept above the groups; it is not repeated
-  // as a row below. Any other status shows rows only.
-  const heroEv = (state.statusFilter === 'live' && list.length) ? list[0] : null;
-  renderHero(heroEv);
-  const rows = heroEv ? list.filter((e) => e !== heroEv) : list;
+  // v0.3.1: no hero — every match renders as a grid card below.
+  const rows = list;
   // Group by tournament, keeping the feed's order inside each group.
   const groups = new Map();
   rows.forEach((ev) => {
@@ -808,9 +709,11 @@ function renderEvents() {
         <span class="mc-teams">
           <span class="mc-team"><span class="team-name">${esc(line1)}</span></span>
           ${line2 ? `<span class="mc-team"><span class="team-name">${esc(line2)}</span></span>` : ''}
+        </span>
+        <span class="mc-right">
+          <span class="mc-score">${big}</span>
           <span class="mc-meta">${meta}</span>
         </span>
-        <span class="mc-score">${big}</span>
         <span class="star ${fav ? 'fav' : ''}" data-star="ev:${esc(ev.id)}" title="Favourite">${fav ? '★' : '☆'}</span>`;
       row.querySelector('[data-star]').addEventListener('click', (e) => {
         e.stopPropagation();
@@ -994,24 +897,18 @@ function prefetchEvent(ev) {
   return p;
 }
 
-// --- direct play (v0.3.0) -------------------------------------------------
+// --- direct play (v0.3.1) + instant player (v0.3.1) ----------------------
 // Match click plays directly with the best server — there is no stream
-// picker any more. The race winner plays at once; when nothing yields
-// a manifest inside the 5 s cap, the best available server still plays
-// (the player resolves it and fails over to the next available server
-// on failure), so the cap never blocks playback. Servers known
-// failed/blocked (403/404 in the race) are already marked unavailable
-// and are skipped both here and by the player's failover.
+// picker any more. INSTANT PLAYER: the shell opens SYNCHRONOUSLY in
+// the click handler (playStreams → KriraPlayer.open unhides the root
+// before its first await) — the latency race NEVER gates the shell.
+// The race keeps running behind the spinner: when it settles, the
+// player's list is re-sorted by measured latency (resortStreams) so
+// failover tries the fastest remaining server next. The 5 s cap only
+// bounds the race, never the shell. Servers known failed/blocked
+// (403/404 in the race) are already marked unavailable and are
+// skipped both here and by the player's failover.
 async function playOptions(options, playCtx, racePromise) {
-  const race = racePromise ? await racePromise.catch(() => null) : null;
-  const winner = race && race.winner;
-  if (winner) {
-    // Play now; when the stragglers settle, re-sort the player's list
-    // by latency so failover tries the fastest remaining server next.
-    if (race.done) race.done.then(() => { if (window.KriraPlayer) window.KriraPlayer.resortStreams(); });
-    playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, options.indexOf(winner));
-    return;
-  }
   sortOptionsByLatency(options);
   markFastest(options);
   let first = options.findIndex((o) => o.available !== false);
@@ -1027,7 +924,16 @@ async function playOptions(options, playCtx, racePromise) {
     }
     first = 0;
   }
+  // Open NOW — before the race settles. The player starts resolving
+  // `first` immediately; the race fills in latencies behind it.
   playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, first);
+  if (racePromise) {
+    racePromise.catch(() => null).then((race) => {
+      if (race && race.done) {
+        race.done.then(() => { if (window.KriraPlayer) window.KriraPlayer.resortStreams(); });
+      }
+    });
+  }
 }
 
 async function playEventFastest(ev) {
@@ -1080,7 +986,7 @@ function openChannelStreams(ch) {
     toast('This channel has no playable stream URL in the feed right now.');
     return;
   }
-  // Multi-stream channels play directly too (v0.3.0): race the
+  // Multi-stream channels play directly too (v0.3.1): race the
   // servers, play the fastest, fail over inside the player.
   playOptions(opts, { title: ch.name || 'Channel', sub: ch.category || '', isLive: true }, raceStreams(opts));
 }
