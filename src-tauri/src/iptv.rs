@@ -10,8 +10,11 @@
 //! here as first-class playlist fields.
 //!
 //! Storage: playlist metadata + Xtream credentials live in
-//! `krira_iptv.json` in the app-data dir (same trust level as the
-//! app's existing `krira_device.json` — device ids + tv_link pass).
+//! `vertex_iptv.json` in the app-data dir (same trust level as the
+//! app's existing `vertex_device.json` — device ids + tv_link pass).
+//! Before the v0.4.0 rename the file was `krira_iptv.json` under the
+//! old app identifier; `main.rs` copies it across on first launch and
+//! `load_playlists` still reads the legacy name as a fallback.
 //! Channel lists are NEVER written to disk: they are fetched fresh on
 //! open/refresh and kept only in the in-memory catalog cache in
 //! `AppState` (the same rule as the feed M3U cache in `resolve.rs` —
@@ -37,7 +40,10 @@ use crate::hls::{self, StreamKind};
 /// override wins over the browser UA, and this VLC UA is the default.
 pub const XTREAM_DEFAULT_UA: &str = "VLC/3.0.18 LibVLC/3.0.18";
 
-const IPTV_FILE: &str = "krira_iptv.json";
+const IPTV_FILE: &str = "vertex_iptv.json";
+/// Pre-rename (v0.3.3 and earlier) playlist file name. Read as a
+/// fallback when `vertex_iptv.json` is absent; never written.
+const LEGACY_IPTV_FILE: &str = "krira_iptv.json";
 /// Catalog cache TTL (seconds): a browse within an hour of a fetch
 /// reuses the in-memory catalog instead of re-calling the API.
 const CATALOG_TTL_SECS: u64 = 3600;
@@ -253,8 +259,12 @@ pub fn iptv_file(cache_dir: &Path) -> std::path::PathBuf {
 }
 
 pub fn load_playlists(cache_dir: &Path) -> Vec<IptvPlaylist> {
-    std::fs::read_to_string(iptv_file(cache_dir))
-        .ok()
+    // Current name first; the pre-rename name is a read-only fallback
+    // (main.rs normally copies it across on first launch, but a legacy
+    // file dropped into the new app-data dir by hand still loads).
+    let text = std::fs::read_to_string(iptv_file(cache_dir))
+        .or_else(|_| std::fs::read_to_string(cache_dir.join(LEGACY_IPTV_FILE)));
+    text.ok()
         .and_then(|t| serde_json::from_str::<Vec<IptvPlaylist>>(&t).ok())
         .unwrap_or_default()
 }
@@ -2211,7 +2221,7 @@ mod tests {
         assert_eq!(update_interval_secs("bogus"), None);
         // Persist + reload: credentials survive, the public view
         // never carries the password.
-        let dir = std::env::temp_dir().join("krira-iptv-persist-test");
+        let dir = std::env::temp_dir().join("vertex-iptv-persist-test");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let pl = IptvPlaylist {
@@ -2243,7 +2253,18 @@ mod tests {
             server_timezone: Some("Europe/London".to_string()),
             allowed_formats: vec!["m3u8".to_string(), "ts".to_string()],
         };
+        // Legacy fallback (v0.4.0 rename): a pre-rename krira_iptv.json
+        // with no vertex_iptv.json beside it still loads.
+        let _ = std::fs::write(
+            dir.join(LEGACY_IPTV_FILE),
+            serde_json::to_string(std::slice::from_ref(&pl)).expect("playlist serializes"),
+        );
+        let legacy_loaded = load_playlists(&dir);
+        assert_eq!(legacy_loaded.len(), 1);
+        assert_eq!(legacy_loaded[0].id, "pl-1");
+        // Saving writes the new name; the legacy file is left untouched.
         save_playlists(&dir, std::slice::from_ref(&pl));
+        assert!(dir.join(IPTV_FILE).exists());
         let loaded = load_playlists(&dir);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].password, "s3cret");

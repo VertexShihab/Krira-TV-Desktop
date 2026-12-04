@@ -1,6 +1,7 @@
-//! Krira TV Desktop — Tauri v2 app.
+//! VertexTV — Tauri v2 app.
 //!
-//! A Windows/Linux desktop port of the Krira TV Android app (v6.4.3).
+//! A Windows/Linux desktop port of the Krira TV Android app (v6.4.3),
+//! renamed to VertexTV in v0.4.0 (identifier `tv.vertex.desktop`).
 //! Live events, channels, highlights and scores come from the
 //! encrypted CDN feeds (`feeds.rs`); stream tokens resolve through the
 //! chain in `resolve.rs` (local decrypt, tv_link pass/open, iptv and
@@ -42,8 +43,14 @@ pub struct AppState {
     pub iptv_catalogs: std::sync::Mutex<HashMap<String, (IptvCatalog, u64)>>,
 }
 
+/// Current app identifier (tauri.conf.json `identifier`).
+const APP_IDENTIFIER: &str = "tv.vertex.desktop";
+/// Pre-rename identifier (v0.3.3 and earlier, as Krira TV Desktop).
+/// Only used to find the old app-data dir for state migration.
+const LEGACY_IDENTIFIER: &str = "tv.krira.desktop";
+
 /// App data dir, mirroring what Tauri's `app_data_dir()` returns for
-/// identifier `tv.krira.desktop` (computed here so the state can be
+/// identifier `tv.vertex.desktop` (computed here so the state can be
 /// built before the app handle exists).
 fn default_app_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -51,30 +58,81 @@ fn default_app_data_dir() -> PathBuf {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join("tv.krira.desktop")
+            .join(APP_IDENTIFIER)
     }
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join("Library/Application Support/tv.krira.desktop")
+            .join("Library/Application Support")
+            .join(APP_IDENTIFIER)
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            PathBuf::from(xdg).join("tv.krira.desktop")
+            PathBuf::from(xdg).join(APP_IDENTIFIER)
         } else {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
-                .join(".local/share/tv.krira.desktop")
+                .join(".local/share")
+                .join(APP_IDENTIFIER)
+        }
+    }
+}
+
+/// State files carried across the v0.4.0 rename: (legacy name in the
+/// old app-data dir, current name in the new one). The feed disk
+/// caches are deliberately not migrated — they are regenerable
+/// (1 h TTL, refetched on launch) and carry no user data.
+const MIGRATED_STATE_FILES: [(&str, &str); 2] = [
+    ("krira_iptv.json", "vertex_iptv.json"),
+    ("krira_device.json", "vertex_device.json"),
+];
+
+/// One-time state migration after the rename: the identifier change
+/// moved the app-data dir, so copy the user's IPTV playlists (with
+/// their Xtream credentials — file contents are never logged) and the
+/// device/resolver state from the legacy sibling dir
+/// (`tv.krira.desktop` next to `tv.vertex.desktop`) into the new dir.
+/// Existing files in the new dir are never overwritten, and the
+/// legacy dir is left untouched. Runs on every launch but is a no-op
+/// once the new files exist. Webview localStorage (favourites, theme,
+/// quality, player prefs) cannot migrate this way — the new
+/// identifier gets a fresh webview profile and the old profile's
+/// storage is not reliably readable from Rust.
+fn migrate_legacy_state(app_data_dir: &std::path::Path) {
+    let Some(legacy_dir) = app_data_dir.parent().map(|p| p.join(LEGACY_IDENTIFIER)) else {
+        return;
+    };
+    if legacy_dir == app_data_dir {
+        return;
+    }
+    for (legacy_name, current_name) in MIGRATED_STATE_FILES {
+        let dest = app_data_dir.join(current_name);
+        if dest.exists() {
+            continue;
+        }
+        let src = legacy_dir.join(legacy_name);
+        if !src.is_file() {
+            continue;
+        }
+        if std::fs::create_dir_all(app_data_dir).is_err() {
+            return;
+        }
+        match std::fs::copy(&src, &dest) {
+            Ok(_) => println!("[vertex] migrated legacy state file {legacy_name}"),
+            Err(e) => eprintln!("[vertex] could not migrate {legacy_name}: {e}"),
         }
     }
 }
 
 fn main() {
     let cache_dir = default_app_data_dir();
+    // Before any state is read: carry IPTV playlists + device state
+    // across the v0.4.0 rename (no-op once migrated).
+    migrate_legacy_state(&cache_dir);
     let proxy = Arc::new(ProxyState::new());
     let proxy_for_setup = Arc::clone(&proxy);
     let resolver_state = resolve::load_device_state(&cache_dir);
@@ -93,8 +151,8 @@ fn main() {
             let proxy = Arc::clone(&proxy_for_setup);
             tauri::async_runtime::spawn(async move {
                 match hls::start_proxy(proxy).await {
-                    Ok(port) => println!("[krira] loopback proxy on 127.0.0.1:{port}"),
-                    Err(e) => eprintln!("[krira] loopback proxy failed to start: {e}"),
+                    Ok(port) => println!("[vertex] loopback proxy on 127.0.0.1:{port}"),
+                    Err(e) => eprintln!("[vertex] loopback proxy failed to start: {e}"),
                 }
             });
             Ok(())
@@ -123,5 +181,63 @@ fn main() {
             iptv::iptv_resolve_channel,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Krira TV");
+        .expect("error while running VertexTV");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sibling_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("vertex-migrate-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy = root.join(LEGACY_IDENTIFIER);
+        let current = root.join(APP_IDENTIFIER);
+        std::fs::create_dir_all(&legacy).expect("legacy dir");
+        (root, legacy, current)
+    }
+
+    #[test]
+    fn migration_copies_state_from_legacy_sibling() {
+        let (root, legacy, current) = sibling_dirs("copy");
+        std::fs::write(legacy.join("krira_iptv.json"), "[{\"id\":\"pl-1\"}]").unwrap();
+        std::fs::write(legacy.join("krira_device.json"), "{\"device_id\":\"d1\"}").unwrap();
+        migrate_legacy_state(&current);
+        assert_eq!(
+            std::fs::read_to_string(current.join("vertex_iptv.json")).unwrap(),
+            "[{\"id\":\"pl-1\"}]"
+        );
+        assert_eq!(
+            std::fs::read_to_string(current.join("vertex_device.json")).unwrap(),
+            "{\"device_id\":\"d1\"}"
+        );
+        // Legacy files are left in place.
+        assert!(legacy.join("krira_iptv.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migration_never_overwrites_current_state() {
+        let (root, legacy, current) = sibling_dirs("keep");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(legacy.join("krira_iptv.json"), "[{\"id\":\"old\"}]").unwrap();
+        std::fs::write(current.join("vertex_iptv.json"), "[]").unwrap();
+        migrate_legacy_state(&current);
+        assert_eq!(
+            std::fs::read_to_string(current.join("vertex_iptv.json")).unwrap(),
+            "[]"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migration_is_noop_without_legacy_dir() {
+        let root = std::env::temp_dir().join("vertex-migrate-test-none");
+        let _ = std::fs::remove_dir_all(&root);
+        let current = root.join(APP_IDENTIFIER);
+        migrate_legacy_state(&current);
+        assert!(!current.join("vertex_iptv.json").exists());
+        assert!(!current.join("vertex_device.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

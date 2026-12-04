@@ -11,7 +11,7 @@
         "minHeight": 620,
         "minWidth": 960,
         "resizable": true,
-        "title": "Krira TV",
+        "title": "VertexTV",
         "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "width": 1360
       }
@@ -38,7 +38,7 @@
       "appimage"
     ]
   },
-  "identifier": "tv.krira.desktop",
-  "productName": "Krira TV",
-  "version": "0.3.3"
+  "identifier": "tv.vertex.desktop",
+  "productName": "VertexTV",
+  "version": "0.4.0"
 }

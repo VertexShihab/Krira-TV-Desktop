@@ -1,4 +1,4 @@
-//! Stream-token resolution for Krira TV Desktop.
+//! Stream-token resolution for VertexTV.
 //!
 //! Resolve chain (traced in the dex, see `../REPORT-DEEP.md`):
 //!
@@ -93,9 +93,12 @@ const KPHP_KEY_NAMES: [&str; 7] = [
 /// here and k.php becomes available.
 const WALL_V2_STATIC_KEY_HEX: &str = "";
 
-/// Device / resolver state. Persisted to disk (`krira_device.json` in
-/// the app data dir) — device ids and the tv_link pass only, never a
-/// stream URL.
+/// Device / resolver state. Persisted to disk (`vertex_device.json`
+/// in the app data dir) — device ids and the tv_link pass only, never
+/// a stream URL. Before the v0.4.0 rename the file was
+/// `krira_device.json` under the old app identifier; `main.rs` copies
+/// it across on first launch and `load_device_state` still reads the
+/// legacy name as a fallback.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ResolverState {
     /// tv_link `device_id` (random UUID, persisted).
@@ -135,10 +138,15 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-const DEVICE_FILE: &str = "krira_device.json";
+const DEVICE_FILE: &str = "vertex_device.json";
+/// Pre-rename (v0.3.3 and earlier) device file name. Read as a
+/// fallback when `vertex_device.json` is absent; never written.
+const LEGACY_DEVICE_FILE: &str = "krira_device.json";
 
 pub fn load_device_state(cache_dir: &Path) -> ResolverState {
-    let mut state: ResolverState = std::fs::read_to_string(cache_dir.join(DEVICE_FILE))
+    let text = std::fs::read_to_string(cache_dir.join(DEVICE_FILE))
+        .or_else(|_| std::fs::read_to_string(cache_dir.join(LEGACY_DEVICE_FILE)));
+    let mut state: ResolverState = text
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
@@ -906,7 +914,7 @@ async fn maybe_refresh_dynamic_keys(
         Ok(keys) => {
             state.dynamic_keys = Some(keys);
         }
-        Err(e) => eprintln!("[krira] dynamic keys refresh skipped: {e}"),
+        Err(e) => eprintln!("[vertex] dynamic keys refresh skipped: {e}"),
     }
 }
 
@@ -1439,7 +1447,7 @@ pub async fn resolve_stream(
         None => match crate::feeds::load_live_feed_mirror(&state.api.client).await {
             Ok(mirror) => find_event_stream(&mirror, &event_id, &stream_id),
             Err(e) => {
-                eprintln!("[krira] mirror live feed fallback failed: {e}");
+                eprintln!("[vertex] mirror live feed fallback failed: {e}");
                 None
             }
         },
@@ -2180,7 +2188,7 @@ mod tests {
     async fn step0_spot_check_merged_resolve_counts() {
         use crate::feeds::{load_merged_live_feeds, load_runtime_config, ApiClient};
         let client = ApiClient::new().client;
-        let dir = std::env::temp_dir().join("krira-spot-check-merged");
+        let dir = std::env::temp_dir().join("vertex-spot-check-merged");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let (result, merged) = load_merged_live_feeds(&client, &dir, true)
@@ -2287,7 +2295,7 @@ mod tests {
             }
         }
         let token = token.expect("mirror feed has a live stream with a token");
-        let dir = std::env::temp_dir().join("krira-live-test-resolve");
+        let dir = std::env::temp_dir().join("vertex-live-test-resolve");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let cfg = load_runtime_config(&client, &dir).await;
@@ -5850,7 +5858,7 @@ mod tests {
             }
         }
 
-        let dir = std::path::Path::new("/tmp/krira-chrome-test");
+        let dir = std::path::Path::new("/tmp/vertex-chrome-test");
         let _ = std::fs::create_dir_all(dir);
         // Vendored dash.js, copied (same file the app ships).
         let dash_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5916,7 +5924,7 @@ setTimeout(() => { log('END readyState=' + v.readyState + ' currentTime=' + v.cu
             let _ = std::fs::create_dir_all(&app_dir);
             std::fs::write(
                 app_dir.join("package.json"),
-                "{\"name\":\"krira-chrome-probe\",\"main\":\"main.js\"}",
+                "{\"name\":\"vertex-chrome-probe\",\"main\":\"main.js\"}",
             )
             .expect("write electron package.json");
             std::fs::write(
@@ -6888,7 +6896,7 @@ setTimeout(()=>{log('END readyState='+v.readyState+' currentTime='+v.currentTime
                     &electron,
                     &electron_app,
                     &url,
-                    &format!("/tmp/krira-repack-electron/play-{idx}"),
+                    &format!("/tmp/vertex-repack-electron/play-{idx}"),
                     shot_a.as_deref(),
                     shot_b.as_deref(),
                 ) {
@@ -7042,7 +7050,7 @@ setTimeout(()=>{log('END readyState='+v.readyState+' currentTime='+v.currentTime
                     &electron,
                     &electron_app,
                     &live_url,
-                    "/tmp/krira-repack-electron/live",
+                    "/tmp/vertex-repack-electron/live",
                     Some(&a),
                     Some(&b),
                 ) {

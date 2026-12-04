@@ -1,4 +1,4 @@
-// Krira TV Desktop — watchdog ladder regression test (v0.3.2 buffering).
+// VertexTV — watchdog ladder regression test (v0.3.2 buffering).
 // Run: node --test tests/player.watchdog.test.js   (no deps, no package.json)
 //
 // Loads the REAL src/player.js in a vm with a stub DOM + a fake <video>
@@ -71,8 +71,8 @@ function loadPlayer() {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'player.js'), 'utf8'), sandbox, { filename: 'player.js' });
-  const P = sandbox.KriraPlayer;
-  assert.ok(P, 'player.js must expose window.KriraPlayer');
+  const P = sandbox.VertexPlayer;
+  assert.ok(P, 'player.js must expose window.VertexPlayer');
   // Spies over the recovery actions (the real ones touch engines/DOM).
   const calls = { toast: [], startLoad: 0, resync: 0, armTimer: [], loadStream: [], error: 0, renderMenu: 0 };
   P._toast = (m) => calls.toast.push(m);

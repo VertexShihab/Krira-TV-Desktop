@@ -1939,28 +1939,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "krira-desktop"
-version = "0.3.3"
-dependencies = [
- "aes",
- "aes-gcm",
- "base64 0.22.1",
- "cbc",
- "hex",
- "hmac",
- "rand 0.8.8",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tauri",
- "tauri-build",
- "tokio",
- "url",
- "uuid",
-]
-
-[[package]]
 name = "libappindicator"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4238,6 +4216,28 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vertextv"
+version = "0.4.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "base64 0.22.1",
+ "cbc",
+ "hex",
+ "hmac",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-build",
+ "tokio",
+ "url",
+ "uuid",
+]
 
 [[package]]
 name = "vswhom"

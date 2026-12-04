@@ -1,4 +1,4 @@
-// Krira TV Desktop — player.
+// VertexTV — player.
 // Behaviour ported from AniStation v0.5.2's player (src/player.js,
 // player.css — read line by line, copied, not redesigned):
 //   - two bars: the app #topbar stays above the player (trimmed in
@@ -27,7 +27,7 @@
 //   - Deliberately NOT ported: subtitles/CC and skip intro/outro
 //     (sports streams carry neither), resume and auto-next (no
 //     episodes; live has no position), download, hold-to-2x (live
-//     cannot fast-forward), speed reset to 1x per stream (Krira
+//     cannot fast-forward), speed reset to 1x per stream (VertexTV
 //     persists speed by design).
 //
 // v0.3.1 PLAYER REBUILD (DIVERGENCE-v031.md, P-01–P-10): split the
@@ -69,7 +69,7 @@
     chevronRight: _svgStroke('<polyline points="9 18 15 12 9 6"/>'),
     chevronDown: _svgStroke('<polyline points="6 9 12 15 18 9"/>'),
     pip: _svgStroke('<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="8" height="5" rx="1" fill="currentColor" stroke="none"/>'),
-    // Mini keeps Krira's own pop-out glyph (AniStation reuses the PiP
+    // Mini keeps VertexTV's own pop-out glyph (AniStation reuses the PiP
     // glyph for Mini, which would put two identical glyphs side by
     // side in the top bar here) — restroked to 1.75 to match the set.
     mini: _svgStroke('<path d="M4 4h8M4 4v8"/><rect x="12" y="12" width="8" height="8" rx="1.5"/>'),
@@ -90,7 +90,18 @@
   const ERR_TITLE_DEFAULT = 'This stream could not be played';
   const ERR_BODY_DEFAULT = 'The stream may be offline right now. Try another stream, or pick a different match or channel.';
   const IDLE_MS = 3000; // AniStation: 3 s of no mouse movement auto-hides chrome
-  const PREFS_KEY = 'krira.player.prefs';
+  const PREFS_KEY = 'vertex.player.prefs';
+  // One-time key migration (v0.4.0 rename), same profile only — see the
+  // migrateLegacyKeys note in app.js. The shipped app's fresh webview
+  // profile has no legacy keys, so player prefs simply start empty.
+  for (const key of ['player.prefs', 'player.keysOpen']) {
+    try {
+      if (localStorage.getItem('vertex.' + key) === null) {
+        const legacy = localStorage.getItem('krira.' + key);
+        if (legacy !== null) localStorage.setItem('vertex.' + key, legacy);
+      }
+    } catch { /* private mode */ }
+  }
   // Aspect ratios (AniStation v0.5.2, player.js:91): 16:10 is the
   // default AND the first step of the cycle — fullscreen only.
   const ASPECTS = ['16:10', '16:9', '4:3', '21:9', '1:1', '5:4'];
@@ -951,7 +962,7 @@
     player.on(dashjs.MediaPlayer.events.ERROR, (e) => {
       // dash.js recovers from most errors itself; the 20 s stall timer
       // is the backstop that surfaces a dead stream.
-      if (window.console && console.warn) console.warn('[krira] dash error', e && e.error);
+      if (window.console && console.warn) console.warn('[vertex] dash error', e && e.error);
     });
     P._armStallTimer();
   };
@@ -994,7 +1005,7 @@
     player.load();
     if (mpegts.Events && mpegts.Events.ERROR) {
       player.on(mpegts.Events.ERROR, (_type, _detail) => {
-        if (window.console && console.warn) console.warn('[krira] mpegts error', _type);
+        if (window.console && console.warn) console.warn('[vertex] mpegts error', _type);
         // mpegts.js retries internally; the stall timer surfaces a
         // stream that never recovers.
       });
@@ -1220,7 +1231,7 @@
   // 0.25x, [ / ] fine-step 0.1x, all clamped to 0.25x–4x. Every change
   // shows a big speed toast on the ONE shared toast element ("1.5x",
   // "(fastest)"/"(slowest)" at the limits). Unlike AniStation the rate
-  // PERSISTS across streams here — Krira's speed is a user setting
+  // PERSISTS across streams here — VertexTV's speed is a user setting
   // (savePrefs), not a per-episode one.
   P._setSpeed = function (s) {
     const want = Math.round(s * 100) / 100;
@@ -1250,7 +1261,7 @@
   // itself and document.fullscreenElement can read null while
   // fullscreen is active. The fullscreenchange event keeps fsOn in
   // sync. A failed requestFullscreen MUST reset fsOn (v0.4.2 bug fix).
-  // The fullscreen element is #player-root (Krira), not the document.
+  // The fullscreen element is #player-root (VertexTV), not the document.
   P._toggleFullscreen = function () {
     if (P._fsOn) {
       P._fsOn = false;
@@ -1423,7 +1434,7 @@
         html += P._popOpt(label, sub(l.height), P.qualityPick === i, 'data-q="' + i + '"');
       });
     } else if (kind === 'server') {
-      // Krira's server list (app.js play flow): name + measured latency
+      // VertexTV's server list (app.js play flow): name + measured latency
       // beside it, Fastest badge on the fastest. A server with no
       // measurement yet shows no latency value — never a fake number.
       // Unavailable servers carry their real failure reason.
@@ -1542,7 +1553,7 @@
     // Keyboard shortcuts — collapsed by default; the header toggles
     // the list in place, state persists in localStorage so a re-render
     // never resets the user's choice.
-    const keysOpen = (() => { try { return localStorage.getItem('krira.player.keysOpen') === '1'; } catch { return false; } })();
+    const keysOpen = (() => { try { return localStorage.getItem('vertex.player.keysOpen') === '1'; } catch { return false; } })();
     html += '<button type="button" class="p-keys-head" id="keysToggle" aria-expanded="' + keysOpen + '" aria-controls="keysList"><span>Keyboard shortcuts</span><span class="row-chev">' + SVG.chevronDown + '</span></button>';
     html += '<div class="p-keys-list' + (keysOpen ? ' open' : '') + '" id="keysList">'
       + KEYS_HELP.map(([k, a]) => '<div class="p-sheet-row"><div class="row-head"><div><div class="lbl">' + escHtml(k) + '</div></div></div><div class="val">' + escHtml(a) + '</div></div>').join('') + '</div>';
@@ -1557,7 +1568,7 @@
       const open = keysToggle.getAttribute('aria-expanded') !== 'true';
       keysToggle.setAttribute('aria-expanded', String(open));
       els.sheetBody.querySelector('#keysList').classList.toggle('open', open);
-      try { localStorage.setItem('krira.player.keysOpen', open ? '1' : '0'); } catch { /* ignore */ }
+      try { localStorage.setItem('vertex.player.keysOpen', open ? '1' : '0'); } catch { /* ignore */ }
     };
     els.sheetBody.querySelectorAll('[data-pop]').forEach((b) => b.onclick = (e) => {
       e.stopPropagation();
@@ -1909,5 +1920,5 @@
   P.cycleAspect = P._cycleAspect;
   P.toggleFullscreen = P._toggleFullscreen;
   P.isFullscreen = function () { return P._fsOn; };
-  window.KriraPlayer = P;
+  window.VertexPlayer = P;
 })();

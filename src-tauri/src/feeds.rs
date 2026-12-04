@@ -1,4 +1,4 @@
-//! Krira TV data layer: encrypted CDN feeds + disk cache + commands.
+//! VertexTV data layer: encrypted CDN feeds + disk cache + commands.
 //!
 //! Data sources (verified live 2026-12-02):
 //!
@@ -550,7 +550,7 @@ pub async fn load_runtime_config(client: &reqwest::Client, cache_dir: &Path) -> 
     match load_config_feed(client, cache_dir, false).await {
         Ok(feed) => parse_runtime_config(&feed),
         Err(e) => {
-            eprintln!("[krira] config fetch failed, using defaults: {e}");
+            eprintln!("[vertex] config fetch failed, using defaults: {e}");
             RuntimeConfig::default()
         }
     }
@@ -919,7 +919,7 @@ pub async fn load_merged_live_feeds(
     let mirror = match mirror {
         Ok(m) => Some(m),
         Err(e) => {
-            eprintln!("[krira] mirror live feed unavailable, primary only: {e}");
+            eprintln!("[vertex] mirror live feed unavailable, primary only: {e}");
             None
         }
     };
@@ -1121,7 +1121,7 @@ pub async fn load_merged_channels_feed(
     let mirror = match mirror {
         Ok(m) => Some(m),
         Err(e) => {
-            eprintln!("[krira] mirror channels feed unavailable, primary only: {e}");
+            eprintln!("[vertex] mirror channels feed unavailable, primary only: {e}");
             None
         }
     };
@@ -1254,11 +1254,11 @@ pub async fn get_scores(
                             write_cache(&state.cache_dir, SCORES_CACHE_FILE, &json);
                             return Ok(json);
                         }
-                        Err(e) => eprintln!("[krira] scores VPS decrypt failed: {e}"),
+                        Err(e) => eprintln!("[vertex] scores VPS decrypt failed: {e}"),
                     },
-                    Err(e) => eprintln!("[krira] scores VPS read failed: {e}"),
+                    Err(e) => eprintln!("[vertex] scores VPS read failed: {e}"),
                 },
-                Err(e) => eprintln!("[krira] scores VPS failed, CDN fallback: {e}"),
+                Err(e) => eprintln!("[vertex] scores VPS failed, CDN fallback: {e}"),
             }
             load_feed(
                 &state.api.client,
@@ -1685,7 +1685,7 @@ mod tests {
 
     #[test]
     fn app_version_matches_cargo() {
-        assert_eq!(app_version(), "0.3.3");
+        assert_eq!(app_version(), "0.4.0");
     }
 
     #[tokio::test]
@@ -1696,7 +1696,7 @@ mod tests {
         // currently all empty while the mirror's are populated.
         // Prints counts only, never tokens or URLs.
         let client = ApiClient::new().client;
-        let dir = std::env::temp_dir().join("krira-live-test-primary");
+        let dir = std::env::temp_dir().join("vertex-live-test-primary");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let feed = load_live_feed(&client, &dir, true)
@@ -2030,7 +2030,7 @@ mod tests {
     #[ignore]
     async fn live_feeds_fetch_and_decrypt() {
         let client = ApiClient::new().client;
-        let dir = std::env::temp_dir().join("krira-live-test-feeds");
+        let dir = std::env::temp_dir().join("vertex-live-test-feeds");
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = fetch_feed(&client, "/001_config.json")
             .await
@@ -2092,7 +2092,7 @@ mod tests {
     #[ignore]
     async fn step0_mixed_availability_scan() {
         let client = ApiClient::new().client;
-        let dir = std::env::temp_dir().join("krira-mixed-scan");
+        let dir = std::env::temp_dir().join("vertex-mixed-scan");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let (result, _merged) = load_merged_live_feeds(&client, &dir, true)

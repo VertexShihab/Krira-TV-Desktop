@@ -1,4 +1,4 @@
-/* Krira TV Desktop — dark sports theme.
+/* VertexTV — dark sports theme.
    Slim glass title bar (logo, search icon, theme switch, min/max/close)
    + left sidebar rail (sections, MATCHES filter with count badges),
    A2 Skyline light theme (sky-blue accent) / dark theme sharing the
@@ -120,7 +120,10 @@ input, select { font-family: inherit; }
    mark at only ~14px wide. The tight viewBox in logo.svg makes the art
    fill this box, so the mark reads at the same scale as the 19px name
    and the 30px title-bar buttons.) */
-.brand-logo { display: block; -webkit-user-drag: none; width: 24px; height: 24px; }
+.brand-logo { display: block; -webkit-user-drag: none; width: 24px; height: 24px;
+  /* The logo is the white-tile mark in both themes (v0.4.0); a soft
+     shadow keeps the tile edge defined on the light sidebar wash. */
+  filter: drop-shadow(0 1px 2px rgba(10, 40, 80, 0.18)); }
 .brand-name { font-weight: 800; font-size: 19px; letter-spacing: 0.2px; }
 .tb-right { display: flex; align-items: center; gap: 8px; margin-left: auto; position: relative; flex: none; }
 

@@ -547,12 +547,12 @@ pub async fn start_proxy(state: Arc<ProxyState>) -> Result<u16, String> {
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
                         if let Err(e) = handle_conn(stream, st).await {
-                            eprintln!("[krira-proxy] connection error: {e}");
+                            eprintln!("[vertex-proxy] connection error: {e}");
                         }
                     });
                 }
                 Err(e) => {
-                    eprintln!("[krira-proxy] accept error: {e}");
+                    eprintln!("[vertex-proxy] accept error: {e}");
                     break;
                 }
             }
@@ -776,7 +776,7 @@ async fn handle_head(
     let mut resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[krira-proxy] upstream fetch failed: {e}");
+            eprintln!("[vertex-proxy] upstream fetch failed: {e}");
             respond(stream, 502, "text/plain", upstream_error_body().as_bytes()).await?;
             return Ok(true);
         }
@@ -851,7 +851,7 @@ async fn handle_head(
                 stream_ended = true;
             }
             Err(e) => {
-                eprintln!("[krira-proxy] upstream read failed: {e}");
+                eprintln!("[vertex-proxy] upstream read failed: {e}");
                 respond(stream, 502, "text/plain", upstream_error_body().as_bytes()).await?;
                 return Ok(true);
             }
@@ -865,7 +865,7 @@ async fn handle_head(
                 break;
             }
             Err(e) => {
-                eprintln!("[krira-proxy] upstream read failed: {e}");
+                eprintln!("[vertex-proxy] upstream read failed: {e}");
                 respond(stream, 502, "text/plain", upstream_error_body().as_bytes()).await?;
                 return Ok(true);
             }

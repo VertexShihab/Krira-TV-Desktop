@@ -1,4 +1,4 @@
-// Krira TV Desktop — renderer.
+// VertexTV — renderer.
 // All data comes from the Rust backend via Tauri commands; nothing is
 // hardcoded and no feed/stream URL, key or repo path appears in this file.
 // Stream URLs are runtime data only — they are never written to disk by
@@ -79,9 +79,9 @@ function mockInvoke(cmd, args) {
       ]);
     }
     case 'get_config':
-      return Promise.resolve({ app_name: 'Krira TV', dynamic_keys_required: false, dynamic_keys_available: true });
+      return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.3.3');
+      return Promise.resolve('0.4.0');
     case 'resolve_stream':
     case 'resolve_channel': {
       const u = new URLSearchParams(location.search).get('mockStream');
@@ -260,6 +260,24 @@ const els = {
 
 const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', iptv: 'view-iptv', settings: 'view-settings' };
 
+/* One-time localStorage key migration (v0.4.0 rename): copy each legacy
+   krira.* value to its vertex.* key when the new key is absent. This
+   only helps when the webview profile survived the rename (dev/mock
+   runs in a browser); with the new app identifier the shipped app gets
+   a fresh webview profile, so favourites/theme/quality start empty
+   there. IPTV playlists migrate on the Rust side instead (main.rs). */
+function migrateLegacyKeys(keys) {
+  for (const key of keys) {
+    try {
+      if (localStorage.getItem('vertex.' + key) === null) {
+        const legacy = localStorage.getItem('krira.' + key);
+        if (legacy !== null) localStorage.setItem('vertex.' + key, legacy);
+      }
+    } catch { /* private mode */ }
+  }
+}
+migrateLegacyKeys(['favs', 'quality', 'forceLow', 'theme']);
+
 const state = {
   tab: 'home',
   events: { live: [], upcoming: [], ended: [] },
@@ -270,7 +288,7 @@ const state = {
   sportFilter: 'all',
   query: '',
   favOnly: false,
-  favourites: new Set(JSON.parse(localStorage.getItem('krira.favs') || '[]')),
+  favourites: new Set(JSON.parse(localStorage.getItem('vertex.favs') || '[]')),
   channels: [],
   channelCategories: [],
   channelCategory: 'all',
@@ -279,7 +297,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.3.3',
+  version: '0.4.0',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // IPTV (v0.3.3): saved playlists, the open browser playlist, the
@@ -294,8 +312,8 @@ const state = {
     episodes: {}, // series id -> [episodes]
     epg: {}, // channel id -> [programmes]
   },
-  qualityPref: localStorage.getItem('krira.quality') || 'auto',
-  forceLow: localStorage.getItem('krira.forceLow') === '1',
+  qualityPref: localStorage.getItem('vertex.quality') || 'auto',
+  forceLow: localStorage.getItem('vertex.forceLow') === '1',
 };
 
 function toast(msg) {
@@ -309,8 +327,8 @@ function toast(msg) {
    The boot script in <head> already applied the saved theme before
    first paint; this only wires the title-bar toggle. The button shows
    the theme you switch TO (sun in dark mode, moon in light mode).
-   Persisted as krira.theme in localStorage. */
-const THEME_KEY = 'krira.theme';
+   Persisted as vertex.theme in localStorage. */
+const THEME_KEY = 'vertex.theme';
 const THEME_SVG = {
   sun: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
   moon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>',
@@ -410,8 +428,8 @@ if (els.tbWinMin && els.tbWinMax && els.tbWinClose) {
       // pattern): in the player the maximise button is a fullscreen
       // entry, like F and the title-bar double-click. Outside the
       // player the plain toggleMaximize still applies.
-      if (window.KriraPlayer && window.KriraPlayer.isPlayerOpen && window.KriraPlayer.isPlayerOpen()) {
-        window.KriraPlayer.toggleFullscreen();
+      if (window.VertexPlayer && window.VertexPlayer.isPlayerOpen && window.VertexPlayer.isPlayerOpen()) {
+        window.VertexPlayer.toggleFullscreen();
         return;
       }
       try { await w.toggleMaximize(); await syncTbWinMax(); syncTbWinMaxSoon(); } catch { /* no window api */ }
@@ -445,8 +463,8 @@ if (els.tbWinMin && els.tbWinMax && els.tbWinClose) {
     if (e.target.closest('button, input, textarea, a, select, [data-tauri-drag-region="false"]')) return;
     // Title-bar double-click in the player = fullscreen (AniStation),
     // not maximise — same entry as F and the maximise button.
-    if (window.KriraPlayer && window.KriraPlayer.isPlayerOpen && window.KriraPlayer.isPlayerOpen()) {
-      window.KriraPlayer.toggleFullscreen();
+    if (window.VertexPlayer && window.VertexPlayer.isPlayerOpen && window.VertexPlayer.isPlayerOpen()) {
+      window.VertexPlayer.toggleFullscreen();
       return;
     }
     const w = tbWindow();
@@ -456,7 +474,7 @@ if (els.tbWinMin && els.tbWinMax && els.tbWinClose) {
 }
 
 function saveFavs() {
-  localStorage.setItem('krira.favs', JSON.stringify([...state.favourites]));
+  localStorage.setItem('vertex.favs', JSON.stringify([...state.favourites]));
 }
 
 function esc(s) {
@@ -579,8 +597,8 @@ function syncNavButtons() {
 }
 
 function openPlayerEntry(play) {
-  window.KriraPlayer.setQualityPref(state.qualityPref, state.forceLow);
-  window.KriraPlayer.open({ title: play.title, sub: play.sub, isLive: play.isLive, streams: play.streams, streamIndex: play.index || 0 });
+  window.VertexPlayer.setQualityPref(state.qualityPref, state.forceLow);
+  window.VertexPlayer.open({ title: play.title, sub: play.sub, isLive: play.isLive, streams: play.streams, streamIndex: play.index || 0 });
 }
 
 // Drop the (single) player entry wherever it sits — opening a new
@@ -605,9 +623,9 @@ function applyNav(entry) {
   // with suppression, so P.onClose does not step the pointer a second
   // time. Mini mode is exempt: the corner player keeps playing while
   // the user browses, and a tab click there must not kill it.
-  if (window.KriraPlayer && window.KriraPlayer.isPlayerOpen && window.KriraPlayer.isPlayerOpen()) {
+  if (window.VertexPlayer && window.VertexPlayer.isPlayerOpen && window.VertexPlayer.isPlayerOpen()) {
     suppressOnClose = true;
-    try { window.KriraPlayer.close(); } finally { suppressOnClose = false; }
+    try { window.VertexPlayer.close(); } finally { suppressOnClose = false; }
   }
   switchTab(entry.tab);
   syncNavButtons();
@@ -661,7 +679,7 @@ function onPlayerClosed() {
   }
   syncNavButtons();
 }
-if (window.KriraPlayer) window.KriraPlayer.onClose = onPlayerClosed;
+if (window.VertexPlayer) window.VertexPlayer.onClose = onPlayerClosed;
 
 // --- home: live events ------------------------------------------------------
 
@@ -1122,7 +1140,7 @@ function prefetchEvent(ev) {
 // --- direct play (v0.3.1) + instant player (v0.3.1) ----------------------
 // Match click plays directly with the best server — there is no stream
 // picker any more. INSTANT PLAYER: the shell opens SYNCHRONOUSLY in
-// the click handler (playStreams → KriraPlayer.open unhides the root
+// the click handler (playStreams → VertexPlayer.open unhides the root
 // before its first await) — the latency race NEVER gates the shell.
 // The race keeps running behind the spinner: when it settles, the
 // player's list is re-sorted by measured latency (resortStreams) so
@@ -1152,7 +1170,7 @@ async function playOptions(options, playCtx, racePromise) {
   if (racePromise) {
     racePromise.catch(() => null).then((race) => {
       if (race && race.done) {
-        race.done.then(() => { if (window.KriraPlayer) window.KriraPlayer.resortStreams(); });
+        race.done.then(() => { if (window.VertexPlayer) window.VertexPlayer.resortStreams(); });
       }
     });
   }
@@ -1484,7 +1502,7 @@ async function loadScores(force) {
 
 // --- IPTV (v0.3.3) ------------------------------------------------------------
 // The user's own M3U / Xtream Codes playlists. Playlists persist in
-// the Rust app-data file (krira_iptv.json) and survive restarts;
+// the Rust app-data file (vertex_iptv.json) and survive restarts;
 // channels are fetched fresh on open/refresh and live only in Rust
 // memory. Playback reuses the existing player (playStreams) —
 // resolve goes through iptv_resolve_channel, which registers a
@@ -1844,7 +1862,7 @@ async function refreshAll() {
 }
 
 function applySettingsToPlayer() {
-  if (window.KriraPlayer) window.KriraPlayer.setQualityPref(state.qualityPref, state.forceLow);
+  if (window.VertexPlayer) window.VertexPlayer.setQualityPref(state.qualityPref, state.forceLow);
 }
 
 // --- wiring -------------------------------------------------------------------
@@ -1885,13 +1903,13 @@ els.qualityPref.value = state.qualityPref;
 els.forceLow.checked = state.forceLow;
 els.qualityPref.addEventListener('change', () => {
   state.qualityPref = els.qualityPref.value;
-  localStorage.setItem('krira.quality', state.qualityPref);
+  localStorage.setItem('vertex.quality', state.qualityPref);
   applySettingsToPlayer();
   toast('Preferred quality: ' + (state.qualityPref === 'auto' ? 'Auto' : state.qualityPref + 'p'));
 });
 els.forceLow.addEventListener('change', () => {
   state.forceLow = els.forceLow.checked;
-  localStorage.setItem('krira.forceLow', state.forceLow ? '1' : '0');
+  localStorage.setItem('vertex.forceLow', state.forceLow ? '1' : '0');
   applySettingsToPlayer();
   toast(state.forceLow ? 'Force low quality on' : 'Force low quality off');
 });
