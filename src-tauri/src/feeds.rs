@@ -1685,7 +1685,7 @@ mod tests {
 
     #[test]
     fn app_version_matches_cargo() {
-        assert_eq!(app_version(), "0.4.1");
+        assert_eq!(app_version(), "0.4.2");
     }
 
     #[tokio::test]

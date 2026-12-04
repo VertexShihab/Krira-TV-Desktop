@@ -108,6 +108,24 @@
   const RECOVER_MEDIA_MAX = 2; // recoverMediaError attempts before escalating
   const RECOVER_RERESOLVE_BACKOFF_MS = [1000, 3000, 8000];
   const RECOVER_WINDOW_MS = 75000; // whole budget must fit in this window
+  // Clean-playback budget reset (reconnect-overlay bug, 2026-12-04):
+  // the old rule reset the budget only after 60 s since the last
+  // recovery NOTE, so a panel dropping the stream every ~25-40 s —
+  // each drop recovered, each recovery played fine — accumulated
+  // attempts until the error card appeared over live playback
+  // (measured: error on the 4th drop at 25 s spacing, 25 s of buffer
+  // still ahead). 15 s of CONTINUOUS progress after a recovery is
+  // proof it worked and earns a fresh budget; drops closer together
+  // than that still accumulate and surface the card.
+  const RECOVER_CLEAN_MS = 15000;
+  // A re-resolve / failover / error decision made while the buffer is
+  // still playing is DEFERRED until the buffer runs low (or data
+  // starts flowing again, which cancels it): switching immediately
+  // discarded up to 30 s of healthy buffer and painted
+  // "Reconnecting…" over advancing frames. The cap bounds how long a
+  // pre-resolved session may sit unused.
+  const RECOVER_DEFER_MAX_MS = 20000;
+  const RECOVER_DEFER_BUFFER_S = 2.5; // execute when buffer ahead <= this
   const ERR_TITLE_DEFAULT = 'This stream could not be played';
   const ERR_BODY_DEFAULT = 'The stream may be offline right now. Try another stream, or pick a different match or channel.';
   const IDLE_MS = 3000; // AniStation: 3 s of no mouse movement auto-hides chrome
@@ -219,6 +237,24 @@
     _recoverSince: 0,      // performance.now() the budget window opened
     _recoverLastAt: 0,     // performance.now() of the last recovery action
     _recoveringLoad: false, // next _loadStream is a recovery re-resolve
+    _recoverActive: false,  // a recovery is in progress (overlay may paint when stalled)
+    _recoverPhase: null,    // 'scheduled' | 'pending' | 'acted' | 'loading' | null
+    _recoverBufAt: 0,       // buffered.end when the recovery was noted (data-flow proof)
+    _recoverActionAt: 0,    // performance.now() the recovery action ran / load started
+    _pendingRecovery: null, // deferred { kind, next, title, body, bufEndAt, deadline, gen }
+    _preResolving: false,   // a re-resolve resolve() is in flight (old stream untouched)
+    _recoverToken: 0,       // bumped on reset: stale async recovery continuations abort
+    _cleanSince: 0,         // performance.now() continuous clean progress began (0 = none)
+    _recoverCleanMs: RECOVER_CLEAN_MS, // field so tests can shrink it
+    _lastProgressAt: 0,     // performance.now() of the last observed playhead advance
+    _lastProgressTime: 0,   // currentTime at that observation
+    _watchPrevTime: null,   // previous watchdog tick's currentTime sample
+    _watchPrevAt: 0,        // performance.now() of that sample
+    _loadInFlight: false,   // _loadStream resolving/attaching, no progress yet
+    _loadStartedAt: 0,
+    _errorVisible: false,   // own flag (DOM class is not readable in every stub/engine)
+    _userPaused: false,     // pause came from the user, not the engine/EOF
+    _selfPausedSince: 0,    // performance.now() the element paused itself mid-live
     // Backoff/window values (constants above; a field so tests can
     // shrink them instead of waiting out real seconds).
     _recoverBackoffMs: { inplace: RECOVER_INPLACE_BACKOFF_MS, reresolve: RECOVER_RERESOLVE_BACKOFF_MS },
@@ -354,6 +390,7 @@
     P._autoCapAt = 0;
     P._autoCapLevel = -1;
     P._resetRecovery();
+    P._userPaused = false;
     P._stopping = false;
     els.root.hidden = false;
     els.root.classList.remove('idle');
@@ -370,7 +407,9 @@
     // Live streams have no meaningful seek, but the seek row STAYS
     // visible (P-03): the time label reads LIVE and the track is
     // display-only — hiding the whole row hid the clock too (D-09).
-    els.error.classList.add('hidden');
+    P._hideError();
+    P._lastProgressAt = 0;
+    P._lastProgressTime = 0;
     els.spinner.classList.add('on');
     P._setStage('Resolving…');
     els.video.playbackRate = P.speed;
@@ -395,6 +434,9 @@
       if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
     }
     P._stopPlayback();
+    P._resetRecovery();
+    P._loadInFlight = false;
+    P._hideError();
     P.closeMenu();
     els.root.hidden = true;
     clearTimeout(P._idle);
@@ -409,6 +451,7 @@
   P._stopPlayback = function () {
     P._stopping = true;
     if (P._recoverTimer) { clearTimeout(P._recoverTimer); P._recoverTimer = null; }
+    P._pendingRecovery = null;
     clearTimeout(P._stallTimer);
     P._stopWatchdog();
     P._setStage(null);
@@ -426,14 +469,170 @@
     P._showErrorWith(ERR_TITLE_DEFAULT, ERR_BODY_DEFAULT);
   };
 
+  // --- playback-progress truth (reconnect-overlay bug) ---
+  // The "Reconnecting…" stage and the error card used to be painted
+  // the moment a recovery was DECIDED and cleared only by the
+  // <video> `playing` event. With up to 30 s of buffer ahead, a fatal
+  // error / live EOF lands while frames are still advancing, the
+  // in-place retry succeeds without playback ever stalling, `playing`
+  // never refires, and the overlay sat over healthy video
+  // indefinitely (measured: 35/35 watchdog ticks over 70 s of healthy
+  // progress). Progress is therefore tracked explicitly and gates
+  // every overlay: nothing paints while the playhead is advancing,
+  // and any observed advance clears spinner, stage and error card.
+  P._bufEnd = function () {
+    const v = els.video;
+    try { return v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0; }
+    catch (_) { return 0; }
+  };
+
+  P._bufferAhead = function () {
+    return Math.max(0, P._bufEnd() - (els.video.currentTime || 0));
+  };
+
+  // True only on observed playhead advance (watchdog / timeupdate /
+  // playing), never on readyState alone: a frozen frame at
+  // readyState 4 is not progress, and a playing stream whose
+  // buffered ranges report empty still is.
+  P._isProgressing = function (now) {
+    const v = els.video;
+    return !els.root.hidden && !!P.ctx && !v.paused && !v.ended
+      && v.readyState >= 2 && !!P._lastProgressAt
+      && (now || performance.now()) - P._lastProgressAt <= 3500;
+  };
+
+  P._hideError = function () {
+    P._errorVisible = false;
+    els.error.classList.add('hidden');
+  };
+
+  // One observed playhead advance: clears every loading/error
+  // overlay immediately (first frame/progress after a reconnect,
+  // not the next stall-resume cycle), completes an acted/loading
+  // recovery, and runs the clean-playback budget reset.
+  P._noteProgress = function (now) {
+    now = now || performance.now();
+    P._lastProgressAt = now;
+    P._lastProgressTime = els.video.currentTime || 0;
+    P._loadInFlight = false;
+    els.spinner.classList.remove('on');
+    P._setStage(null);
+    P._hideError();
+    if (P._recoverPhase === 'acted' || P._recoverPhase === 'loading') {
+      P._recoverPhase = null;
+      P._recoverActive = false;
+      if ((P._recoverInplace || P._recoverReresolve) && !P._cleanSince) P._cleanSince = now;
+    } else if (!P._recoverActive && (P._recoverInplace || P._recoverReresolve) && !P._cleanSince) {
+      P._cleanSince = now;
+    }
+    // Sustained clean progress after a recovery earns a fresh
+    // budget (see RECOVER_CLEAN_MS); a deferred error decision is
+    // cancelled by the same proof — the stream recovered on its own.
+    if (P._cleanSince && now - P._cleanSince >= P._recoverCleanMs
+      && (P._recoverInplace || P._recoverReresolve
+        || (P._pendingRecovery && P._pendingRecovery.kind === 'error'))) {
+      P._resetRecovery();
+    }
+  };
+
+  // The stream recovered without (or before) our action: data is
+  // flowing again, so cancel the pending/scheduled recovery instead
+  // of killing a healthy stream to "fix" it.
+  P._recoverySucceeded = function (now) {
+    P._pendingRecovery = null;
+    P._recoverPhase = null;
+    P._recoverActive = false;
+    // Fresh clean clock (or none): a stale cleanSince from an
+    // earlier cancelled decision must not cancel the next one.
+    P._cleanSince = (P._recoverInplace || P._recoverReresolve)
+      ? (now || performance.now()) : 0;
+    els.spinner.classList.remove('on');
+    P._setStage(null);
+  };
+
+  // Defer a re-resolve / failover / error decision made while the
+  // buffer is still playing. Executed by _checkPendingRecovery when
+  // the buffer runs low or progress stops; cancelled when new data
+  // flows (buffered.end advances past the defer point).
+  P._deferRecovery = function (kind, opts) {
+    if (P._pendingRecovery) return; // an earlier decision is still in flight
+    const now = performance.now();
+    P._pendingRecovery = {
+      kind,
+      next: opts && opts.next != null ? opts.next : -1,
+      title: opts && opts.title, body: opts && opts.body,
+      bufEndAt: P._bufEnd(),
+      deadline: now + RECOVER_DEFER_MAX_MS,
+      gen: P._gen,
+    };
+    P._recoverActive = true;
+    P._recoverPhase = 'pending';
+    P._cleanSince = kind === 'error' ? now : 0;
+    P._armStallTimer(20000); // backstop if progress checks stop firing
+  };
+
+  P._checkPendingRecovery = function (now, force) {
+    const p = P._pendingRecovery;
+    if (!p) return;
+    now = now || performance.now();
+    if (els.root.hidden || !P.ctx || p.gen !== P._gen) { P._pendingRecovery = null; return; }
+    // User pause: decide on resume, not over a still frame. An
+    // engine/EOF pause (mpegts.js pauses the element when the live
+    // connection ends and the buffer drains) is NOT a user pause —
+    // deferring for it froze the player silently forever: no
+    // spinner, no error card, no reconnect (measured on the TS
+    // drop-every-25 s fixture, 4th connection).
+    if (els.video.paused && P._userPaused) return;
+    // New data flowing + frames advancing: the stream recovered on
+    // its own — never kill it to complete a stale decision.
+    if (P._bufEnd() > p.bufEndAt + 2 && P._isProgressing(now)) {
+      P._recoverySucceeded(now);
+      return;
+    }
+    let execute = !!force || !P._isProgressing(now);
+    if (p.kind !== 'error') {
+      // Switch before the buffer empties so the attach gap lands at
+      // the freeze point, not on top of discarded healthy buffer.
+      // An error card, by contrast, waits for progress to actually
+      // stop — it must never cover advancing frames.
+      execute = execute || P._bufferAhead() <= RECOVER_DEFER_BUFFER_S || now >= p.deadline;
+    }
+    if (!execute) return;
+    P._pendingRecovery = null;
+    P._recoverActive = false;
+    P._recoverPhase = null;
+    if (p.kind === 'reresolve') P._recoverReResolve(true);
+    else if (p.kind === 'failover') P._doFailover(p.next);
+    else P._showErrorWith(p.title, p.body, true);
+  };
+
   // Error overlay with a specific title/body (DRM states, EME
   // missing). The generic _showError restores the default text, so a
   // stale specific message never survives a later generic failure.
-  P._showErrorWith = function (title, body) {
+  // While playback is progressing the card is DEFERRED, not shown:
+  // budget exhaustion decided over a playing buffer (the reported
+  // bug) must not cover live frames, and if data keeps flowing the
+  // decision is cancelled outright. It surfaces only once progress
+  // has genuinely stopped — the full failure ladder, completed.
+  P._showErrorWith = function (title, body, force) {
     if (els.root.hidden) return; // closed already — nothing to report on
+    if (!force && P._isProgressing()) {
+      P._deferRecovery('error', { title, body });
+      return;
+    }
+    P._pendingRecovery = null;
+    P._recoverActive = false;
+    P._recoverPhase = null;
+    P._cleanSince = 0;
+    P._loadInFlight = false;
+    if (P._recoverTimer) { clearTimeout(P._recoverTimer); P._recoverTimer = null; }
+    P._recoverToken++; // abort any in-flight pre-resolve continuation
+    P._preResolving = false;
     els.spinner.classList.remove('on');
+    P._setStage(null);
     if (els.errTitle) els.errTitle.textContent = title;
     if (els.errBody) els.errBody.textContent = body;
+    P._errorVisible = true;
     els.error.classList.remove('hidden');
   };
 
@@ -445,15 +644,29 @@
      proxy session, exactly what Back + reopen does), else the error
      overlay. One pending backoff timer at a time: duplicate fatal
      events while a retry is already scheduled are ignored, and the
-     stall timer re-arms instead of firing mid-recovery. */
+     stall timer re-arms instead of firing mid-recovery.
+     Overlay rule (reconnect-overlay bug): a recovery decision made
+     while frames are advancing paints NOTHING. The spinner/stage
+     appear only when playback actually stalls (`waiting`, or a
+     recovery note while not progressing), clear on the first
+     observed progress, and a deferred switch/error is cancelled if
+     data starts flowing again on its own. */
 
   P._resetRecovery = function () {
     if (P._recoverTimer) { clearTimeout(P._recoverTimer); P._recoverTimer = null; }
+    P._recoverToken++;
     P._recoverInplace = 0;
     P._recoverReresolve = 0;
     P._recoverSince = 0;
     P._recoverLastAt = 0;
     P._recoveringLoad = false;
+    P._recoverActive = false;
+    P._recoverPhase = null;
+    P._recoverBufAt = 0;
+    P._recoverActionAt = 0;
+    P._pendingRecovery = null;
+    P._preResolving = false;
+    P._cleanSince = 0;
   };
 
   // True while the budget window still has room for another attempt.
@@ -462,19 +675,35 @@
       || performance.now() - P._recoverSince <= P._recoverWindowMs;
   };
 
+  // A recovery is already scheduled / deferred / pre-resolving:
+  // duplicate triggers from the old engine are ignored. (A fatal
+  // from a NEW load after a re-resolve switch is not busy — phase
+  // 'loading' with no timer — and still counts against the budget.)
+  P._recoverBusy = function () {
+    return !!P._recoverTimer || P._preResolving || !!P._pendingRecovery;
+  };
+
   P._recoverNote = function () {
     const now = performance.now();
     if (!P._recoverSince) P._recoverSince = now;
     P._recoverLastAt = now;
-    els.spinner.classList.add('on');
-    P._setStage('Reconnecting…');
+    P._recoverActive = true;
+    P._cleanSince = 0;
+    P._recoverBufAt = P._bufEnd();
+    // Paint only over a stalled picture. Over advancing frames the
+    // recovery runs silently; `waiting` paints it if the buffer
+    // actually drains, and progress clears it if it ever showed.
+    if (!P._isProgressing(now)) {
+      els.spinner.classList.add('on');
+      P._setStage('Reconnecting…');
+    }
   };
 
   // In-place retry with backoff (HLS startLoad / recoverMediaError).
   // `action` runs after the backoff if this stream is still current.
   P._recoverInPlace = function (kind, gen, action) {
     if (!P.ctx || els.root.hidden) return;
-    if (P._recoverTimer) return; // a retry is already scheduled
+    if (P._recoverBusy()) return; // a retry is already scheduled/deferred
     const cap = kind === 'media' ? RECOVER_MEDIA_MAX : P._recoverBackoffMs.inplace.length;
     if (P._recoverInplace >= cap || !P._recoverWindowOpen()) {
       P._escalateRecovery();
@@ -483,12 +712,39 @@
     const delay = P._recoverBackoffMs.inplace[Math.min(P._recoverInplace, P._recoverBackoffMs.inplace.length - 1)];
     P._recoverInplace++;
     P._recoverNote();
+    P._recoverPhase = 'scheduled';
     P._recoverTimer = setTimeout(() => {
       P._recoverTimer = null;
       if (gen !== P._gen || els.root.hidden || !P.ctx) return;
+      // Data flowing again on its own: startLoad() would abort the
+      // in-flight fragment of a stream that already recovered.
+      if (P._bufEnd() > P._recoverBufAt + 2 && P._isProgressing()) {
+        P._recoverySucceeded();
+        return;
+      }
       try { action(); } catch (_) { /* engine gone: stall timer is the backstop */ }
+      P._recoverPhase = 'acted';
+      P._recoverActionAt = performance.now();
       P._armStallTimer(20000);
     }, delay);
+  };
+
+  // Fail over to stream `next` (already chosen, current already
+  // marked tried). Shared by escalation and deferred execution.
+  P._doFailover = function (next) {
+    if (!P.ctx || els.root.hidden || next < 0 || !P.ctx.streams[next]) return;
+    const cur = P.ctx.streams[P.ctx.streamIndex];
+    P._toast('“' + ((cur && cur.label) || 'Server') + '” is not responding — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
+    P.ctx.streamIndex = next;
+    P._watchTrips = 0;
+    P._tpSamples = [];
+    P._renderMenu();
+    // Invalidate the abandoned load: its resolve may still return
+    // later, and without a new generation it would attach the old
+    // server over the new one (the post-resolve `gen !== P._gen`
+    // guard is the only thing standing between the two loads).
+    P._gen++;
+    P._loadStream(P._gen);
   };
 
   // Escalation once in-place retries are spent (or the engine has no
@@ -497,18 +753,18 @@
   // the error overlay.
   P._escalateRecovery = function () {
     if (!P.ctx || els.root.hidden) return;
-    if (P._recoverTimer) return;
+    if (P._recoverBusy()) return;
     if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
     const next = P._nextAvailableStream(P.ctx.streamIndex);
     if (next >= 0) {
-      const cur = P.ctx.streams[P.ctx.streamIndex];
-      P._toast('“' + ((cur && cur.label) || 'Server') + '” is not responding — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
-      P.ctx.streamIndex = next;
-      P._watchTrips = 0;
-      P._tpSamples = [];
-      P._renderMenu();
-      P._gen++; // invalidate the abandoned load (see _armStallTimer)
-      P._loadStream(P._gen);
+      // Buffer still playing: defer the switch until it runs low
+      // (or data flows again and cancels it) instead of discarding
+      // healthy buffer under a "Reconnecting…" overlay.
+      if (P._isProgressing() && P._bufferAhead() > RECOVER_DEFER_BUFFER_S) {
+        P._deferRecovery('failover', { next });
+        return;
+      }
+      P._doFailover(next);
       return;
     }
     if (P.ctx.reconnect) { P._recoverReResolve(); return; }
@@ -519,31 +775,82 @@
   // session / expired token) and load the same stream again after a
   // backoff. Budget exhausted -> error overlay (no server is left:
   // _escalateRecovery already checked, or this is single-stream).
-  P._recoverReResolve = function () {
+  // The fresh resolve runs BEFORE the old stream is touched: the
+  // old code stopped playback first and resolved second, so a failed
+  // re-resolve killed a stream that was still playing from buffer
+  // (measured: engine destroyed before the resolve result was known).
+  P._recoverReResolve = function (forceExecute) {
     if (!P.ctx || els.root.hidden) return;
-    if (P._recoverTimer) return; // already reconnecting
+    if (!forceExecute && P._recoverBusy()) return; // already reconnecting
     // The window caps repeat attempts, but never blocks the FIRST
     // re-resolve: slow failure shapes (segment stall: 15 s fragment
     // timeout per cycle) can burn the window on in-place retries,
     // and the fresh session is exactly what fixes those.
     if (P._recoverReresolve >= P._recoverBackoffMs.reresolve.length
       || (P._recoverReresolve > 0 && !P._recoverWindowOpen())) {
-      P._showError();
+      P._showError(); // deferred by _showErrorWith while progressing
+      return;
+    }
+    // Buffer still playing (live EOF / fatal over up to 30 s of
+    // buffer): defer the switch until the buffer runs low. No
+    // attempt is counted yet, nothing paints over the frames, and
+    // if data starts flowing again the decision is cancelled.
+    if (!forceExecute && P._isProgressing() && P._bufferAhead() > RECOVER_DEFER_BUFFER_S) {
+      P._deferRecovery('reresolve');
       return;
     }
     const delay = P._recoverBackoffMs.reresolve[P._recoverReresolve];
     P._recoverReresolve++;
     P._recoverNote();
+    P._recoverPhase = 'scheduled';
     if (P._recoverReresolve === 1) P._toast('Connection lost — reconnecting…');
     P._armStallTimer(20000); // recovery gets a fair window, not the old one
-    P._recoverTimer = setTimeout(() => {
+    const token = P._recoverToken;
+    P._recoverTimer = setTimeout(async () => {
       P._recoverTimer = null;
-      if (els.root.hidden || !P.ctx) return;
+      if (els.root.hidden || !P.ctx || token !== P._recoverToken) return;
       const stream = P.ctx.streams[P.ctx.streamIndex];
-      if (stream) { stream._resolved = null; stream.failReason = null; }
+      if (!stream) { P._showError(); return; }
+      // Pre-resolve with the old stream untouched. Only a proven
+      // fresh session replaces it; a failed resolve leaves whatever
+      // is still playing exactly as it was.
+      stream._resolved = null;
+      stream.failReason = null;
+      P._preResolving = true;
+      let resolved = null;
+      let resolveErr = null;
+      try { resolved = await stream.resolve(); } catch (e) { resolveErr = e; }
+      P._preResolving = false;
+      if (els.root.hidden || !P.ctx || token !== P._recoverToken) return;
+      if (resolveErr || !resolved || !(resolved.proxy_url || resolved.url)) {
+        if (resolveErr) {
+          const raw = (resolveErr && resolveErr.message ? resolveErr.message : String(resolveErr || 'resolve failed'))
+            .replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
+          stream.failReason = raw.slice(0, 60) || 'resolve failed';
+        }
+        if (P._isProgressing()) {
+          // Old stream still playing: a failed re-resolve must not
+          // kill it. Data flowing again = recovered, cancel; buffer
+          // draining = retry the resolve when it runs low.
+          if (P._bufEnd() > P._recoverBufAt + 2) { P._recoverySucceeded(); return; }
+          P._deferRecovery('reresolve');
+          return;
+        }
+        P._recoverReResolve(true); // next attempt, or the error card
+        return;
+      }
+      stream._resolved = resolved;
+      // Recovered on its own while we resolved: keep the healthy
+      // stream, drop the fresh session unused.
+      if (P._isProgressing() && P._bufEnd() > P._recoverBufAt + 2) {
+        P._recoverySucceeded();
+        return;
+      }
       P._watchTrips = 0;
       P._tpSamples = [];
       P._recoveringLoad = true; // _loadStream must not reset the budget
+      P._recoverPhase = 'loading';
+      P._recoverActionAt = performance.now();
       P._gen++; // old engine callbacks are stale from here on
       P._loadStream(P._gen);
     }, delay);
@@ -563,25 +870,18 @@
     clearTimeout(P._stallTimer);
     P._stallTimer = setTimeout(() => {
       if (els.root.hidden || !P.ctx) return;
-      if (els.video.readyState >= 2 || !els.error.classList.contains('hidden')) return;
-      if (P._recoverTimer) { P._armStallTimer(20000); return; } // mid-recovery
-      if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
-      const next = P._nextAvailableStream(P.ctx.streamIndex);
-      if (next >= 0) {
-        const cur = P.ctx.streams[P.ctx.streamIndex];
-        P._toast('“' + ((cur && cur.label) || 'Server') + '” is not responding — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
-        P.ctx.streamIndex = next;
-        P._watchTrips = 0;
-        P._tpSamples = [];
-        P._renderMenu();
-        // Invalidate the abandoned load: its resolve may still return
-        // later, and without a new generation it would attach the old
-        // server over the new one (the post-resolve `gen !== P._gen`
-        // guard is the only thing standing between the two loads).
-        P._gen++;
-        P._loadStream(P._gen);
+      if (P._errorVisible) return;
+      if (P._pendingRecovery) {
+        P._checkPendingRecovery();
+        if (P._pendingRecovery) P._armStallTimer(20000); // still playing: recheck later
         return;
       }
+      if (els.video.readyState >= 2) return;
+      if (P._isProgressing()) { P._armStallTimer(5000); return; } // readyState flicker, frames advancing
+      if (P._recoverTimer || P._preResolving) { P._armStallTimer(20000); return; } // mid-recovery
+      if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
+      const next = P._nextAvailableStream(P.ctx.streamIndex);
+      if (next >= 0) { P._doFailover(next); return; }
       if (P.ctx.reconnect) { P._recoverReResolve(); return; }
       P._showError();
     }, ms || (P._recoverSince ? 20000 : 30000));
@@ -624,6 +924,8 @@
     P._watchLastBuf = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
     P._watchLastAdvance = performance.now();
     P._watchLowRsSince = 0;
+    P._watchPrevTime = v.currentTime || 0;
+    P._watchPrevAt = performance.now();
     P._watchdog = setInterval(() => P._watchdogTick(), 2000);
   };
 
@@ -653,10 +955,48 @@
 
   P._watchdogTick = function () {
     const v = els.video;
-    if (els.root.hidden || v.paused || v.ended) return;
+    if (els.root.hidden) return;
+    // `ended` on a live stream is the same dead-stream state as the
+    // EOF self-pause (mpegts.js sets both as the buffer drains) —
+    // it must reach the backstop below, not early-return past it.
+    if (v.paused || v.ended) {
+      // A deferred recovery must still execute when the element
+      // paused itself at EOF; only a user pause holds it.
+      if (P._pendingRecovery && !P._userPaused) P._checkPendingRecovery();
+      // Self-pause backstop: the EOF event can be consumed by an
+      // earlier recovery decision that then cancels itself (buffer
+      // end still growing from the mpegts stash while the playhead
+      // catches up looks like data flowing), leaving a paused
+      // element at the end of a dead live stream with no event
+      // left to trigger anything — silent freeze, no overlay, no
+      // reconnect (measured on the TS drop fixture). A live stream
+      // that paused itself after playing is dead: escalate through
+      // the normal ladder (failover / re-resolve / error card).
+      if (!P._userPaused && P.ctx && P.ctx.isLive && !P._errorVisible
+        && !P._loadInFlight && !P._recoverActive && !P._pendingRecovery
+        && P._diag && P._diag.tFirstFrame) {
+        const nowP = performance.now();
+        if (!P._selfPausedSince) P._selfPausedSince = nowP;
+        else if (nowP - P._selfPausedSince > 4000) {
+          P._selfPausedSince = 0;
+          P._escalateRecovery();
+        }
+      } else {
+        P._selfPausedSince = 0;
+      }
+      return;
+    }
+    P._selfPausedSince = 0;
     P._sampleThroughput();
     const now = performance.now();
+    const t = v.currentTime || 0;
+    // Deferred recovery decisions are re-evaluated every tick,
+    // whatever the readyState: execute at low buffer / stopped
+    // progress, cancel when data flows again.
+    if (P._pendingRecovery) P._checkPendingRecovery(now);
     if (v.readyState < 2) {
+      P._watchPrevTime = t;
+      P._watchPrevAt = now;
       // Mid-play (a first frame has already rendered) with readyState
       // < 2 for > 20 s is a stall too — the pre-play stall timer is a
       // one-shot armed on `playing`, so once it has fired-and-returned
@@ -664,42 +1004,94 @@
       // playhead to an unbuffered position the element sits at
       // readyState 1 for 12+ s while the watchdog returns here on every
       // tick. Startup (no first frame yet) stays the timer's job.
-      if (P._diag && P._diag.tFirstFrame) {
+      // Trips are suppressed while a recovery/load is already in
+      // flight or the error card is up — the stall timer owns those
+      // states, and a trip behind them only discards their work.
+      if (P._diag && P._diag.tFirstFrame
+        && !P._recoverActive && !P._loadInFlight && !P._errorVisible) {
         if (!P._watchLowRsSince) P._watchLowRsSince = now;
         else if (now - P._watchLowRsSince > 20000) {
           P._watchLowRsSince = now;
           P._watchdogTrip(now);
         }
+      } else {
+        P._watchLowRsSince = 0;
       }
       return;
     }
     P._watchLowRsSince = 0;
-    const t = v.currentTime || 0;
-    const buf = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
-    // Progress counts only when the playhead advances INSIDE buffered
-    // data, or more data is buffered. hls.js nudges a stalled playhead
-    // forward to an unbuffered position (liveSyncOnStallIncrease /
-    // bufferNudgeOnStall) — that jump is not playback, and the old
-    // "currentTime advanced" check let each nudge reset the 10 s clock
-    // while the picture stayed frozen (measured: nudges 108 → 124 →
-    // 136 s with no frame rendered for 20 s).
-    const inBuffer = t <= buf + 0.05;
-    if ((inBuffer && t > P._watchLastTime + 0.05) || buf > P._watchLastBuf + 0.05) {
+    const bufLen = v.buffered.length;
+    const buf = bufLen ? v.buffered.end(bufLen - 1) : 0;
+    // Timeline reset (live TS discontinuity / mpegts remux restart /
+    // HLS discontinuity): currentTime and buffered.end jump BACK to
+    // a new timeline while playback continues normally. The old
+    // "advanced past the last value" check then saw no progress for
+    // minutes and tripped the ladder over a healthy picture
+    // (measured: trips to re-resolve within 40 s of normal advance
+    // after a 3600 -> 10 reset). Re-baseline instead; the next tick
+    // measures advance on the new timeline.
+    if (P._watchPrevTime != null && t < P._watchPrevTime - 1) {
       P._watchLastTime = t;
       P._watchLastBuf = buf;
       P._watchLastAdvance = now;
+      P._watchPrevTime = t;
+      P._watchPrevAt = now;
+      return;
+    }
+    // Progress = playhead advancing at a normal rate, or more data
+    // buffered. hls.js nudges a stalled playhead forward to an
+    // unbuffered position (liveSyncOnStallIncrease /
+    // bufferNudgeOnStall) — that JUMP is not playback, and a bare
+    // "currentTime advanced" check let each nudge reset the 10 s
+    // clock while the picture stayed frozen (measured: nudges
+    // 108 → 124 → 136 s with no frame rendered for 20 s). A nudge is
+    // a large delta in one tick with no new data; real playback
+    // advances by roughly elapsed x playbackRate. The rate check
+    // also keeps progress truthful when buffered ranges report
+    // empty mid-play (MSE eviction / mpegts live), where the old
+    // inside-buffer requirement tripped over advancing frames.
+    const prevDt = P._watchPrevTime == null ? 0 : t - P._watchPrevTime;
+    const prevElapsedS = P._watchPrevAt ? (now - P._watchPrevAt) / 1000 : 0;
+    const rate = Math.max(0.25, v.playbackRate || 1);
+    const normalAdvance = prevDt > 0.05
+      && prevDt <= prevElapsedS * rate + 1.5
+      && (t <= buf + 0.05 || !bufLen || buf > P._watchLastBuf + 0.05);
+    const bufAdvance = buf > P._watchLastBuf + 0.05;
+    P._watchPrevTime = t;
+    P._watchPrevAt = now;
+    if (normalAdvance || bufAdvance) {
+      P._watchLastTime = t;
+      P._watchLastBuf = buf;
+      P._watchLastAdvance = now;
+      if (normalAdvance) P._noteProgress(now);
       // An Auto ABR cap set by a watchdog trip lifts once the stream has
       // been healthy (forward buffer > 10 s) for 90 s after the cap: a
       // transient dip must not pin the rest of the match at a low level.
       // The cap is per-Hls-instance anyway — a new stream starts uncapped.
       if (P._autoCapAt && buf - t > 10 && now - P._autoCapAt > 90000) P._liftAutoCap();
-      // A stream that recovered and then played cleanly for 60 s has
-      // earned a fresh recovery budget for the next drop.
-      if ((P._recoverInplace || P._recoverReresolve) && P._recoverLastAt
-        && now - P._recoverLastAt > 60000) P._resetRecovery();
+      // Clean-playback budget reset lives in _noteProgress (15 s of
+      // continuous progress after a recovery), replacing the old
+      // 60 s-since-note rule that let successful recoveries
+      // accumulate into an error card over live playback.
       return;
     }
     if (now - P._watchLastAdvance <= 10000) return;
+    // No progress for > 10 s. While a recovery/load is in flight the
+    // stall timer owns escalation — except as a backstop: an acted
+    // recovery or a load that produced no progress for 25 s at
+    // readyState >= 2 (frozen frame, stall timer returns on
+    // readyState) escalates here instead of spinning forever.
+    if (P._errorVisible) return;
+    if (P._recoverPhase === 'acted' || P._recoverPhase === 'loading' || P._loadInFlight) {
+      const since = P._recoverActionAt || P._loadStartedAt || 0;
+      if (since && now - since > 25000) {
+        P._recoverActive = false;
+        P._recoverPhase = null;
+        P._loadInFlight = false;
+        P._escalateRecovery();
+      }
+      return;
+    }
     P._watchdogTrip(now);
   };
 
@@ -890,11 +1282,22 @@
   P._loadStream = async function (gen) {
     const stream = P.ctx.streams[P.ctx.streamIndex];
     if (!stream) { P._showError(); return; }
-    if (P._recoveringLoad) P._recoveringLoad = false;
+    const recovering = P._recoveringLoad;
+    if (recovering) P._recoveringLoad = false;
     else P._resetRecovery();
     P._stopPlayback();
+    if (recovering) {
+      // Budget/phase survive the switch; progress completes it.
+      P._recoverActive = true;
+      P._recoverPhase = 'loading';
+      if (!P._recoverActionAt) P._recoverActionAt = performance.now();
+    }
+    P._loadInFlight = true;
+    P._loadStartedAt = performance.now();
+    P._lastProgressAt = 0; // stale progress must not gate the new load's UI
+    P._lastProgressTime = 0;
     P._startWatchdog();
-    els.error.classList.add('hidden');
+    P._hideError();
     els.spinner.classList.add('on');
     P._setStage('Resolving…');
     // Arm the stall timer BEFORE the resolve: a resolve that hangs
@@ -918,6 +1321,8 @@
       const raw = (e && e.message ? e.message : String(e || 'resolve failed'))
         .replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
       stream.failReason = raw.slice(0, 60) || 'resolve failed';
+      if (gen !== P._gen || els.root.hidden) return; // closed/switched while resolving
+      P._loadInFlight = false;
       // Fail over to the next AVAILABLE server in picker order before
       // giving up: one dead server must not look like "nothing plays"
       // while a working server is listed beside it. Only when no
@@ -938,6 +1343,7 @@
     if (gen !== P._gen) return; // closed while resolving
     const url = resolved && (resolved.proxy_url || resolved.url);
     if (!url) {
+      P._loadInFlight = false;
       if (P.ctx.reconnect) { P._recoverReResolve(); return; }
       P._showError();
       return;
@@ -966,6 +1372,10 @@
     if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
     const next = P._nextAvailableStream(P.ctx.streamIndex);
     if (next >= 0) {
+      if (P._isProgressing() && P._bufferAhead() > RECOVER_DEFER_BUFFER_S) {
+        P._deferRecovery('failover', { next });
+        return;
+      }
       P._toast('“' + ((stream && stream.label) || 'Server') + '” cannot play here — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
       P.ctx.streamIndex = next;
       P._renderMenu();
@@ -1345,8 +1755,8 @@
 
   P._toggle = function () {
     const v = els.video;
-    if (v.paused) v.play().catch(() => P._autoplayBlocked());
-    else v.pause();
+    if (v.paused) { P._userPaused = false; v.play().catch(() => P._autoplayBlocked()); }
+    else { P._userPaused = true; v.pause(); }
   };
 
   P._paintPlay = function () {
@@ -1859,12 +2269,18 @@
     els.sheetClose.onclick = () => P.closeMenu();
     els.sheetBackdrop.onclick = () => P.closeMenu();
 
-    v.addEventListener('play', () => { P._paintPlay(); P._wake(); });
+    v.addEventListener('play', () => { P._userPaused = false; P._paintPlay(); P._wake(); });
     v.addEventListener('pause', () => { P._paintPlay(); P._wake(true); });
-    v.addEventListener('waiting', () => els.spinner.classList.add('on'));
+    v.addEventListener('waiting', () => {
+      // Playback actually stalled: NOW the reconnect overlay may
+      // paint. While frames were advancing it stayed hidden even
+      // though a recovery was already running behind the buffer.
+      els.spinner.classList.add('on');
+      if (P._recoverActive) P._setStage('Reconnecting…');
+      P._cleanSince = 0; // a stall breaks clean-playback continuity
+    });
     v.addEventListener('playing', () => {
-      els.spinner.classList.remove('on');
-      P._setStage(null);
+      P._noteProgress(); // clears spinner/stage/error, completes recovery
       // First frame (AniStation diagnostics): stamp it once per open so
       // the settings sheet can say "Stream started in Xs".
       if (P._diag && P._diag.tOpen && !P._diag.tFirstFrame) {
@@ -1876,9 +2292,27 @@
       // surfaced within 20 s instead of spinning forever.
       P._armStallTimer(20000);
     });
-    v.addEventListener('canplay', () => els.spinner.classList.remove('on'));
+    v.addEventListener('canplay', () => {
+      els.spinner.classList.remove('on');
+      P._setStage(null);
+      P._hideError();
+    });
     v.addEventListener('loadedmetadata', () => { P._paintTime(); });
-    v.addEventListener('timeupdate', () => P._paintTime());
+    v.addEventListener('timeupdate', () => {
+      P._paintTime();
+      // Progress truth at ~4 Hz: a recovery that succeeds without
+      // playback ever stalling never refires `playing`, so this (and
+      // the watchdog) is what clears its overlay immediately.
+      const t = v.currentTime || 0;
+      const dt = t - P._lastProgressTime;
+      if (!v.paused && v.readyState >= 2 && dt > 0.05 && dt < 5
+        && !P.scrubbing && P.pendingSeek == null) {
+        P._noteProgress();
+        if (P._pendingRecovery) P._checkPendingRecovery();
+      } else if (dt < 0 || dt >= 5 || v.readyState < 2) {
+        P._lastProgressTime = t; // seek / timeline jump: re-baseline, not progress
+      }
+    });
     v.addEventListener('progress', () => P._paintBuffer());
     v.addEventListener('error', () => {
       if (P._stopping || els.root.hidden || !P.ctx) return;
@@ -2094,7 +2528,7 @@
 
     els.btnRetry.onclick = () => {
       if (!P.ctx) return;
-      els.error.classList.add('hidden');
+      P._hideError();
       els.spinner.classList.add('on');
       // Retry re-tries the CURRENT server from scratch: the failover
       // history is cleared so a previously failed-over server is
