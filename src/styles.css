@@ -82,11 +82,13 @@ input, select { font-family: inherit; }
    Functional layer only (liquid-glass.md › The two layers): the bar is
    translucent glass over scrolling content — regular variant, 24px blur
    + saturate, hairline bottom edge, no solid fill. Light theme uses a
-   white glass fill. The bar holds ONLY brand, refresh, search icon,
-   theme switch and the window controls. */
+   white glass fill. The bar is 40px tall (v0.3.2, was 60px) and holds
+   ONLY back / forward / refresh, the search icon, theme switch and the
+   window controls. The brand lives in the sidebar now (v0.3.2) — the
+   top-bar brand was a duplicate. */
 #topbar {
-  display: flex; align-items: center; gap: 18px;
-  padding: 0 20px; height: 60px;
+  display: flex; align-items: center; gap: 12px;
+  padding: 0 12px; height: 40px;
   background: rgba(14, 20, 36, 0.72);
   backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
   border-bottom: 1px solid var(--border-soft);
@@ -98,23 +100,32 @@ input, select { font-family: inherit; }
   user-select: none; -webkit-user-select: none;
 }
 :root[data-theme="light"] #topbar { background: rgba(255, 255, 255, 0.72); }
-.brand { display: flex; align-items: center; gap: 9px; flex: none; }
+/* Back / forward / refresh (v0.3.2): the left group of the bar. The
+   brand used to sit here; the sidebar already carries logo + name, so
+   this is navigation instead. Refresh is the same #btnRefresh button
+   moved here from .tb-right (same id, so the app.js wiring is
+   untouched). */
+.tb-nav { display: flex; align-items: center; gap: 2px; flex: none; }
 .brand-mark { display: flex; }
 .brand-logo { display: block; -webkit-user-drag: none; }
 .brand-name { font-weight: 800; font-size: 19px; letter-spacing: 0.2px; }
-.brand-ver { color: var(--muted); font-size: 12px; font-weight: 600; margin-top: 3px; }
 .tb-right { display: flex; align-items: center; gap: 8px; margin-left: auto; position: relative; flex: none; }
 
 /* Icon button (title bar + nav row): one size, one stroke, quiet until
-   hovered. 36px hit target, 10px radius — a toolbar button, not a pill. */
+   hovered. 30px hit target, 10px radius — a toolbar button, not a pill.
+   (v0.3.2: 30px, was 36px — the 40px bar leaves no room for 36px.) */
 .icon-btn {
-  width: 36px; height: 36px; flex: none;
+  width: 30px; height: 30px; flex: none;
   display: inline-flex; align-items: center; justify-content: center;
   border: none; border-radius: 10px; background: transparent; color: var(--text);
   transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 .icon-btn:hover { background: var(--surface2); }
 .icon-btn:active { background: var(--border); }
+/* Back / forward at the ends of the history: quiet, unclickable, never
+   a dead-looking button — the disabled state is the affordance. */
+.icon-btn:disabled { opacity: 0.35; cursor: default; }
+.icon-btn:disabled:hover { background: transparent; }
 
 /* Expanding search (search-fields.md › search in a top toolbar): the
    pill is absolutely positioned inside .search-box, opening leftwards
@@ -126,7 +137,7 @@ input, select { font-family: inherit; }
 .search-box { position: relative; display: flex; flex: none; }
 .search-wrap {
   position: absolute; right: calc(100% + 8px); top: 50%;
-  width: 300px; height: 36px;
+  width: 300px; height: 30px;
   display: flex; align-items: center;
   background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
   transform: translateY(-50%) translateX(12px);
@@ -147,13 +158,13 @@ input, select { font-family: inherit; }
 .search-wrap:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
 .search-ico { position: absolute; left: 11px; color: var(--muted); pointer-events: none; flex: none; }
 #searchInput {
-  width: 100%; height: 36px; padding: 0 36px 0 34px; border: none; border-radius: 999px;
+  width: 100%; height: 30px; padding: 0 36px 0 34px; border: none; border-radius: 999px;
   background: transparent; color: var(--text);
   font-size: 14px; outline: none;
 }
 #searchInput::placeholder { color: var(--muted); }
 .search-close {
-  position: absolute; right: 2px; width: 32px; height: 32px; border-radius: 50%;
+  position: absolute; right: 2px; width: 28px; height: 28px; border-radius: 50%;
   color: var(--muted);
 }
 .search-close:hover { color: var(--text); }
@@ -190,10 +201,12 @@ input, select { font-family: inherit; }
 }
 :root[data-theme="light"] #sidebar { background: #e9f2f9; }
 /* Sidebar brand (v0.3.1): logo + name at the VERY TOP of the rail,
-   same mark and wordmark as the title bar. */
-.side-brand { display: flex; align-items: center; gap: 9px; padding: 2px 12px 16px; flex: none; }
+   same mark and wordmark as the title bar. (v0.3.2: the row is exactly
+   40px tall — the same height as the slimmed top bar — so the two
+   rows line up; the gap below the brand moved to .side-nav.) */
+.side-brand { display: flex; align-items: center; gap: 9px; height: 40px; padding: 0 12px; flex: none; }
 .app-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.side-nav { display: flex; flex-direction: column; gap: 2px; }
+.side-nav { display: flex; flex-direction: column; gap: 2px; margin-top: 12px; }
 .side-item {
   display: flex; align-items: center; gap: 11px;
   height: 40px; padding: 0 12px; border: none; border-radius: 10px;
@@ -237,7 +250,15 @@ input, select { font-family: inherit; }
 .side-ver { color: var(--muted); font-size: 12px; font-weight: 600; padding: 0 8px; }
 
 /* --- layout / views --- */
-#main { max-width: 1180px; margin: 0 auto; padding: 20px 20px 40px; }
+/* width: 100% is load-bearing (v0.3.2): #main is a flex item of the
+   column flex .app-main, and a flex item with AUTO cross-axis margins
+   does NOT stretch — its width collapses to fit-content. With only
+   max-width + margin: 0 auto the page shrank to the widest card's
+   max-content (~390px): the Highlights grid resolved its auto-fill to
+   ONE track and every card stacked in a single centred column, and
+   Channels did the same. width: 100% (capped by max-width, centred
+   by the auto margins) makes #main fill the content area again. */
+#main { width: 100%; max-width: 1180px; margin: 0 auto; padding: 20px 20px 40px; }
 .view-enter { animation: viewIn var(--slow) var(--ease); }
 @keyframes viewIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 .filter-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 8px; }
@@ -364,8 +385,16 @@ input, select { font-family: inherit; }
 .play-hint { color: var(--accent-soft); font-size: 12.5px; font-weight: 700; }
 .card .star { position: absolute; top: 10px; right: 10px; }
 
-/* highlights */
-.hl-grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+/* highlights (v0.3.2: 3 per row on a wide window, 2 per row below the
+   1160px breakpoint — 3 × ~280px cards + gaps need ~890px of grid
+   width, and the grid is viewport − sidebar − main padding, so 1160px
+   is where 3 columns stop fitting. Explicit repeat() counts, not
+   auto-fill: auto-fill is what let the pre-fix shrink-to-fit #main
+   collapse this grid to a single track.) */
+.hl-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 1160px) {
+  .hl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .hl-card { cursor: default; min-height: 0; }
 .hl-thumb { width: 100%; height: 140px; object-fit: cover; border-radius: 9px; background: var(--surface2); }
 .hl-thumb.logo-fallback {
@@ -456,13 +485,14 @@ input, select { font-family: inherit; }
    PLAYER — chrome rules ported from AniFam (round 8–10)
    ========================================================================== */
 /* Player mode (AniStation v0.5.2, P-01): the player sits BELOW the
-   60px app title bar, which stays visible above it but trimmed —
-   search and theme switch hide, brand + refresh + window controls
-   stay. In true fullscreen, or maximised + idle, the app bar hides
+   40px app title bar, which stays visible above it but trimmed —
+   back / forward / refresh, search and theme switch hide, window
+   controls stay. In true fullscreen, or maximised + idle, the app bar hides
    too (player-top-hidden) and the player expands to top: 0. */
 #player-root {
-  position: fixed; left: 0; right: 0; bottom: 0; top: 60px; z-index: 40; background: #000;
+  position: fixed; left: 0; right: 0; bottom: 0; top: 40px; z-index: 40; background: #000;
 }
+body.player-mode #topbar .tb-nav,
 body.player-mode #topbar .search-box,
 body.player-mode #topbar #btnTheme { display: none; }
 body.player-mode.player-top-hidden #topbar { display: none; }
@@ -745,7 +775,7 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 
 /* --- responsive --- */
 @media (max-width: 1080px) {
-  #topbar { padding: 0 14px; }
+  #topbar { padding: 0 10px; }
   #sidebar { width: 200px; }
   .search-wrap { width: 240px; }
   #main { padding: 16px 14px 32px; }
@@ -753,18 +783,21 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 @media (max-width: 760px) {
   /* Narrow rail: icons only, labels and count badges hidden. */
   #sidebar { width: 60px; padding: 14px 8px 12px; }
-  .side-brand { justify-content: center; padding: 2px 0 16px; }
+  .side-brand { justify-content: center; padding: 0; height: 40px; }
   .side-brand .brand-name { display: none; }
   .side-item { justify-content: center; padding: 0; }
   .side-item span, .side-match span:not(.live-dot):not(.side-count), .side-sec, .side-ver { display: none; }
   .side-match { justify-content: center; padding: 0; }
   .side-count { display: none; }
   .search-wrap { width: 200px; }
-  .brand-ver { display: none; }
   /* One card per row on a narrow rail — two would be unreadable. */
   .event-rows { grid-template-columns: 1fr; }
   .mc-score { font-size: 21px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
+  /* Highlights stay 2 per row here too: the .grid auto-fill rule
+     above would otherwise win over .hl-grid by source order (same
+     specificity) and re-introduce the single-track collapse. */
+  .hl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   /* (No volume rule here: the player volume slider is always
      visible — never hover-only, at any width.) */
 }

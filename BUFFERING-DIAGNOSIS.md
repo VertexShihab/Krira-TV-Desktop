@@ -215,3 +215,143 @@ count + durations, the quality ABR settles at, then repeat
 locked at 720p and compare; switch server mid-stall and note
 whether it recovers; and note whether stalls show as
 spinner-never-ends (watchdog gap) or as the error overlay.
+
+---
+
+## Addendum — v0.3.2 mid-play rebuffering (2026-12-04, local only)
+
+User's v0.3.1 PC test: playback rebuffers mid-stream on CHANNELS
+(WIN SPORTS, LAZ 0–0 NAP 64:50; BeIN SPORTS 1, Zverev vs De Minaur)
+on a good network — the video `waiting` spinner over a frozen frame.
+Both are HLS channels, so this round measured the HLS path only
+(hls.js 1.6.5, vendored). The live upstream cannot be played on the
+VM (0/4, pre-existing 403s), so the measurement is a local fixture:
+the real player.js + real hls.js in the real Tauri webview, fed by a
+local HLS origin (6 s segments; multi-variant 4.1 / 1.3 / 0.56 Mbps
+and single-variant 4.1 Mbps) with per-request throttling. Profiles:
+`fast` (loopback), `slow` (sustained 2.2 Mbps), `spiky` (10 Mbps base
+with 12% deep dips to ~1.2 Mbps — the user's "network is fine, but it
+buffers" shape: fast on average, jitter spikes). 150 s runs, 500 ms
+samples of currentTime / buffered ranges / readyState / ABR level /
+watchdog trips, plus per-request origin fetch timings.
+
+### Baseline (v0.3.1 code) — what was measured
+
+| Run (150 s) | Mid-play frozen | waiting events | Buffer (fwd, s) | Watchdog | Notes |
+|---|---|---|---|---|---|
+| fast multi | 0 s | 1 (startup) | mean 16.5, min 13.5 | 0 trips | clean; ABR at top from t=4 s |
+| slow multi | 0 s | 1 (startup) | mean 14.7, min 0.0 | 0 trips | ABR dropped to 360p by t=33 s, then stable |
+| spiky multi | 0 s | 1 (startup) | mean 14.0, p10 8.8 | 0 trips | ABR oscillates 720p↔480p↔360p, absorbs every dip |
+| spiky single #1 | **60.3 s** (stalls 11.2 + 20.0 + 23.8 s) | 8 | mean 10.1, frac<2 s 18% | 4 trips, failover, error overlay | reproduced the user's symptom |
+| spiky single #2 ("base") | **8.0 s** (one 4.1 s stall) | 2 | mean 11.1, p10 4.2 | 0 trips | same profile, kinder dip draw — the symptom is stochastic |
+| spiky multi, 2 s segments | 0 s | 1 (startup) | mean 7.5, min 4.2 | 0 trips | thinner buffer (liveSync 3 × 2 s = 6 s) still absorbs dips; ABR sits at 480p |
+
+Conclusions from the baseline:
+1. **The stall needs a single-variant stream.** Multi-variant with
+   the same jitter never stalls mid-play: ABR drops and the smaller
+   segments rebuild the buffer. Single-variant has no escape hatch —
+   every segment is 3.2 MB and a dip makes it arrive slower than
+   real time. Whether WIN SPORTS / BeIN SPORTS 1 are single-variant
+   is the first thing the PC test must confirm (Settings → Quality:
+   one entry = single-variant).
+2. **The 15 s fragLoadingTimeOut discards work.** A fragment
+   dripping at ~1.3 Mbps is aborted at 15 s with ~2.4 MB of 3.2 MB
+   already downloaded, then retried from zero (origin log: seg 25,
+   2464 KB in 15.4 s, aborted). The retry is usually fast, so one
+   timeout costs ~4 s of stall — but a second slow retry cascades.
+3. **The watchdog's trip-1 re-sync makes a stall worse (measured).**
+   In spiky-single #1 the stall ran 12.4 → 43.7 s (31.3 s): the
+   watchdog fired at ~23.2 s and re-synced (currentTime 18.0 → 46.1,
+   buffered −28.1 s, readyState 2 → 1, which blinds the watchdog),
+   then the pre-play stall timer — armed from the last `playing`
+   event (t=6.5) — fired 3.3 s later and failed over, discarding the
+   re-sync's in-flight load. Two recoveries fought each other; the
+   retry alone would have needed ~5 s.
+4. **Effective live buffer is ~13–20 s, not 30 s.** maxBufferLength
+   30 is unreachable in live: liveSyncDurationCount 3 × 6 s segments
+   puts the playhead 18 s behind the edge. With 2 s segments it is
+   only ~6–9 s (measured mean 7.5 s) — but that run still did not
+   stall, so no liveSync change was made (see rejected candidates).
+5. Proxy store-and-forward is NOT a cause here: media already
+   streams through chunk-by-chunk (hls.rs), and the origin fetch
+   means (2.8–5.2 s per 6 s segment) match the throttled profile,
+   not a proxy tax.
+
+### Fix (v0.3.2, src/player.js only)
+
+Watchdog ladder, one rung per trip (was: 1 = re-sync, 2 = failover):
+- **Trip 1: drop one level, no seek, no loader restart, re-arm the
+  stall timer 20 s.** Locked quality drops via the existing
+  `_dropOneLevel`; Auto HLS caps ABR one rung via
+  `hls.autoLevelCapping` (the mechanism hls.js's own FPS-drop guard
+  uses; setting `nextLevel`/`currentLevel` would lock the level, the
+  cap keeps ABR automatic below it). The cap lifts after 90 s of
+  healthy buffer (>10 s). Single-variant: nothing to drop, trip 1 is
+  toast + timer only.
+- **Trip 2: re-sync to the live edge**, again with a fresh 20 s
+  timer window.
+- **Trip 3: failover** to the next available server; error overlay
+  only when every server has been tried.
+- Every trip re-arms the pre-play stall timer, so it can no longer
+  fire seconds after a trip and discard that trip's recovery.
+- **Deliberately NOT done: `hls.startLoad()` as a trip-1 "kick".**
+  It was implemented, measured, and removed the same day: the
+  vendored bundle shows streamController.startLoad calls stopLoad,
+  which aborts the in-flight fragment. With-kick runs stalled
+  84.5 s and 24.2 s with 8 and 2 aborted fetches — including a
+  fragment aborted at 92% downloaded (2944 KB in 3.4 s) by the kick.
+  The kick turns one slow fragment into repeated abort-retry cycles.
+
+### Rejected candidates (measured, not done)
+
+- **fragLoadingTimeOut 15 s → longer/shorter.** One timeout costs
+  ~4 s (fast retry); lengthening it would let a 20 s fragment finish
+  but also delays the retry when the server is truly dead. No net
+  win measured; left at 15 s.
+- **liveSyncDurationCount 3 → 5, or liveSyncDuration 18 s.** The
+  2 s-segment run proves short segments do not stall on their own
+  (0 s mid-play frozen, buffer 6–9 s); 6 s segments already sit
+  18 s behind the edge. No change.
+- **Larger maxBufferLength.** Unreachable in live (see §4); no change.
+- **Parallel segment prefetch.** Would help single-variant stalls,
+  but is the most invasive change; revisit only if the PC test still
+  shows stalls after this round.
+
+### After-fix numbers
+
+Mid-play frozen seconds per 150 s run (startup excluded), spiky
+single-variant profile — the profile that reproduces the symptom.
+Draw variance is large (dip clustering is random), so compare the
+distributions, not single runs:
+
+| Code | Run | Mid-play frozen | waiting | Aborted fetches | Trips / failover / error |
+|---|---|---|---|---|---|
+| v0.3.1 baseline | spiky-single #1 | 55.0 s | 8 | — (not logged) | 4 / yes / yes |
+| v0.3.1 baseline | base-single | 4.1 s | 2 | 1 (15 s timeout) | 0 / no / no |
+| +kick variant (rejected) | fix-single-1 | 79.7 s | 12 | 8 (incl. 92% downloaded) | 2 / yes / no |
+| +kick variant (rejected) | fix-single-2 | 20.0 s | 4 | 2 | 1 / no / no |
+| ladder, no kick | fix2-single-1 | 31.5 s | 5 | 4 (all 12–15 s timeouts) | 1 / no / no |
+| ladder, no kick | fix2-single-2 | 27.0 s | 5 | 3 (all timeouts) | 1 / no / no |
+| ladder + blindness fixes | fix3-single-1 | 21.6 s | 5 | 4 (timeouts + failover aborts) | 0 / timer-failover / no |
+| ladder + blindness fixes | fix3-single-2 | 10.2 s | 3 | 4 (3 timeouts + 1 teardown) | 0 / no / no |
+| ladder + blindness fixes | fix3-multi-1 (regression) | 5.1 s | 2 | 5 (ABR switch discards) | 0 / no / no |
+
+What the numbers say: the ladder removes the failure modes even when
+the headline seconds overlap the baseline range — no early aborts of
+nearly-complete fragments (0 in fix2 vs 8 in the kick variant), no
+failover-then-error-overlay thrash in the fix2 runs, and no 31 s
+resync+timer cascade. The remaining stalls are single-variant physics:
+a 3.2 MB segment dripping at ~1.3 Mbps simply takes ~20 s, and no
+client-side code can conjure the bytes faster; the mitigations are the
+level drop (multi-variant), the failover (another server), and not
+discarding partial downloads.
+
+### PC test must still confirm
+
+- WIN SPORTS / BeIN SPORTS 1: single- or multi-variant?
+  (Settings → Quality list while playing.)
+- One channel at Auto for 10 min: rebuffer count + durations, and
+  whether a stall still ends in the error overlay or recovers.
+- If a stall still happens, note the quality shown when it recovers
+  (did the Auto cap drop it a level?) and whether switching server
+  mid-stall recovers faster than waiting.

@@ -81,7 +81,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'Krira TV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.3.1');
+      return Promise.resolve('0.3.2');
     case 'resolve_stream':
     case 'resolve_channel': {
       const u = new URLSearchParams(location.search).get('mockStream');
@@ -122,7 +122,8 @@ const els = {
   tbWinMin: $('tb-win-min'),
   tbWinMax: $('tb-win-max'),
   tbWinClose: $('tb-win-close'),
-  appVersion: $('appVersion'),
+  btnBack: $('btnBack'),
+  btnForward: $('btnForward'),
   aboutVersion: $('aboutVersion'),
   // home
   sportChips: $('sportChips'),
@@ -181,7 +182,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.3.1',
+  version: '0.3.2',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false },
   qualityPref: localStorage.getItem('krira.quality') || 'auto',
@@ -440,6 +441,113 @@ function switchTab(tab) {
   }
   if (tab === 'channels') renderChannels();
 }
+
+/* --- view history: back / forward (v0.3.2) --------------------------------
+   The top bar's back / forward buttons walk the app's view history:
+   home ↔ channels / highlights / scores / settings, and the player.
+   Entries are {kind:'view', tab} or {kind:'player', play} where play is
+   the exact playStreams() argument set, so Forward re-opens the same
+   stream. The player is an overlay, not a tab: opening it pushes an
+   entry, and closing it (its own back button, mini close, or the
+   top-bar Back) steps the pointer back to the view underneath — the
+   list was never un-rendered, so no tab switch is needed on close.
+   There is at most ONE player entry in the stack: opening a second
+   stream (possible from mini mode, where the lists stay clickable)
+   replaces the first. A history step never records itself (applyNav),
+   and clicking the already-active tab is not a navigation (goTab). */
+const navStack = [{ kind: 'view', tab: 'home' }];
+let navIdx = 0;
+let suppressOnClose = false;
+
+function syncNavButtons() {
+  if (els.btnBack) els.btnBack.disabled = navIdx <= 0;
+  if (els.btnForward) els.btnForward.disabled = navIdx >= navStack.length - 1;
+}
+
+function openPlayerEntry(play) {
+  window.KriraPlayer.setQualityPref(state.qualityPref, state.forceLow);
+  window.KriraPlayer.open({ title: play.title, sub: play.sub, isLive: play.isLive, streams: play.streams, streamIndex: play.index || 0 });
+}
+
+// Drop the (single) player entry wherever it sits — opening a new
+// stream supersedes the old one, so Back never re-opens it. (A player
+// close is different: onPlayerClosed steps back but keeps the entry
+// for Forward — see below.)
+function removePlayerEntry() {
+  const at = navStack.findIndex((e) => e.kind === 'player');
+  if (at < 0) return;
+  navStack.splice(at, 1);
+  if (at <= navIdx) navIdx--;
+  syncNavButtons();
+}
+
+function applyNav(entry) {
+  if (entry.kind === 'player') {
+    openPlayerEntry(entry.play);
+    syncNavButtons();
+    return;
+  }
+  // Stepping back to a view closes the FULL player if it is open —
+  // with suppression, so P.onClose does not step the pointer a second
+  // time. Mini mode is exempt: the corner player keeps playing while
+  // the user browses, and a tab click there must not kill it.
+  if (window.KriraPlayer && window.KriraPlayer.isPlayerOpen && window.KriraPlayer.isPlayerOpen()) {
+    suppressOnClose = true;
+    try { window.KriraPlayer.close(); } finally { suppressOnClose = false; }
+  }
+  switchTab(entry.tab);
+  syncNavButtons();
+}
+
+function pushNav(entry) {
+  if (entry.kind === 'player') removePlayerEntry();
+  navStack.length = navIdx + 1;
+  navStack.push(entry);
+  navIdx++;
+  applyNav(entry);
+}
+
+function goTab(tab) {
+  // Clicking the already-active tab re-renders (existing behaviour)
+  // but is not a navigation — no duplicate history entry.
+  if (tab === state.tab && navStack[navIdx] && navStack[navIdx].kind === 'view' && navStack[navIdx].tab === tab) {
+    switchTab(tab);
+    return;
+  }
+  pushNav({ kind: 'view', tab });
+}
+
+function goBack() {
+  if (navIdx <= 0) return;
+  navIdx--;
+  applyNav(navStack[navIdx]);
+}
+
+function goForward() {
+  if (navIdx >= navStack.length - 1) return;
+  navIdx++;
+  applyNav(navStack[navIdx]);
+}
+
+// The player's own close paths (its back button, mini close) are a
+// Back step. Two cases: if the player entry is CURRENT, step the
+// pointer back but KEEP the entry — Forward must be able to re-open
+// it. If it is NOT current (the user navigated on in mini mode and
+// then closed the mini player), the entry is stale and is removed,
+// so Back never re-opens a dead player.
+// (applyNav's own close is suppressed — see suppressOnClose.)
+function onPlayerClosed() {
+  if (suppressOnClose) return;
+  const at = navStack.findIndex((e) => e.kind === 'player');
+  if (at < 0) return;
+  if (at === navIdx) navIdx--;
+  else {
+    navStack.splice(at, 1);
+    if (at < navIdx) navIdx--;
+  }
+  syncNavButtons();
+}
+if (window.KriraPlayer) window.KriraPlayer.onClose = onPlayerClosed;
 
 // --- home: live events ------------------------------------------------------
 
@@ -994,9 +1102,10 @@ function openChannelStreams(ch) {
 // The resolved server list is handed to the player whole (sorted by
 // measured latency, winner first): server switching stays available
 // inside the player settings, and its failover walks the same list.
+// Opening the player is a history step (v0.3.2): the play arguments
+// are stored on the stack so Forward re-opens this same stream.
 function playStreams(title, sub, isLive, streams, index) {
-  window.KriraPlayer.setQualityPref(state.qualityPref, state.forceLow);
-  window.KriraPlayer.open({ title, sub, isLive, streams, streamIndex: index || 0 });
+  pushNav({ kind: 'player', play: { title, sub, isLive, streams, index: index || 0 } });
 }
 
 // --- channels -----------------------------------------------------------------
@@ -1285,7 +1394,7 @@ function applySettingsToPlayer() {
 
 // --- wiring -------------------------------------------------------------------
 
-els.sideTabs.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+els.sideTabs.forEach((b) => b.addEventListener('click', () => goTab(b.dataset.tab)));
 document.querySelectorAll('.side-match').forEach((b) => b.addEventListener('click', () => setStatusFilter(b.dataset.status)));
 els.scoreSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
   state.scoreSport = b.dataset.sport;
@@ -1302,7 +1411,7 @@ els.favFilter.addEventListener('click', () => {
   // Favourites lives in the sidebar on every tab. From another tab it
   // jumps home and turns the filter on; on Home it toggles.
   const toHome = state.tab !== 'home';
-  if (toHome) switchTab('home');
+  if (toHome) goTab('home');
   state.favOnly = toHome ? true : !state.favOnly;
   els.favFilter.classList.toggle('active', state.favOnly);
   els.favFilter.setAttribute('aria-pressed', String(state.favOnly));
@@ -1310,6 +1419,8 @@ els.favFilter.addEventListener('click', () => {
   else if (state.tab === 'channels') renderChannels();
 });
 els.refresh.addEventListener('click', refreshAll);
+if (els.btnBack) els.btnBack.addEventListener('click', goBack);
+if (els.btnForward) els.btnForward.addEventListener('click', goForward);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && isSearchOpen()) setSearchOpen(false);
 });
@@ -1335,8 +1446,8 @@ els.forceLow.addEventListener('change', () => {
   try {
     state.version = await invoke('app_version');
   } catch { /* keep the default */ }
-  els.appVersion.textContent = 'v' + state.version;
   els.aboutVersion.textContent = state.version;
   if (els.sideVersion) els.sideVersion.textContent = state.version;
+  syncNavButtons();
   await loadEvents(false);
 })();

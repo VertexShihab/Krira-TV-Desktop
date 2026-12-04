@@ -170,7 +170,10 @@
     _watchLastTime: 0,     // last currentTime that advanced
     _watchLastBuf: 0,      // last buffered.end that advanced
     _watchLastAdvance: 0,  // performance.now() of the last advance
-    _watchTrips: 0,        // stall trips this stream (1 = resync, 2 = failover)
+    _watchTrips: 0,        // stall trips this stream (1 = drop level, 2 = resync, 3 = failover)
+    _watchLowRsSince: 0,  // performance.now() when readyState first dropped < 2 mid-play (0 = n/a)
+    _autoCapAt: 0,        // performance.now() when an Auto ABR cap was set (0 = none)
+    _autoCapLevel: -1,    // level the Auto ABR is capped at while the cap is active
     _tpSamples: [],        // last 3 measured throughputs, bits/s
     _overChrome: false,
     _leavingFullscreen: false,
@@ -216,8 +219,9 @@
 
   // Minimal main titlebar in player mode (AniStation syncPlayerTitlebar):
   // while the player is open the app bar stays visible but trimmed
-  // (search + theme hidden by CSS, body.player-mode); mini restores
-  // the full bar. Called after every open / close / mini transition.
+  // (back / forward / refresh, search + theme hidden by CSS,
+  // body.player-mode); mini restores the full bar. Called after every
+  // open / close / mini transition.
   P._syncPlayerTitlebar = function () {
     document.body.classList.toggle('player-mode', !els.root.hidden && !P.mini);
     P._syncTopBars();
@@ -302,6 +306,9 @@
     P.qualityPick = null;
     P._tpSamples = [];
     P._watchTrips = 0;
+    P._watchLowRsSince = 0;
+    P._autoCapAt = 0;
+    P._autoCapLevel = -1;
     els.root.hidden = false;
     els.root.classList.remove('idle');
     P.mini = false;
@@ -420,10 +427,32 @@
   /* ------------------------------ stall watchdog ------------------------------
      2 s tick while a stream is open. While playing with readyState >= 2,
      if neither currentTime nor buffered.end advanced for >10 s the stream
-     is starved: trip 1 re-syncs to the live edge (+ "Buffering…" toast),
-     trip 2 auto-failovers to the next available server, and when every
+     is starved. The recovery is a ladder, one rung per trip — measured
+     on a throttled single-variant HLS fixture (see BUFFERING-DIAGNOSIS.md
+     addendum): jumping straight to a live-edge re-sync discards the
+     in-flight fragment, drops readyState below 2 (which blinds this
+     watchdog), and the pre-play stall timer — armed from the last
+     `playing` event — then fires ~3 s later and fails over, discarding
+     the re-sync's load too. That cascade turned one slow fragment into
+     a 31 s stall. So: trip 1 drops one level and re-arms the stall
+     timer (the in-flight retry gets a fair chance); trip 2 re-syncs
+     to the live edge (again with a fresh timer window); trip 3
+     auto-failovers to the next available server, and when every
      server has been tried the error overlay appears. Any advance resets
-     the clock, and a fresh stream resets the trip count. */
+     the clock, and a fresh stream resets the trip count.
+     Trip 1 deliberately does NOT restart the loader: hls.startLoad()
+     aborts the in-flight fragment (verified in the vendored bundle —
+     streamController.startLoad calls stopLoad, which aborts fragCurrent
+     and drops it from the fragment tracker), so kicking mid-stall
+     discards a nearly-complete segment and restarts it from zero. The
+     in-flight retry is left alone; only the level and the timer move.
+     Two more blindnesses measured on the same fixture: hls.js nudges a
+     stalled playhead forward to an unbuffered position, and a bare
+     "currentTime advanced" check counts that jump as progress — so
+     progress requires the playhead to stay inside buffered data; and
+     readyState < 2 mid-play (after the first frame) trips the ladder
+     after 20 s, because the one-shot stall timer has already fired by
+     then and nothing else watches that state. */
 
   P._startWatchdog = function () {
     P._stopWatchdog();
@@ -431,6 +460,7 @@
     P._watchLastTime = v.currentTime || 0;
     P._watchLastBuf = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
     P._watchLastAdvance = performance.now();
+    P._watchLowRsSince = 0;
     P._watchdog = setInterval(() => P._watchdogTick(), 2000);
   };
 
@@ -462,28 +492,88 @@
     const v = els.video;
     if (els.root.hidden || v.paused || v.ended) return;
     P._sampleThroughput();
-    if (v.readyState < 2) return; // pre-play: the stall timer owns this
     const now = performance.now();
+    if (v.readyState < 2) {
+      // Mid-play (a first frame has already rendered) with readyState
+      // < 2 for > 20 s is a stall too — the pre-play stall timer is a
+      // one-shot armed on `playing`, so once it has fired-and-returned
+      // nothing watches this state. Measured: after hls.js nudges the
+      // playhead to an unbuffered position the element sits at
+      // readyState 1 for 12+ s while the watchdog returns here on every
+      // tick. Startup (no first frame yet) stays the timer's job.
+      if (P._diag && P._diag.tFirstFrame) {
+        if (!P._watchLowRsSince) P._watchLowRsSince = now;
+        else if (now - P._watchLowRsSince > 20000) {
+          P._watchLowRsSince = now;
+          P._watchdogTrip(now);
+        }
+      }
+      return;
+    }
+    P._watchLowRsSince = 0;
     const t = v.currentTime || 0;
     const buf = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
-    if (t > P._watchLastTime + 0.05 || buf > P._watchLastBuf + 0.05) {
+    // Progress counts only when the playhead advances INSIDE buffered
+    // data, or more data is buffered. hls.js nudges a stalled playhead
+    // forward to an unbuffered position (liveSyncOnStallIncrease /
+    // bufferNudgeOnStall) — that jump is not playback, and the old
+    // "currentTime advanced" check let each nudge reset the 10 s clock
+    // while the picture stayed frozen (measured: nudges 108 → 124 →
+    // 136 s with no frame rendered for 20 s).
+    const inBuffer = t <= buf + 0.05;
+    if ((inBuffer && t > P._watchLastTime + 0.05) || buf > P._watchLastBuf + 0.05) {
       P._watchLastTime = t;
       P._watchLastBuf = buf;
       P._watchLastAdvance = now;
+      // An Auto ABR cap set by a watchdog trip lifts once the stream has
+      // been healthy (forward buffer > 10 s) for 90 s after the cap: a
+      // transient dip must not pin the rest of the match at a low level.
+      // The cap is per-Hls-instance anyway — a new stream starts uncapped.
+      if (P._autoCapAt && buf - t > 10 && now - P._autoCapAt > 90000) P._liftAutoCap();
       return;
     }
     if (now - P._watchLastAdvance <= 10000) return;
+    P._watchdogTrip(now);
+  };
+
+  // One rung of the stall ladder (see _watchdogTick): trip 1 drops a
+  // level, trip 2 re-syncs to the live edge, trip 3 fails over. Shared
+  // by the no-advance path and the readyState < 2 path.
+  P._watchdogTrip = function (now) {
     P._watchTrips++;
     P._watchLastAdvance = now; // give the recovery below its own 10 s
+    // Every trip re-arms the pre-play stall timer with a fresh 20 s
+    // window: the timer is armed from the last `playing` event, so
+    // without this it can fire seconds after a trip and fail over
+    // while the trip's own recovery is still loading (measured).
     if (P._watchTrips === 1) {
-      // A locked level that cannot keep up drops one rung first — a
-      // lower level the connection can actually sustain beats a
-      // re-sync at a level that starves again in seconds.
-      P._dropOneLevel();
-      P._resyncLive();
+      // Drop one level first — a lower level the connection can
+      // actually sustain beats a re-sync at a level that starves again
+      // in seconds — and leave the in-flight fragment alone (see the
+      // header: restarting the loader aborts it). The retry gets its
+      // chance instead of being discarded by a seek.
+      const dropped = P._dropOneLevel() || P._capAutoOneLevel();
+      if (!dropped) P._toast('Buffering…');
+      P._armStallTimer(20000);
+    } else if (P._watchTrips === 2) {
+      // Re-sync only when the playhead has genuinely drifted behind
+      // the live edge (> 30 s; a healthy live playhead trails by the
+      // ~18 s live-sync target). Measured: hls.js already nudges a
+      // stalled playhead toward the edge on its own, so an unconditional
+      // re-sync here usually just seeks to an unbuffered position and
+      // discards a buffer that was about to recover. When already near
+      // the edge the trip still counts (trip 3 failover stays on
+      // schedule) and the timer is re-armed.
+      const v = els.video;
+      let drift = 0;
+      try {
+        if (v.seekable && v.seekable.length) drift = v.seekable.end(v.seekable.length - 1) - (v.currentTime || 0);
+      } catch (_) { /* seekable is best-effort */ }
+      if (drift > 30) P._resyncLive();
       P._toast('Buffering…');
+      P._armStallTimer(20000);
     } else {
-      // Second trip in the same stream: this server is not recovering.
+      // Third trip in the same stream: this server is not recovering.
       if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
       const next = P._nextAvailableStream(P.ctx.streamIndex);
       if (next >= 0) {
@@ -491,12 +581,43 @@
         P.ctx.streamIndex = next;
         P._watchTrips = 0;
         P._tpSamples = [];
+        P._autoCapAt = 0;
+        P._autoCapLevel = -1;
         P._renderMenu();
         P._loadStream(P._gen);
       } else {
         P._showError();
       }
     }
+  };
+
+  // Auto mode (qualityPick == null) has no locked level for
+  // _dropOneLevel to move, so cap hls.js's ABR one rung below the level
+  // that is starving: `autoLevelCapping` (hls.js 1.6.x, verified in the
+  // vendored bundle — the same mechanism its FPS-drop guard uses) keeps
+  // ABR automatic below the cap and never locks a level, unlike
+  // setting nextLevel/currentLevel (both set manualLevel = a lock).
+  // Single-variant streams have nothing to cap to: returns false.
+  // Returns true when a cap was actually set.
+  P._capAutoOneLevel = function () {
+    if (P.qualityPick != null || !P.hls || !P.levels || P.levels.length < 2) return false;
+    const cur = (typeof P.hls.currentLevel === 'number') ? P.hls.currentLevel : -1;
+    if (cur <= 0) return false;
+    const cap = cur - 1;
+    try { P.hls.autoLevelCapping = cap; } catch (_) { return false; }
+    P._autoCapAt = performance.now();
+    P._autoCapLevel = cap;
+    P._toast('Dropped to ' + (P.levels[cap].height ? P.levels[cap].height + 'p' : 'a lower level') + ' — connection is slow');
+    P._renderMenu();
+    return true;
+  };
+
+  // Lift an Auto ABR cap set by _capAutoOneLevel (health check in
+  // _watchdogTick decides when). Restores full Auto.
+  P._liftAutoCap = function () {
+    P._autoCapAt = 0;
+    P._autoCapLevel = -1;
+    if (P.hls) { try { P.hls.autoLevelCapping = -1; } catch (_) { /* ignore */ } }
   };
 
   // Live edge via the element's own seekable range — engine-agnostic

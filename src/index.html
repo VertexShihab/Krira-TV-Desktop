@@ -18,8 +18,8 @@
        top (v0.3.1), nav sections, then a MATCHES section whose Live /
        Upcoming / Ended rows act as the home filter and carry live
        feed-count badges, Settings + version pinned at the bottom. The
-       topbar above the content keeps brand, refresh, search, theme
-       switch and window controls; the sidebar is not a window-drag
+       topbar above the content keeps back / forward / refresh, search,
+       theme switch and window controls; the sidebar is not a window-drag
        region. -->
   <aside id="sidebar" aria-label="Navigation">
     <!-- Sidebar brand (v0.3.1): logo + name at the VERY TOP of the rail,
@@ -70,28 +70,37 @@
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg>
         <span>Settings</span>
       </button>
-      <span class="side-ver">Krira TV · <span id="sideVersion">0.3.1</span></span>
+      <span class="side-ver">Krira TV · <span id="sideVersion">0.3.2</span></span>
     </div>
   </aside>
   <div class="app-main">
-  <!-- Slim title bar (v0.2.0 restructure): ONLY logo, name, refresh,
-       search icon, theme switch, min/max/close. Tabs and Favourites
-       live in the sidebar; the search field expands from the search
-       icon (animated, clip-path — no layout animation). -->
+  <!-- Slim title bar (v0.2.0 restructure, v0.3.2 rework): ONLY back /
+       forward / refresh, search icon, theme switch, min/max/close.
+       Tabs and Favourites live in the sidebar; the search field
+       expands from the search icon (animated, clip-path — no layout
+       animation). The brand (logo + name + version) used to sit at
+       the left here; the sidebar already carries it at its top, so
+       the bar carries navigation instead. -->
   <header id="topbar">
-    <div class="brand">
-      <!-- Logo slot: Round 3 Option E (Corner Flag) — swap this one <img> when the mark changes. -->
-      <span class="brand-mark" aria-hidden="true"><img class="brand-logo" src="assets/logo.svg" width="20" height="20" alt="" draggable="false"></span>
-      <span class="brand-name">Krira TV</span>
-      <span class="brand-ver" id="appVersion"></span>
-    </div>
-    <div class="tb-right">
-      <!-- Refresh moved out of the sidebar (v0.3.1) — it lives in the
-           top bar next to the search icon now. Same id, so app.js
-           wiring (els.refresh) is unchanged. -->
+    <div class="tb-nav">
+      <!-- Back / forward walk the app's view history (home ↔ player ↔
+           channels / highlights / scores / settings) — app.js keeps
+           the stack; both are disabled at the ends of it. -->
+      <button id="btnBack" class="icon-btn" type="button" title="Back" aria-label="Back" disabled>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
+      <button id="btnForward" class="icon-btn" type="button" title="Forward" aria-label="Forward" disabled>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>
+      </button>
+      <!-- Refresh moved out of .tb-right (v0.3.2) — it lives in the
+           left nav group next to back/forward now, where it is easy
+           to find. Same id, so app.js wiring (els.refresh) is
+           unchanged. -->
       <button id="btnRefresh" class="icon-btn" type="button" title="Refresh feeds" aria-label="Refresh feeds">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.4 8.1 16.4 1.3 21.2 1.3 19.63 4.64A10.6 10.6 0 0 1 17.3 21.18"/><path d="M7.6 15.9 7.6 22.7 2.8 22.7 4.37 19.36A10.6 10.6 0 0 1 6.7 2.82"/></svg>
       </button>
+    </div>
+    <div class="tb-right">
       <!-- The pill is absolutely positioned inside .search-box, opening
            leftwards from the toggle — the toggle stays visible and
            clickable while the pill is open, so clicking it again
@@ -197,7 +206,7 @@
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.3.1</span></p>
+          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.3.2</span></p>
           <p class="muted">Desktop port of the Krira TV Android app. Live events, channels, highlights and scores, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
