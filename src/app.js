@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.5');
+      return Promise.resolve('0.4.6');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.5', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.6', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -402,6 +402,15 @@ const els = {
   iptvBrowseError: $('iptvBrowseError'),
   iptvBrowseBody: $('iptvBrowseBody'),
   iptvSeg: $('iptvSeg'),
+  // custom playlists (league lists)
+  customListBody: $('customListBody'),
+  customEmpty: $('customEmpty'),
+  iptvCustomForm: $('iptvCustomForm'),
+  iptvCustomBrowse: $('iptvCustomBrowse'),
+  customBrowseTitle: $('customBrowseTitle'),
+  customBrowseStatus: $('customBrowseStatus'),
+  customBrowseBody: $('customBrowseBody'),
+  customBrowseEmpty: $('customBrowseEmpty'),
   m3uName: $('m3uName'),
   m3uUrl: $('m3uUrl'),
   m3uFile: $('m3uFile'),
@@ -467,7 +476,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.5',
+  version: '0.4.6',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -479,7 +488,7 @@ const state = {
   // Channels/Movies/Series tab, the expanded category row, and the
   // now/next EPG fetched per channel (Xtream only).
   iptv: {
-    sub: 'list', // list | m3u | xtream | browse — a nav place, not forced on tab entry
+    sub: 'list', // list | m3u | xtream | browse | customForm | customBrowse
     limits: {}, // render caps per browse section key (show-more grows by 400)
     playlists: [],
     browse: null, // { playlist, groups, channels, movies, series, total }
@@ -490,6 +499,8 @@ const state = {
     episodes: {}, // series id -> [episodes]
     epg: {}, // channel id -> [programmes]
     editing: null, // playlist id open in an edit form, null when adding
+    customId: null, // custom playlist open in the custom browser
+    customEditing: null, // custom playlist id in the rename form, null when creating
   },
   qualityPref: localStorage.getItem('vertex.quality') || 'auto',
   forceLow: localStorage.getItem('vertex.forceLow') === '1',
@@ -1193,6 +1204,802 @@ function iptvStarButton(item, playlistId, playlistTitle) {
   return nestedButton(s, () => toggleIptvFav(item, playlistId, playlistTitle));
 }
 
+// --- custom playlists (league lists) -----------------------------------
+// The user's own named playlists (La Liga, UCL, Premier League…)
+// built from individual channels picked anywhere channels appear:
+// Krira Channels cards, IPTV live rows, Favourites and global
+// search. Same persistence pattern as IPTV favourites: localStorage
+// snapshots (vertex.customPlaylists), so a list survives restarts,
+// catalog refreshes and the channel leaving its source list. Only
+// identity + display fields are stored — never a stream URL or key:
+// Krira entries re-resolve by channel id at play time (live feed
+// object when loaded, so multi-server failover still applies), IPTV
+// entries keep their source playlist id + item id and resolve
+// through iptv_resolve_channel exactly like a favourite. If the
+// source playlist was deleted the entry is marked unavailable
+// honestly instead of pretending the snapshot can play. The same
+// channel may sit in several custom playlists; duplicates inside
+// one are refused with a toast. Order is the user's (up/down
+// reorder), and zapping walks the list in that order.
+
+const CUSTOM_PL_KEY = 'vertex.customPlaylists';
+const CUSTOM_NAME_MAX = 60;
+const LIST_SVG = `<svg viewBox="0 0 24 24" ${SVG_STROKE}><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>`;
+const LIST_PLUS_SVG = `<svg viewBox="0 0 24 24" ${SVG_STROKE}><path d="M11 6h10M11 12h10M11 18h6"/><path d="M3.5 6h.01M3.5 12h.01"/><path d="M5 15.5v5M2.5 18h5"/></svg>`;
+const CHEV_UP_SVG = `<svg viewBox="0 0 24 24" ${SVG_STROKE}><path d="m6 15 6-6 6 6"/></svg>`;
+const CHEV_DOWN_SVG = `<svg viewBox="0 0 24 24" ${SVG_STROKE}><path d="m6 9 6 6 6-6"/></svg>`;
+const TRASH_SVG = `<svg viewBox="0 0 24 24" ${SVG_STROKE}><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0-1 13a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1L6 7"/></svg>`;
+const PENCIL_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
+
+function cleanCustomStr(v, max) {
+  return typeof v === 'string' ? v.slice(0, max || 300) : '';
+}
+// Whitelist rebuild: anything else on the raw object (a stream URL,
+// a streams array, a token) is dropped, never persisted.
+function normalizeCustomEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const addedAt = Number(raw.addedAt) > 0 ? Number(raw.addedAt) : 0;
+  if (raw.source === 'krira') {
+    const channelId = raw.channelId != null ? String(raw.channelId) : '';
+    if (!channelId) return null;
+    return {
+      key: 'krira:' + channelId, source: 'krira', channelId,
+      name: cleanCustomStr(raw.name, 200) || 'Channel',
+      category: cleanCustomStr(raw.category, 120),
+      logo: cleanCustomStr(raw.logo, 2000),
+      addedAt,
+    };
+  }
+  if (raw.source === 'iptv') {
+    const playlistId = raw.playlistId != null ? String(raw.playlistId) : '';
+    const itemId = raw.itemId != null ? String(raw.itemId) : '';
+    if (!playlistId || !itemId) return null;
+    return {
+      key: 'iptv:' + playlistId + '\u0001' + itemId, source: 'iptv',
+      playlistId, itemId,
+      playlistTitle: cleanCustomStr(raw.playlistTitle, 200),
+      name: cleanCustomStr(raw.name, 200) || 'Channel',
+      group: cleanCustomStr(raw.group, 120),
+      logo: cleanCustomStr(raw.logo, 2000),
+      hasArchive: raw.hasArchive === true,
+      archiveDays: Number(raw.archiveDays) > 0 ? Number(raw.archiveDays) : 0,
+      addedAt,
+    };
+  }
+  return null;
+}
+function normalizeCustomPlaylists(raw) {
+  const list = Array.isArray(raw) ? raw
+    : (raw && Array.isArray(raw.playlists) ? raw.playlists : []);
+  const seenIds = new Set();
+  const playlists = [];
+  list.forEach((pl) => {
+    if (!pl || typeof pl !== 'object') return;
+    const id = pl.id != null ? String(pl.id) : '';
+    if (!id || seenIds.has(id)) return;
+    seenIds.add(id);
+    const seenKeys = new Set();
+    const items = [];
+    (Array.isArray(pl.items) ? pl.items : []).forEach((rawEntry) => {
+      const entry = normalizeCustomEntry(rawEntry);
+      if (!entry || seenKeys.has(entry.key)) return;
+      seenKeys.add(entry.key);
+      items.push(entry);
+    });
+    playlists.push({
+      id,
+      name: cleanCustomStr(pl.name, CUSTOM_NAME_MAX).trim() || 'Custom playlist',
+      createdAt: Number(pl.createdAt) > 0 ? Number(pl.createdAt) : 0,
+      updatedAt: Number(pl.updatedAt) > 0 ? Number(pl.updatedAt) : 0,
+      items,
+    });
+  });
+  return { version: 1, playlists };
+}
+let customStore = normalizeCustomPlaylists(loadJsonStore(CUSTOM_PL_KEY, null));
+function customPlaylists() { return customStore.playlists; }
+function saveCustomPlaylists() { saveJsonStore(CUSTOM_PL_KEY, customStore); }
+function findCustomPlaylist(id) {
+  return customStore.playlists.find((pl) => String(pl.id) === String(id)) || null;
+}
+function customNameError(name, exceptId) {
+  const trimmed = String(name || '').trim();
+  if (!trimmed) return 'Enter a playlist name.';
+  if (trimmed.length > CUSTOM_NAME_MAX) {
+    return `Playlist names can be up to ${CUSTOM_NAME_MAX} characters.`;
+  }
+  const dupe = customStore.playlists.some((pl) =>
+    String(pl.id) !== String(exceptId || '')
+    && pl.name.trim().toLowerCase() === trimmed.toLowerCase());
+  return dupe ? `A custom playlist named “${trimmed}” already exists.` : null;
+}
+function createCustomPlaylist(name, opts) {
+  const error = customNameError(name, null);
+  if (error) return { ok: false, error };
+  const now = Date.now();
+  const playlist = {
+    id: (opts && opts.id) || ('cp-' + now.toString(36) + '-'
+      + Math.random().toString(36).slice(2, 8)),
+    name: String(name).trim(),
+    createdAt: now, updatedAt: now, items: [],
+  };
+  customStore.playlists.push(playlist);
+  saveCustomPlaylists();
+  return { ok: true, playlist };
+}
+function renameCustomPlaylist(id, name) {
+  const playlist = findCustomPlaylist(id);
+  if (!playlist) return { ok: false, error: 'That playlist no longer exists.' };
+  const error = customNameError(name, id);
+  if (error) return { ok: false, error };
+  playlist.name = String(name).trim();
+  playlist.updatedAt = Date.now();
+  saveCustomPlaylists();
+  return { ok: true, playlist };
+}
+function deleteCustomPlaylist(id) {
+  const before = customStore.playlists.length;
+  customStore.playlists = customStore.playlists
+    .filter((pl) => String(pl.id) !== String(id));
+  if (customStore.playlists.length === before) return false;
+  saveCustomPlaylists();
+  return true;
+}
+function customEntryForKrira(ch) {
+  if (!ch) return null;
+  return normalizeCustomEntry({
+    source: 'krira',
+    channelId: ch.id != null ? ch.id : ch.name,
+    name: ch.name, category: ch.category, logo: ch.logo,
+  });
+}
+function customEntryForIptv(item, playlistId, playlistTitle) {
+  if (!item) return null;
+  return normalizeCustomEntry({
+    source: 'iptv', playlistId, itemId: item.id,
+    playlistTitle: playlistTitle || '',
+    name: item.name, group: item.group, logo: item.logo,
+    hasArchive: hasArchive(item), archiveDays: archiveDaysOf(item),
+  });
+}
+function customPlaylistContains(playlist, key) {
+  return !!(playlist && playlist.items.some((e) => e.key === key));
+}
+function customPlaylistsContaining(key) {
+  return customStore.playlists.filter((pl) => customPlaylistContains(pl, key));
+}
+function addChannelToCustomPlaylist(id, rawEntry) {
+  const playlist = findCustomPlaylist(id);
+  if (!playlist) return { ok: false, error: 'That playlist no longer exists.' };
+  const entry = normalizeCustomEntry(rawEntry);
+  if (!entry) return { ok: false, error: 'This channel cannot be added to a playlist.' };
+  if (customPlaylistContains(playlist, entry.key)) {
+    return {
+      ok: false, duplicate: true,
+      error: `${entry.name} is already in ${playlist.name}.`,
+    };
+  }
+  entry.addedAt = Date.now();
+  playlist.items.push(entry);
+  playlist.updatedAt = Date.now();
+  saveCustomPlaylists();
+  return { ok: true, playlist, entry };
+}
+function removeChannelFromCustomPlaylist(id, key) {
+  const playlist = findCustomPlaylist(id);
+  if (!playlist) return false;
+  const before = playlist.items.length;
+  playlist.items = playlist.items.filter((e) => e.key !== key);
+  if (playlist.items.length === before) return false;
+  playlist.updatedAt = Date.now();
+  saveCustomPlaylists();
+  return true;
+}
+// Reorder by one step (dir -1/+1) — the reliable control on a
+// desktop list; returns the new index, or -1 when nothing moved.
+function moveCustomChannel(id, key, dir) {
+  const playlist = findCustomPlaylist(id);
+  if (!playlist) return -1;
+  const at = playlist.items.findIndex((e) => e.key === key);
+  const to = at + (dir < 0 ? -1 : 1);
+  if (at < 0 || to < 0 || to >= playlist.items.length) return -1;
+  const [entry] = playlist.items.splice(at, 1);
+  playlist.items.splice(to, 0, entry);
+  playlist.updatedAt = Date.now();
+  saveCustomPlaylists();
+  return to;
+}
+function reorderCustomChannel(id, key, toIndex) {
+  const playlist = findCustomPlaylist(id);
+  if (!playlist) return -1;
+  const at = playlist.items.findIndex((e) => e.key === key);
+  if (at < 0) return -1;
+  const to = Math.max(0, Math.min(playlist.items.length - 1, Math.floor(toIndex)));
+  if (to === at) return at;
+  const [entry] = playlist.items.splice(at, 1);
+  playlist.items.splice(to, 0, entry);
+  playlist.updatedAt = Date.now();
+  saveCustomPlaylists();
+  return to;
+}
+// Keep snapshots current when a source list still carries the
+// channel (renamed/regrouped channels update their league lists,
+// same as IPTV favourites). Display fields only — identity and
+// position never move.
+function refreshCustomSnapshot(rawEntry) {
+  const fresh = normalizeCustomEntry(rawEntry);
+  if (!fresh) return;
+  let changed = false;
+  customStore.playlists.forEach((pl) => {
+    pl.items.forEach((entry) => {
+      if (entry.key !== fresh.key) return;
+      const next = { ...fresh, addedAt: entry.addedAt };
+      if (JSON.stringify(next) !== JSON.stringify(entry)) {
+        Object.assign(entry, next);
+        changed = true;
+      }
+    });
+  });
+  if (changed) saveCustomPlaylists();
+}
+function refreshCustomFromKrira(ch) {
+  const entry = customEntryForKrira(ch);
+  if (entry && customPlaylistsContaining(entry.key).length) {
+    refreshCustomSnapshot(entry);
+  }
+}
+function refreshCustomFromIptv(item, playlistId, playlistTitle) {
+  const entry = customEntryForIptv(item, playlistId, playlistTitle);
+  if (entry && customPlaylistsContaining(entry.key).length) {
+    refreshCustomSnapshot(entry);
+  }
+}
+function liveKriraChannel(entry) {
+  return state.channels.find((ch) =>
+    String(ch.id != null ? ch.id : ch.name) === String(entry.channelId)) || null;
+}
+// Known-missing source: the IPTV playlist list has loaded and the
+// entry's source is not in it (deleted). Unknown (not loaded yet)
+// is not missing — resolve gets its honest chance.
+function customSourceMissing(entry) {
+  return entry.source === 'iptv' && state.loaded.iptv
+    && !state.iptv.playlists.some((pl) => String(pl.id) === String(entry.playlistId));
+}
+function customEntryUnavailableReason(entry) {
+  if (customSourceMissing(entry)) {
+    return `${entry.name} cannot play — its source playlist`
+      + `${entry.playlistTitle ? ` (${entry.playlistTitle})` : ''} was removed.`
+      + ' Remove it here, or re-add the source playlist and add the channel again.';
+  }
+  if (entry.source === 'krira' && state.loaded.channels && !liveKriraChannel(entry)) {
+    return `${entry.name} cannot play — it is no longer listed in Channels.`;
+  }
+  return null;
+}
+function customEntrySourceLine(entry) {
+  if (entry.source === 'krira') {
+    return ['Channels', entry.category].filter(Boolean).join(' · ');
+  }
+  return [entry.playlistTitle || 'IPTV', entry.group].filter(Boolean).join(' · ');
+}
+// A custom entry as a player build ({descriptor, afterOpen}), or
+// null when honestly unplayable right now. Krira re-resolves by
+// channel id: the live feed object when loaded (full server list +
+// failover), otherwise a resolve that loads the feed first and
+// falls back to resolve_channel by id. IPTV resolves by source
+// playlist id + item id, like a favourite snapshot.
+function customPlayBuilt(entry, playlistName) {
+  if (customEntryUnavailableReason(entry)) return null;
+  if (entry.source === 'krira') {
+    const live = liveKriraChannel(entry);
+    if (live) {
+      const built = channelPlayDescriptor(live);
+      if (!built) return null;
+      built.descriptor.sub = [playlistName, live.category || entry.category]
+        .filter(Boolean).join(' · ');
+      return built;
+    }
+    return {
+      descriptor: {
+        title: entry.name,
+        sub: [playlistName, entry.category].filter(Boolean).join(' · '),
+        isLive: true,
+        streams: [{
+          label: entry.name, available: true, health: 'unknown', latencyMs: null,
+          resolve: async () => {
+            try { await loadChannels(false); } catch { /* direct resolve below */ }
+            const nowLive = liveKriraChannel(entry);
+            if (nowLive) {
+              const built = channelPlayDescriptor(nowLive);
+              const opt = built && built.descriptor.streams[built.descriptor.index || 0];
+              if (opt) return opt.resolve();
+            }
+            if (state.loaded.channels) {
+              throw new Error('channel no longer listed in Channels');
+            }
+            return invoke('resolve_channel', {
+              channelId: entry.channelId, streamIndex: 0,
+            });
+          },
+        }],
+        index: 0, reconnect: true, key: 'ch:' + entry.channelId,
+      },
+      afterOpen: null,
+    };
+  }
+  const descriptor = iptvPlayDescriptor(
+    iptvFavItem(entry), 'live', entry.playlistTitle || 'IPTV', entry.playlistId);
+  descriptor.sub = [playlistName, entry.group || entry.playlistTitle]
+    .filter(Boolean).join(' · ');
+  return { descriptor, afterOpen: null };
+}
+function customZapContext(playlist, index) {
+  return {
+    index,
+    items: playlist.items.map((entry) => {
+      let built = null;
+      return {
+        title: entry.name,
+        makePlay: () => {
+          built = customPlayBuilt(entry, playlist.name);
+          return built ? built.descriptor : null;
+        },
+        afterOpen: () => { if (built && built.afterOpen) built.afterOpen(); },
+      };
+    }),
+  };
+}
+function playCustomEntry(playlist, entry, index) {
+  const reason = customEntryUnavailableReason(entry);
+  if (reason) { toast(reason); return false; }
+  const built = customPlayBuilt(entry, playlist.name);
+  if (!built) {
+    toast(`${entry.name} has no playable stream right now.`);
+    return false;
+  }
+  playDescriptor(built.descriptor, {
+    zap: customZapContext(playlist, index),
+    afterOpen: built.afterOpen,
+  });
+  return true;
+}
+// After any custom mutation: refresh the IPTV list section + status
+// line behind whatever surface made the change (cheap, local only —
+// never the preset-restore invoke renderIptvList would fire).
+function afterCustomMutation() {
+  renderCustomList();
+  if (els.iptvStatus) els.iptvStatus.textContent = iptvStatusLine();
+}
+
+// --- add-to-playlist picker ---------------------------------------------
+// One modal for every surface: the custom playlists (count, Added
+// state), plus an inline New playlist row that creates and adds in
+// one step. Same floating-card pattern as catch-up.
+let plPickerEl = null;
+let plPickerBodyEl = null;
+let plPickerSubEl = null;
+let plPickerEntry = null;
+function isCustomPickerOpen() {
+  return !!(plPickerEl && !plPickerEl.classList.contains('hidden'));
+}
+function closeCustomPicker() {
+  if (plPickerEl) plPickerEl.classList.add('hidden');
+  plPickerEntry = null;
+}
+function ensureCustomPicker() {
+  if (plPickerEl) return plPickerEl;
+  const backdrop = document.createElement('div');
+  backdrop.className = 'pl-picker-backdrop hidden';
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+  backdrop.setAttribute('aria-label', 'Add to playlist');
+  const panel = document.createElement('div');
+  panel.className = 'pl-picker';
+  const head = document.createElement('div');
+  head.className = 'pl-picker-head';
+  const title = document.createElement('div');
+  title.className = 'pl-picker-title';
+  title.textContent = 'Add to playlist';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'remind-btn';
+  closeBtn.title = 'Close';
+  closeBtn.setAttribute('aria-label', 'Close add to playlist');
+  closeBtn.innerHTML = CLEAR_ICO_SVG;
+  closeBtn.addEventListener('click', closeCustomPicker);
+  head.appendChild(title);
+  head.appendChild(closeBtn);
+  plPickerSubEl = document.createElement('p');
+  plPickerSubEl.className = 'pl-picker-sub';
+  plPickerBodyEl = document.createElement('div');
+  panel.appendChild(head);
+  panel.appendChild(plPickerSubEl);
+  panel.appendChild(plPickerBodyEl);
+  backdrop.appendChild(panel);
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeCustomPicker();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isCustomPickerOpen()) {
+      e.stopPropagation();
+      e.preventDefault();
+      closeCustomPicker();
+    }
+  }, true);
+  document.body.appendChild(backdrop);
+  plPickerEl = backdrop;
+  return backdrop;
+}
+function renderCustomPicker() {
+  const entry = plPickerEntry;
+  if (!entry || !plPickerBodyEl) return;
+  plPickerSubEl.textContent = `${entry.name} · ${customEntrySourceLine(entry)}`;
+  plPickerBodyEl.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  const list = customPlaylists();
+  if (!list.length) {
+    const note = document.createElement('p');
+    note.className = 'pl-picker-sub';
+    note.textContent = 'No custom playlists yet. Create your first league list below — '
+      + 'for example La Liga, UCL or Premier League.';
+    frag.appendChild(note);
+  }
+  list.forEach((pl) => {
+    const added = customPlaylistContains(pl, entry.key);
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'pl-picker-row';
+    row.setAttribute('aria-label', added
+      ? `${entry.name} is already in ${pl.name}`
+      : `Add ${entry.name} to ${pl.name}`);
+    row.innerHTML = `<span class="custom-row-ico" aria-hidden="true">${LIST_SVG}</span>`
+      + `<span class="pl-picker-name">${esc(pl.name)}</span>`
+      + `<span class="pl-picker-count">${pl.items.length} channel${pl.items.length === 1 ? '' : 's'}</span>`
+      + (added
+        ? `<span class="pl-picker-added">${CHECK_SVG}Added</span>`
+        : `<span class="pl-picker-added">${PLUS_SVG}Add</span>`);
+    row.addEventListener('click', () => {
+      const res = addChannelToCustomPlaylist(pl.id, entry);
+      if (!res.ok) {
+        // Duplicate: honest feedback, picker stays open so another
+        // league can still be picked.
+        toast(res.error);
+        return;
+      }
+      toast(`Added ${entry.name} to ${pl.name}.`);
+      closeCustomPicker();
+      afterCustomMutation();
+    });
+    frag.appendChild(row);
+  });
+  const newRow = document.createElement('div');
+  newRow.className = 'pl-picker-new';
+  const input = document.createElement('input');
+  input.className = 'iptv-input';
+  input.type = 'text';
+  input.placeholder = 'New playlist, e.g. La Liga';
+  input.maxLength = CUSTOM_NAME_MAX;
+  input.setAttribute('aria-label', 'New custom playlist name');
+  const createBtn = document.createElement('button');
+  createBtn.type = 'button';
+  createBtn.className = 'btn primary';
+  createBtn.textContent = 'Create & add';
+  const error = document.createElement('p');
+  error.className = 'pl-picker-error hidden';
+  const create = () => {
+    const made = createCustomPlaylist(input.value);
+    if (!made.ok) {
+      error.textContent = made.error;
+      error.classList.remove('hidden');
+      input.focus();
+      return;
+    }
+    const res = addChannelToCustomPlaylist(made.playlist.id, entry);
+    toast(res.ok
+      ? `Created ${made.playlist.name} and added ${entry.name}.`
+      : res.error);
+    closeCustomPicker();
+    afterCustomMutation();
+  };
+  createBtn.addEventListener('click', create);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); create(); }
+  });
+  newRow.appendChild(input);
+  newRow.appendChild(createBtn);
+  frag.appendChild(newRow);
+  frag.appendChild(error);
+  plPickerBodyEl.appendChild(frag);
+}
+function openAddToPlaylistPicker(rawEntry) {
+  const entry = normalizeCustomEntry(rawEntry);
+  if (!entry) { toast('This channel cannot be added to a playlist.'); return; }
+  const modal = ensureCustomPicker();
+  plPickerEntry = entry;
+  renderCustomPicker();
+  modal.classList.remove('hidden');
+  const first = plPickerBodyEl.querySelector('.pl-picker-row, .pl-picker-new input');
+  if (first && first.focus) first.focus();
+}
+// The playlist button carried by channel cards / rows / search
+// results (nested-button pattern, like the star and multi-view).
+function addToPlaylistButton(entry) {
+  const b = document.createElement('span');
+  b.className = 'pl-add remind-btn';
+  b.title = 'Add to playlist';
+  b.setAttribute('aria-label', 'Add to playlist: ' + ((entry && entry.name) || 'channel'));
+  b.innerHTML = LIST_PLUS_SVG;
+  return nestedButton(b, () => openAddToPlaylistPicker(entry));
+}
+
+// --- custom playlists on the IPTV page ----------------------------------
+function renderCustomList() {
+  if (!els.customListBody) return;
+  const list = customPlaylists();
+  if (els.customEmpty) els.customEmpty.classList.toggle('hidden', list.length > 0);
+  // The source-playlist empty state only shows when there is
+  // nothing at all — a custom-only user is not told "No playlists".
+  if (els.iptvEmpty) {
+    els.iptvEmpty.classList.toggle('hidden',
+      state.iptv.playlists.length > 0 || list.length > 0);
+  }
+  els.customListBody.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  list.forEach((pl) => {
+    const row = document.createElement('div');
+    row.className = 'iptv-row custom-row';
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
+    row.setAttribute('aria-label', `Open custom playlist ${pl.name}`);
+    const preview = pl.items.slice(0, 4).map((e) => e.name).join(', ');
+    row.innerHTML = `
+      <span class="custom-row-ico" aria-hidden="true">${LIST_SVG}</span>
+      <span class="iptv-row-main">
+        <span class="iptv-row-name">${esc(pl.name)}
+          <span class="badge custom-badge">Custom</span>
+        </span>
+        <span class="iptv-row-sub">${pl.items.length} channel${pl.items.length === 1 ? '' : 's'} · Custom playlist${preview ? ' · ' + esc(preview) : ''}</span>
+      </span>
+      <button class="btn iptv-row-btn iptv-edit-btn" type="button" data-custom-rename="${esc(pl.id)}">${PENCIL_SVG}Rename</button>
+      <button class="btn iptv-row-btn" type="button" data-custom-delete="${esc(pl.id)}">Delete</button>`;
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('[data-custom-rename], [data-custom-delete]')) return;
+      openCustomBrowse(pl.id);
+    });
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.target.closest('button, input, label')) {
+        openCustomBrowse(pl.id);
+      }
+    });
+    row.querySelector('[data-custom-rename]').addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCustomForm(pl.id, 'list');
+    });
+    const delBtn = row.querySelector('[data-custom-delete]');
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // Two-step delete, same as source playlists.
+      if (!delBtn.dataset.armed) {
+        delBtn.dataset.armed = '1';
+        delBtn.textContent = 'Confirm delete?';
+        setTimeout(() => {
+          delete delBtn.dataset.armed;
+          delBtn.textContent = 'Delete';
+        }, 4000);
+        return;
+      }
+      deleteCustomPlaylist(pl.id);
+      afterCustomMutation();
+      toast(`Deleted custom playlist ${pl.name}.`);
+    });
+    frag.appendChild(row);
+  });
+  els.customListBody.appendChild(frag);
+}
+function openCustomBrowse(id) {
+  state.iptv.customId = id;
+  const entry = viewEntry('iptv', 'customBrowse');
+  entry.ui.customId = id;
+  pushNav(entry);
+}
+// The custom view needs two background facts to judge entries
+// honestly: the source playlist list (deleted-source marking) and
+// the Krira feed (live objects + no-longer-listed marking). Both
+// load behind the snapshot list and re-render it when they land.
+function ensureCustomBrowseFacts() {
+  const stillHere = () => state.tab === 'iptv' && state.iptv.sub === 'customBrowse';
+  if (!state.loaded.iptv) {
+    loadIptvPlaylists().then(() => { if (stillHere()) renderCustomBrowse(); });
+  }
+  if (!state.loaded.channels) {
+    loadChannels(false).then(() => { if (stillHere()) renderCustomBrowse(); });
+  }
+}
+function customControlButton(svg, label, disabled, onActivate) {
+  const b = document.createElement('span');
+  b.className = 'remind-btn' + (disabled ? ' is-disabled' : '');
+  b.title = label;
+  b.setAttribute('aria-label', label);
+  if (disabled) b.setAttribute('aria-disabled', 'true');
+  b.innerHTML = svg;
+  return nestedButton(b, () => { if (!disabled) onActivate(); });
+}
+function renderCustomBrowse() {
+  if (!els.customBrowseBody) return;
+  const pl = findCustomPlaylist(state.iptv.customId);
+  const renameBtn = $('btnCustomRename');
+  const deleteBtn = $('btnCustomDelete');
+  els.customBrowseBody.innerHTML = '';
+  if (!pl) {
+    els.customBrowseTitle.textContent = 'Custom playlist';
+    els.customBrowseStatus.textContent = '';
+    if (els.customBrowseEmpty) els.customBrowseEmpty.classList.add('hidden');
+    if (renameBtn) renameBtn.classList.add('hidden');
+    if (deleteBtn) deleteBtn.classList.add('hidden');
+    const note = document.createElement('p');
+    note.className = 'muted empty';
+    note.textContent = 'This custom playlist was deleted.';
+    els.customBrowseBody.appendChild(note);
+    return;
+  }
+  if (renameBtn) renameBtn.classList.remove('hidden');
+  if (deleteBtn) {
+    deleteBtn.classList.remove('hidden');
+    if (!deleteBtn.dataset.armed) deleteBtn.textContent = 'Delete';
+  }
+  els.customBrowseTitle.textContent = pl.name;
+  els.customBrowseStatus.textContent =
+    `${pl.items.length} channel${pl.items.length === 1 ? '' : 's'} · Custom playlist`;
+  if (els.customBrowseEmpty) {
+    els.customBrowseEmpty.classList.toggle('hidden', pl.items.length > 0);
+  }
+  if (!pl.items.length) return;
+  const list = document.createElement('div');
+  list.className = 'custom-ch-list';
+  const frag = document.createDocumentFragment();
+  pl.items.forEach((entry, idx) => {
+    const reason = customEntryUnavailableReason(entry);
+    const live = entry.source === 'krira' ? liveKriraChannel(entry) : null;
+    const feedStreams = live && Array.isArray(live.streams) ? live.streams : null;
+    const offline = !!reason || (entry.source === 'krira'
+      ? cardOfflineFor('krira', '', entry.channelId, feedStreams)
+      : cardOfflineFor('iptv', entry.playlistId, entry.itemId));
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'custom-ch-row' + (offline ? ' is-offline' : '');
+    const letter = esc((entry.name || '?').trim().charAt(0).toUpperCase());
+    const logo = entry.logo
+      ? `<img class="custom-ch-logo" src="${esc(entry.logo)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;custom-ch-logo logo-fallback&quot;>${letter}</span>'">`
+      : `<span class="custom-ch-logo logo-fallback">${letter}</span>`;
+    const badge = reason
+      ? '<span class="lat-badge inline offline" title="Source unavailable">Unavailable</span>'
+      : (entry.source === 'krira'
+        ? latBadgeHtml('krira', '', entry.channelId, { inline: true, feedStreams })
+        : latBadgeHtml('iptv', entry.playlistId, entry.itemId, { inline: true }));
+    const sub = reason
+      ? (customSourceMissing(entry) ? 'Source playlist removed' : 'No longer in Channels')
+        + ' · ' + customEntrySourceLine(entry)
+      : customEntrySourceLine(entry);
+    row.innerHTML = `
+      <span class="custom-ch-pos">${idx + 1}</span>
+      ${logo}
+      <span class="custom-ch-main">
+        <span class="custom-ch-name">${esc(entry.name)}</span>
+        <span class="custom-ch-sub">${esc(sub)}</span>
+      </span>
+      ${badge}
+      <span class="custom-ch-controls"></span>`;
+    const controls = row.querySelector('.custom-ch-controls');
+    const rerender = () => {
+      const scroll = els.mainScroll ? els.mainScroll.scrollTop : 0;
+      renderCustomBrowse();
+      afterCustomMutation();
+      if (els.mainScroll) els.mainScroll.scrollTop = scroll;
+    };
+    controls.appendChild(customControlButton(CHEV_UP_SVG,
+      `Move ${entry.name} up`, idx === 0, () => {
+        if (moveCustomChannel(pl.id, entry.key, -1) >= 0) rerender();
+      }));
+    controls.appendChild(customControlButton(CHEV_DOWN_SVG,
+      `Move ${entry.name} down`, idx === pl.items.length - 1, () => {
+        if (moveCustomChannel(pl.id, entry.key, 1) >= 0) rerender();
+      }));
+    controls.appendChild(addToPlaylistButton(entry));
+    controls.appendChild(customControlButton(TRASH_SVG,
+      `Remove ${entry.name} from ${pl.name}`, false, () => {
+        if (removeChannelFromCustomPlaylist(pl.id, entry.key)) {
+          toast(`Removed ${entry.name} from ${pl.name}.`);
+          rerender();
+        }
+      }));
+    row.addEventListener('click', () => playCustomEntry(pl, entry, idx));
+    frag.appendChild(row);
+  });
+  list.appendChild(frag);
+  els.customBrowseBody.appendChild(list);
+  scheduleLatencyMeasure();
+}
+// Create / rename form (centred card). returnTo remembers where
+// the form was opened from so Save lands back there — creating
+// opens the new (empty) playlist, ready for channels to be added.
+let customFormReturn = 'list';
+let customFormFor = undefined; // id the form DOM was prepared for
+function prepareCustomForm(id) {
+  customFormFor = id || null;
+  state.iptv.customEditing = id || null;
+  const pl = id ? findCustomPlaylist(id) : null;
+  $('customFormTitle').textContent = pl ? 'Rename custom playlist' : 'New custom playlist';
+  $('btnCustomSave').textContent = pl ? 'Save name' : 'Create playlist';
+  $('btnCustomCancel').textContent = 'Back';
+  $('customName').value = pl ? pl.name : '';
+  $('customError').classList.add('hidden');
+}
+function openCustomForm(id, returnTo) {
+  customFormReturn = returnTo || 'list';
+  prepareCustomForm(id || null);
+  // Push BEFORE showing the form: pushNav captures the place being
+  // left (sub-view included), and showing first would overwrite
+  // the list entry's sub with customForm, breaking Back.
+  const entry = viewEntry('iptv', 'customForm');
+  entry.ui.customEditing = id || null;
+  pushNav(entry);
+  const input = $('customName');
+  if (input && input.focus) input.focus();
+}
+// Replace the current nav place (the form, or a deleted playlist's
+// view) with the destination place, so Back never lands on a stale
+// form or a deleted playlist. Mirrors iptvFinishForm.
+function customReplacePlace(sub, customId) {
+  const entry = viewEntry('iptv', sub);
+  if (customId != null) {
+    state.iptv.customId = customId;
+    entry.ui.customId = customId;
+  }
+  const prev = navStack[navIdx - 1];
+  const cur = navStack[navIdx];
+  if (prev && prev.kind === 'view' && prev.tab === 'iptv'
+      && cur && cur.kind === 'view' && cur.tab === 'iptv'
+      && samePlace(prev, entry)) {
+    navStack.splice(navIdx, 1);
+    navIdx--;
+    applyNav(navStack[navIdx], 'back');
+  } else if (cur && cur.kind === 'view' && cur.tab === 'iptv') {
+    navStack[navIdx] = entry;
+    applyNav(entry, 'push');
+  } else {
+    pushNav(entry);
+  }
+}
+function saveCustomForm() {
+  const name = $('customName').value;
+  const errorEl = $('customError');
+  const editingId = state.iptv.customEditing;
+  const res = editingId
+    ? renameCustomPlaylist(editingId, name)
+    : createCustomPlaylist(name);
+  if (!res.ok) {
+    errorEl.textContent = res.error;
+    errorEl.classList.remove('hidden');
+    $('customName').focus();
+    return;
+  }
+  errorEl.classList.add('hidden');
+  customFormFor = undefined;
+  afterCustomMutation();
+  if (editingId) {
+    toast(`Renamed to ${res.playlist.name}.`);
+    if (customFormReturn === 'customBrowse') {
+      customReplacePlace('customBrowse', editingId);
+    } else {
+      customReplacePlace('list');
+    }
+  } else {
+    toast(`Created custom playlist ${res.playlist.name}.`);
+    customReplacePlace('customBrowse', res.playlist.id);
+  }
+}
+
+
 // --- channel zapping (8) ----------------------------------------------
 // While a Krira Channels list or an IPTV live list is playing, the
 // app provides window.__zap = { next(), prev(), goto(n), label() }
@@ -1760,6 +2567,8 @@ function snapshotUi(tab) {
         kind: state.iptv.kind, query: state.iptv.query,
         openGroup: state.iptv.openGroup, openSeries: state.iptv.openSeries,
         editing: state.iptv.editing,
+        customId: state.iptv.customId,
+        customEditing: state.iptv.customEditing,
         playlistId: state.iptv.browse ? state.iptv.browse.playlist.id : null,
       };
     default:
@@ -1811,6 +2620,8 @@ function restoreUi(tab, ui) {
     state.iptv.openGroup = ui.openGroup || null;
     state.iptv.openSeries = ui.openSeries || null;
     state.iptv.editing = ui.editing || null;
+    state.iptv.customId = ui.customId || null;
+    state.iptv.customEditing = ui.customEditing || null;
   }
 }
 
@@ -1924,13 +2735,26 @@ function switchTab(tab, navEntry, seq) {
     state.iptv.sub = sub;
     showIptvSub(sub);
     if (sub === 'list') {
+      // Custom playlists are local: paint them instantly, the
+      // source list fills in behind them.
+      renderCustomList();
       if (!state.loaded.iptv) loadIptvPlaylists();
       else renderIptvList();
     } else if (sub === 'browse') {
       ensureIptvBrowse(navEntry, seq);
+    } else if (sub === 'customBrowse') {
+      renderCustomBrowse();
+      ensureCustomBrowseFacts();
+    } else if (sub === 'customForm') {
+      // Back/forward into the form: re-prepare only when it now
+      // edits a different playlist than the DOM was built for, so
+      // a typed name survives the round trip.
+      if (customFormFor !== (state.iptv.customEditing || null)) {
+        prepareCustomForm(state.iptv.customEditing || null);
+      }
     }
-    // Forms: the DOM was prepared when the form was opened and
-    // persists across back/forward; nothing to reload.
+    // Source forms: the DOM was prepared when the form was opened
+    // and persists across back/forward; nothing to reload.
   }
   // Live list: refetch on entering the Live tab when the last fetch is
   // over a minute old, so newly live matches and newly added servers
@@ -2014,6 +2838,8 @@ function samePlace(a, b) {
   const ua = a.ui || {};
   const ub = b.ui || {};
   if (a.sub === 'browse') return ua.playlistId === ub.playlistId;
+  if (a.sub === 'customBrowse') return (ua.customId || null) === (ub.customId || null);
+  if (a.sub === 'customForm') return (ua.customEditing || null) === (ub.customEditing || null);
   if (a.sub === 'm3u' || a.sub === 'xtream') return (ua.editing || null) === (ub.editing || null);
   return true;
 }
@@ -2165,6 +2991,10 @@ if (window.VertexPlayer) window.VertexPlayer.onClose = onPlayerClosed;
 // Transient layers eat the first Back: search dropdown, player
 // settings sheet, multi-view. Only then does history move.
 function closeTransientLayer() {
+  if (isCustomPickerOpen()) {
+    closeCustomPicker();
+    return true;
+  }
   if (isCatchupOpen()) {
     closeCatchup();
     return true;
@@ -2207,6 +3037,17 @@ window.VertexFeatures = {
   eventKickoffMs, reminderOn, syncAutoReminders, reminderAction,
   checkReminders, toggleReminder,
   iptvFavKey, isIptvFav, iptvFavList, toggleIptvFav, iptvFavItem,
+  customPlaylists, findCustomPlaylist, createCustomPlaylist,
+  renameCustomPlaylist, deleteCustomPlaylist, customNameError,
+  normalizeCustomEntry, normalizeCustomPlaylists,
+  customEntryForKrira, customEntryForIptv, customPlaylistContains,
+  customPlaylistsContaining, addChannelToCustomPlaylist,
+  removeChannelFromCustomPlaylist, moveCustomChannel,
+  reorderCustomChannel, refreshCustomSnapshot, customSourceMissing,
+  customEntryUnavailableReason, customPlayBuilt, customZapContext,
+  playCustomEntry, openAddToPlaylistPicker, closeCustomPicker,
+  isCustomPickerOpen, renderCustomList, renderCustomBrowse,
+  openCustomBrowse, openCustomForm, saveCustomForm, iptvStatusLine,
   hasArchive, archiveDaysOf, normalizeCatchupPrograms,
   openCatchup, closeCatchup, isCatchupOpen, playCatchupProgram,
   createZapProvider, setZapContext, channelZapContext, iptvZapContext,
@@ -3078,11 +3919,14 @@ function renderChannels() {
       <span class="star ${fav ? 'fav' : ''}" data-star="${esc(key)}" title="Favourite">${starSvg(fav)}</span>
       <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
       <span class="meta">${ch.category ? `<span class="badge">${esc(ch.category)}</span>` : ''}<span>${esc(streamsLabel(streams))}</span></span>
-      <span class="foot"><span class="play-hint">${PLAY_SVG} Play</span><span class="card-mv"></span></span>`;
+      <span class="foot"><span class="play-hint">${PLAY_SVG} Play</span><span class="card-actions"><span class="card-pl"></span><span class="card-mv"></span></span></span>`;
     card.querySelector('[data-star]').addEventListener('click', (e) => {
       e.stopPropagation();
       toggleFavourite(key);
     });
+    refreshCustomFromKrira(ch);
+    const plSlot = card.querySelector('.card-pl');
+    if (plSlot) plSlot.appendChild(addToPlaylistButton(customEntryForKrira(ch)));
     const mvSlot = card.querySelector('.card-mv');
     if (mvSlot) mvSlot.appendChild(mvButton(ch.name, () => channelMultiViewItem(ch)));
     // Zap list = the visible rendered channels, in order.
@@ -3361,6 +4205,8 @@ function showIptvSub(which) {
   els.iptvFormM3u.classList.toggle('hidden', which !== 'm3u');
   els.iptvFormXtream.classList.toggle('hidden', which !== 'xtream');
   els.iptvBrowse.classList.toggle('hidden', which !== 'browse');
+  if (els.iptvCustomForm) els.iptvCustomForm.classList.toggle('hidden', which !== 'customForm');
+  if (els.iptvCustomBrowse) els.iptvCustomBrowse.classList.toggle('hidden', which !== 'customBrowse');
 }
 
 function iptvExpiryLine(pl) {
@@ -3374,8 +4220,12 @@ function iptvExpiryLine(pl) {
 
 function iptvStatusLine() {
   const n = state.iptv.playlists.length;
-  return n
-    ? `${n} playlist${n === 1 ? '' : 's'}${MOCK ? ' · demo data (no desktop shell)' : ''}`
+  const c = customPlaylists().length;
+  const parts = [];
+  if (n) parts.push(`${n} playlist${n === 1 ? '' : 's'}`);
+  if (c) parts.push(`${c} custom playlist${c === 1 ? '' : 's'}`);
+  return parts.length
+    ? parts.join(' · ') + (MOCK ? ' · demo data (no desktop shell)' : '')
     : 'No playlists yet.';
 }
 
@@ -3392,6 +4242,7 @@ async function loadIptvPlaylists() {
     els.iptvError.textContent = 'Could not load playlists: ' + esc(e && e.message ? e.message : e);
     els.iptvError.classList.remove('hidden');
     els.iptvStatus.textContent = 'Playlists failed to load.';
+    renderCustomList(); // custom playlists are local; they still work
   }
 }
 
@@ -3451,7 +4302,7 @@ async function renderPresetRestore() {
 
 function renderIptvList() {
   const list = state.iptv.playlists;
-  els.iptvEmpty.classList.toggle('hidden', list.length > 0);
+  renderCustomList();
   // Restore rows for missing sports presets (rendered from Rust's
   // preset list; matched by normalised URL there, so a renamed copy
   // counts as present and is never duplicated).
@@ -3650,16 +4501,22 @@ function iptvChannelCard(ch, kind, playlistTitle, playlistId, zapCtx) {
     ${kind === 'live' ? latBadgeHtml('iptv', playlistId, ch.id) : ''}
     <span class="card-star"></span>
     <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
-    <span class="meta">${ch.group ? `<span class="badge">${esc(ch.group)}</span>` : ''}<span>${PLAY_SVG} Play</span><span class="card-catchup"></span><span class="card-mv"></span></span>
+    <span class="meta">${ch.group ? `<span class="badge">${esc(ch.group)}</span>` : ''}<span>${PLAY_SVG} Play</span><span class="card-catchup"></span><span class="card-pl"></span><span class="card-mv"></span></span>
     <span class="iptv-epg" id="epg-${esc(ch.id)}"></span>`;
   if (kind === 'live') {
     // Favourite star (same visual as Krira channels) + catch-up
     // button on archive channels. Snapshot stays current.
     refreshIptvFavSnapshot(ch, playlistId, playlistTitle);
+    refreshCustomFromIptv(ch, playlistId, playlistTitle);
     const starSlot = card.querySelector('.card-star');
     if (starSlot) starSlot.appendChild(iptvStarButton(ch, playlistId, playlistTitle));
     const catchupSlot = card.querySelector('.card-catchup');
     if (catchupSlot && hasArchive(ch)) catchupSlot.appendChild(catchupButton(ch, playlistId, playlistTitle));
+    const plSlot = card.querySelector('.card-pl');
+    if (plSlot) {
+      plSlot.appendChild(addToPlaylistButton(
+        customEntryForIptv(ch, playlistId, playlistTitle)));
+    }
   }
   const mvSlot = card.querySelector('.card-mv');
   if (mvSlot) {
@@ -4171,7 +5028,7 @@ function paintLatBadge(el, entry) {
   el.classList.toggle('mixed', chip.cls === 'mixed');
   el.classList.toggle('online', chip.cls === 'online');
   el.classList.toggle('unknown', chip.cls === 'unknown');
-  const card = el.closest ? el.closest('.card, .gs-row, .event-row') : null;
+  const card = el.closest ? el.closest('.card, .gs-row, .event-row, .custom-ch-row') : null;
   if (card && card.classList) card.classList.toggle('is-offline', chip.cardOffline);
 }
 function updateLatBadges(kind, playlistId, id) {
@@ -4478,8 +5335,43 @@ function gsLocalGroups(q) {
     });
   });
   if (matches.length) groups.push({ title: 'Matches', items: matches.slice(0, 8) });
+  // Custom playlist channels (league lists): local snapshots, so
+  // they search even before the feeds load, and by playlist name
+  // too ("la liga" finds its channels). A channel in several
+  // custom playlists lists once, naming them all; the Channels /
+  // Favourites / IPTV groups then skip it — one row per channel,
+  // in its most specific home, playing with league zapping.
+  const customItems = [];
+  const customKeys = new Set();
+  customPlaylists().forEach((pl) => {
+    pl.items.forEach((entry, idx) => {
+      if (customItems.length >= 8 || customKeys.has(entry.key)) return;
+      const hay = [entry.name, entry.category, entry.group,
+        entry.playlistTitle, pl.name].filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(q)) return;
+      customKeys.add(entry.key);
+      const reason = customEntryUnavailableReason(entry);
+      const live = entry.source === 'krira' ? liveKriraChannel(entry) : null;
+      customItems.push({
+        name: entry.name,
+        sub: [customPlaylistsContaining(entry.key).map((p) => p.name).join(', '),
+          'Custom playlist', customEntrySourceLine(entry),
+          reason ? 'Unavailable' : ''].filter(Boolean).join(' · '),
+        offline: !!reason,
+        healthKey: reason ? null : (entry.source === 'krira'
+          ? {
+            kind: 'krira', playlistId: '', id: entry.channelId,
+            feedStreams: live && Array.isArray(live.streams) ? live.streams : null,
+          }
+          : { kind: 'iptv', playlistId: entry.playlistId, id: entry.itemId }),
+        addEntry: entry,
+        action: () => playCustomEntry(pl, entry, idx),
+      });
+    });
+  });
   const channels = state.channels
-    .filter((ch) => ((ch.name || '') + ' ' + (ch.category || '')).toLowerCase().includes(q))
+    .filter((ch) => ((ch.name || '') + ' ' + (ch.category || '')).toLowerCase().includes(q)
+      && !customKeys.has('krira:' + (ch.id != null ? ch.id : ch.name)))
     .slice(0, 8)
     .map((ch) => ({
       name: ch.name || 'Channel',
@@ -4489,11 +5381,14 @@ function gsLocalGroups(q) {
         id: ch.id != null ? ch.id : ch.name,
         feedStreams: Array.isArray(ch.streams) ? ch.streams : null,
       },
+      addEntry: customEntryForKrira(ch),
       action: () => openChannelStreams(ch),
     }));
   if (channels.length) groups.push({ title: 'Channels', items: channels });
+  if (customItems.length) groups.push({ title: 'Custom playlists', items: customItems });
   const favItems = iptvFavList(null)
-    .filter((f) => ((f.name || '') + ' ' + (f.group || '')).toLowerCase().includes(q))
+    .filter((f) => ((f.name || '') + ' ' + (f.group || '')).toLowerCase().includes(q)
+      && !customKeys.has('iptv:' + f.playlistId + '\u0001' + f.itemId))
     .slice(0, 8)
     .map((f) => {
       const siblings = iptvFavList(f.playlistId).map(iptvFavItem);
@@ -4502,6 +5397,7 @@ function gsLocalGroups(q) {
         name: f.name || 'Channel',
         sub: [f.playlistTitle || 'IPTV', f.group, 'Favourite'].filter(Boolean).join(' · '),
         healthKey: { kind: 'iptv', playlistId: f.playlistId, id: f.itemId },
+        addEntry: customEntryForIptv(iptvFavItem(f), f.playlistId, f.playlistTitle),
         action: () => playIptvItem(iptvFavItem(f), 'live', f.playlistTitle || 'IPTV', f.playlistId,
           iptvZapContext(siblings, f.playlistTitle || 'IPTV', f.playlistId, Math.max(0, at))),
       };
@@ -4557,7 +5453,12 @@ function gsRender(groups, query, iptvPending) {
           ? latBadgeHtml(hk.kind, hk.playlistId, hk.id,
             { inline: true, feedStreams: hk.feedStreams })
           : item.offline
-            ? '<span class="lat-badge inline offline">Offline</span>' : '');
+            ? '<span class="lat-badge inline offline">Offline</span>' : '')
+        + (item.addEntry ? '<span class="gs-pl"></span>' : '');
+      if (item.addEntry) {
+        const slot = row.querySelector('.gs-pl');
+        if (slot) slot.appendChild(addToPlaylistButton(item.addEntry));
+      }
       row.addEventListener('mouseenter', () => gsSetActive(idx));
       row.addEventListener('click', () => gsActivate(idx));
       group.appendChild(row);
@@ -4607,13 +5508,21 @@ async function gsRun(rawQuery) {
     const hits = await invoke('search_iptv', { query: rawQuery.trim() });
     if (seq !== gsSeq) return;
     const iptvItems = (Array.isArray(hits) ? hits : [])
-      // Favourites already listed from the local store: no duplicates.
-      .filter((hit) => !isIptvFav(hit.playlistId, hit.itemId))
+      // Favourites and custom-playlist channels already listed
+      // from the local stores: no duplicates.
+      .filter((hit) => !isIptvFav(hit.playlistId, hit.itemId)
+        && !customPlaylistsContaining(
+          'iptv:' + hit.playlistId + '\u0001' + hit.itemId).length)
       .slice(0, 8).map((hit) => ({
       name: hit.name || 'Channel',
       sub: [hit.playlistName, hit.group].filter(Boolean).join(' · '),
       healthKey: (hit.kind || 'live') === 'live'
         ? { kind: 'iptv', playlistId: hit.playlistId, id: hit.itemId } : null,
+      addEntry: (hit.kind || 'live') === 'live'
+        ? customEntryForIptv(
+          { id: hit.itemId, name: hit.name, group: hit.group },
+          hit.playlistId, hit.playlistName)
+        : null,
       action: () => playIptvItem(
         { id: hit.itemId, name: hit.name, group: hit.group },
         hit.kind || 'live', hit.playlistName || 'IPTV', hit.playlistId),
@@ -5067,6 +5976,57 @@ function openIptvEdit(pl) {
   }
 }
 
+// Custom playlists wiring: create/rename form, league-list view.
+$('btnCustomNew').addEventListener('click', () => openCustomForm(null, 'list'));
+$('btnCustomEmptyNew').addEventListener('click', () => openCustomForm(null, 'list'));
+$('btnCustomCancel').addEventListener('click', () => {
+  customFormFor = undefined;
+  if (customFormReturn === 'customBrowse' && state.iptv.customId) {
+    customReplacePlace('customBrowse', state.iptv.customId);
+  } else {
+    customReplacePlace('list');
+  }
+});
+$('btnCustomSave').addEventListener('click', saveCustomForm);
+$('customName').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); saveCustomForm(); }
+});
+$('btnCustomBack').addEventListener('click', () => {
+  iptvGoList();
+  if (!state.loaded.iptv) loadIptvPlaylists();
+  else renderIptvList();
+});
+$('btnCustomRename').addEventListener('click', () => {
+  if (state.iptv.customId) openCustomForm(state.iptv.customId, 'customBrowse');
+});
+$('btnCustomDelete').addEventListener('click', (e) => {
+  const pl = findCustomPlaylist(state.iptv.customId);
+  if (!pl) return;
+  const btn = e.currentTarget;
+  // Two-step delete, same as the playlist rows.
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = '1';
+    btn.textContent = 'Confirm delete?';
+    setTimeout(() => {
+      delete btn.dataset.armed;
+      btn.textContent = 'Delete';
+    }, 4000);
+    return;
+  }
+  delete btn.dataset.armed;
+  btn.textContent = 'Delete';
+  deleteCustomPlaylist(pl.id);
+  state.iptv.customId = null;
+  afterCustomMutation();
+  toast(`Deleted custom playlist ${pl.name}.`);
+  customReplacePlace('list');
+});
+$('btnCustomEmptyChannels').addEventListener('click', () => goTab('channels'));
+$('btnCustomEmptyPlaylists').addEventListener('click', () => {
+  iptvGoList();
+  if (!state.loaded.iptv) loadIptvPlaylists();
+  else renderIptvList();
+});
 $('btnIptvAddM3u').addEventListener('click', () => iptvShowForm('m3u'));
 $('btnIptvEmptyM3u').addEventListener('click', () => iptvShowForm('m3u'));
 $('btnIptvAddXtream').addEventListener('click', () => iptvShowForm('xtream'));

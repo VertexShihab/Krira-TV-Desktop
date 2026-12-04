@@ -511,7 +511,7 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 /* Form sub-views only: the title/Back header aligns with the centred
    form card column (title at the card's left edge, Back at its right
    edge). List/browser headers stay full-width. */
-#iptvFormM3u .iptv-head, #iptvFormXtream .iptv-head {
+#iptvFormM3u .iptv-head, #iptvFormXtream .iptv-head, #iptvCustomForm .iptv-head {
   max-width: 720px; margin-inline: auto; justify-content: space-between;
 }
 .iptv-input {
@@ -541,6 +541,114 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   border-radius: 11px; padding: 11px 14px; color: var(--text); text-align: left;
 }
 .iptv-ep-row:hover { background: var(--card2); }
+
+/* --- custom playlists (league lists): section heads on the IPTV
+   page, Custom-badged rows above the source playlists, the
+   add-to-playlist picker, and the reorderable channel rows.
+   AniStation tokens only; SVG icons, no emoji. --- */
+.iptv-sec-head {
+  display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+  margin: 22px 0 12px;
+}
+.iptv-sec-head:first-of-type { margin-top: 4px; }
+.iptv-sec-head h3 { margin: 0; font-size: 16px; }
+.iptv-sec-head .muted { font-size: 13px; }
+.custom-empty {
+  background: var(--card); border: 1px dashed var(--line);
+  border-radius: var(--radius); padding: 30px 20px; margin-bottom: 10px;
+}
+.custom-row-ico {
+  flex: none; width: 40px; height: 40px; border-radius: 50%;
+  background: var(--card2); color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.custom-row-ico svg { width: 19px; height: 19px; }
+.badge.custom-badge { background: var(--pill); color: var(--pill-text); border-color: transparent; }
+/* Card foot / meta action cluster (add-to-playlist next to the
+   multi-view queue icon). */
+.card-actions { display: inline-flex; align-items: center; gap: 2px; }
+.pl-add svg { width: 17px; height: 17px; }
+/* Search rows: the same add button, quiet until hover. */
+.gs-row .pl-add { flex: none; opacity: .75; }
+.gs-row:hover .pl-add, .gs-row.active .pl-add { opacity: 1; }
+/* Custom playlist channel rows: position, logo, name + source,
+   latency badge, reorder / add / remove controls. */
+.custom-ch-list { display: flex; flex-direction: column; gap: 9px; }
+.custom-ch-row {
+  display: flex; align-items: center; gap: 13px; width: 100%;
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 11px 14px; margin: 0;
+  color: var(--text); text-align: left; cursor: pointer;
+  box-shadow: var(--card-shadow);
+  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+}
+.custom-ch-row:hover { background: var(--card2); }
+.custom-ch-row.is-offline { background: var(--card2); }
+.custom-ch-row.is-offline .custom-ch-logo { filter: grayscale(1); opacity: .55; }
+.custom-ch-row.is-offline .custom-ch-name { color: var(--muted); }
+.custom-ch-pos {
+  flex: none; width: 26px; text-align: center; color: var(--muted);
+  font-weight: 800; font-size: 14px; font-variant-numeric: tabular-nums;
+}
+.custom-ch-logo {
+  width: 44px; height: 44px; object-fit: contain; border-radius: 9px;
+  background: var(--card2); flex: none;
+}
+.custom-ch-logo.logo-fallback {
+  display: inline-flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 18px; color: var(--muted);
+}
+.custom-ch-main { flex: 1; min-width: 0; }
+.custom-ch-name {
+  display: block; font-weight: 700; font-size: 15px; line-height: 1.3;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.custom-ch-sub {
+  display: block; color: var(--muted); font-size: 12.5px; margin-top: 2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.custom-ch-controls { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.custom-ch-controls .remind-btn { padding: 5px; }
+.custom-ch-controls .remind-btn.is-disabled { opacity: .28; cursor: default; }
+.custom-ch-controls .remind-btn.is-disabled:hover { color: var(--muted); }
+/* Add-to-playlist picker: centred card over a dimmed scrim, the
+   same floating layer as the catch-up panel / updater dialog. */
+.pl-picker-backdrop {
+  position: fixed; inset: 0; z-index: 130; display: flex;
+  align-items: center; justify-content: center; padding: 24px;
+  background: rgba(0, 0, 0, .5);
+}
+.pl-picker {
+  width: min(92vw, 440px); max-height: 82vh; overflow-y: auto;
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--line); border-radius: 16px;
+  padding: 18px; box-shadow: 0 18px 50px var(--shadow);
+}
+.pl-picker-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px; margin-bottom: 6px;
+}
+.pl-picker-title { font-size: 17px; font-weight: 800; line-height: 1.3; }
+.pl-picker-sub { color: var(--muted); font-size: 13px; margin: 0 0 12px; line-height: 1.45; }
+.pl-picker-row {
+  display: flex; align-items: center; gap: 11px; width: 100%;
+  background: var(--card2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 12px;
+  padding: 11px 13px; margin-bottom: 8px; text-align: left; font-size: 14.5px;
+}
+.pl-picker-row:hover { border-color: var(--muted); }
+.pl-picker-row .custom-row-ico { width: 34px; height: 34px; }
+.pl-picker-row .custom-row-ico svg { width: 16px; height: 16px; }
+.pl-picker-name { flex: 1; min-width: 0; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-picker-count { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; flex: none; }
+.pl-picker-added {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  color: var(--muted); font-size: 12.5px; font-weight: 700;
+}
+.pl-picker-added svg { width: 14px; height: 14px; }
+.pl-picker-new { display: flex; gap: 8px; margin-top: 12px; }
+.pl-picker-new .iptv-input { flex: 1; min-width: 0; }
+.pl-picker-error { color: var(--danger); font-size: 13px; margin: 8px 0 0; }
 
 /* ==========================================================================
    PLAYER — chrome rules ported from AniFam (round 8–10)
@@ -1102,9 +1210,10 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
   font-variant-numeric: tabular-nums; white-space: nowrap;
   pointer-events: none;
 }
-/* Bottom-right, offset left of the card foot's multi-view icon:
-   top-left covered the channel logo, top-right is the star. */
-.lat-badge { bottom: 10px; right: 44px; }
+/* Bottom-right, offset left of the card foot's add-to-playlist +
+   multi-view icons: top-left covered the channel logo, top-right
+   is the star. */
+.lat-badge { bottom: 10px; right: 74px; }
 .lat-badge.fast { color: #4ADE80; }
 .lat-badge.slow { color: #C7C7CC; }
 .quality-badge { bottom: 10px; right: 10px; }
