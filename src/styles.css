@@ -3,7 +3,7 @@
    segmented / primary buttons are the inverted pill, the sidebar
    active row is a quiet raised card. Semantic colour only — red
    (#FF2D55) for LIVE / focus / progress, green for airing scores,
-   amber for the favourite star. 64px flat titlebar (hamburger,
+   amber for the favourite star. 54px flat titlebar (hamburger,
    brand, back / forward / refresh, theme switch,
    window controls) over a 248px sidebar + content; the hamburger
    collapses the sidebar to the 76px icon rail. Glass lives only on
@@ -78,22 +78,23 @@ a { color: var(--text); }
 .muted { color: var(--muted); }
 .grow { flex: 1; }
 
-/* --- titlebar (AniStation): 64px flat surface, hamburger / brand /
+/* --- titlebar (AniStation): 54px flat surface (scaled from 64px,
+   ratio 54/64, user order 2026-12-04), hamburger / brand /
    back / forward / refresh / spacer / theme /
    window controls. Inter is named first like AniStation's bar but
    is not bundled in VertexTV, so Segoe UI renders where Inter is
    not installed. Drag is JS-only (app.js pointerdown); interactive
    children are buttons/inputs, which the drag handler excludes. --- */
 #topbar {
-  flex: 0 0 64px; height: 64px; min-height: 64px; max-height: 64px;
+  flex: 0 0 54px; height: 54px; min-height: 54px; max-height: 54px;
   box-sizing: border-box; display: flex; align-items: center; gap: 0;
   font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
   background: var(--surface);
   border-bottom: 1px solid var(--line); user-select: none; -webkit-user-select: none;
-  z-index: 100; padding: 0 0 0 20px;
+  z-index: 100; padding: 0 0 0 17px;
 }
 .tb-btn {
-  width: 36px; height: 36px; border: none; border-radius: 50%;
+  width: 30px; height: 30px; border: none; border-radius: 50%;
   background: transparent; color: var(--muted); padding: 0;
   display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
 }
@@ -101,11 +102,11 @@ a { color: var(--text); }
 :root[data-theme="light"] .tb-btn:hover { background: rgba(0,0,0,.06); color: var(--text); }
 .tb-btn:disabled { opacity: .28; cursor: default; }
 .tb-btn:disabled:hover { background: transparent; }
-#btnSidebarToggle { margin-right: 10px; }
-#btnSidebarToggle svg { width: 16px; height: 12px; }
-.tb-brand { display: flex; align-items: center; gap: 10px; padding: 0; margin-right: 76px; flex: 0 0 auto; }
+#btnSidebarToggle { margin-right: 8px; }
+#btnSidebarToggle svg { width: 14px; height: 10px; }
+.tb-brand { display: flex; align-items: center; gap: 8px; padding: 0; margin-right: 64px; flex: 0 0 auto; }
 .brand-mark { display: flex; }
-.brand-logo { display: block; -webkit-user-drag: none; width: 32px; height: 32px; border-radius: 7px; }
+.brand-logo { display: block; -webkit-user-drag: none; width: 27px; height: 27px; border-radius: 6px; }
 /* Brand logo per theme: dark (the default) shows logo-dark.svg
    (near-black tile, white pole); light shows logo.svg (white tile,
    navy pole). Pure CSS on [data-theme] — the boot script in
@@ -115,20 +116,20 @@ a { color: var(--text); }
 .brand-logo-light { display: none; }
 :root[data-theme="light"] .brand-logo-light { display: block; }
 :root[data-theme="light"] .brand-logo-dark { display: none; }
-.brand-name { font-size: 17px; font-weight: 800; letter-spacing: 0; color: var(--text); }
+.brand-name { font-size: 14px; font-weight: 800; letter-spacing: 0; color: var(--text); }
 .tb-nav { display: flex; align-items: center; flex: none; }
-#btnBack, #btnForward { margin-right: 4px; }
-#btnBack svg, #btnForward svg { width: 24px; height: 24px; }
-#btnRefresh { margin-right: 17px; }
-#btnRefresh svg { width: 16px; height: 16px; }
+#btnBack, #btnForward { margin-right: 3px; }
+#btnBack svg, #btnForward svg { width: 20px; height: 20px; }
+#btnRefresh { margin-right: 14px; }
+#btnRefresh svg { width: 14px; height: 14px; }
 #btnRefresh.spinning svg { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-#btnTheme svg { width: 18px; height: 18px; }
+#btnTheme svg { width: 15px; height: 15px; }
 .tb-spacer { flex: 1 1 auto; min-width: 8px; align-self: center; }
 .tb-right { display: flex; align-items: center; gap: 0; flex: 0 0 auto; align-self: center; }
-#btnTheme { margin-right: 16px; }
+#btnTheme { margin-right: 14px; }
 /* Window controls sit flush in the bar (AniStation .tb-win). */
-#topbar .win-controls { align-self: center; display: flex; align-items: center; gap: 2px; flex: 0 0 auto; padding: 0 3px 0 8px; }
+#topbar .win-controls { align-self: center; display: flex; align-items: center; gap: 2px; flex: 0 0 auto; padding: 0 3px 0 7px; }
 
 /* --- shell: sidebar + main below the titlebar --- */
 #app { display: flex; align-items: stretch; flex: 1; min-height: 0; }
@@ -388,22 +389,32 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><path d='M1 1l5 5 5-5' stroke='%236E6E73' stroke-width='2' fill='none'/></svg>");
 }
 .set-select option { background: var(--card); color: var(--text); }
-/* Custom checkbox (AniStation switch semantics: quiet track, green
-   when on) — the native box outline was near-invisible on both
-   themes in WebKit/WebView2. */
+/* Custom checkbox — monochrome AniStation pill semantics (the same
+   inverted pill as primary buttons / selected chips): a quiet
+   outlined box when off, filled with --pill and a drawn SVG check
+   in --pill-text when on. No green fill: a green square with a
+   white check reads as the check-mark emoji, which the no-emoji
+   rule bans. The check is an SVG data-URI (theme variants below,
+   like .set-select's chevron), never a glyph character. */
 .set-check {
   grid-row: 1 / span 2; grid-column: 2; width: 19px; height: 19px;
-  margin: 0; flex: none; cursor: pointer; position: relative;
+  margin: 0; flex: none; cursor: pointer; vertical-align: -4px;
   appearance: none; -webkit-appearance: none;
-  border: 1.5px solid var(--muted); border-radius: 5px; background: transparent;
+  border: 1.5px solid var(--muted); border-radius: 5px;
+  background-color: var(--card2);
+  background-repeat: no-repeat; background-position: center;
+  background-size: 13px 13px;
+  transition: background-color var(--fast) var(--ease), border-color var(--fast) var(--ease);
 }
 .set-check:hover { border-color: var(--text); }
-.set-check:checked { background: var(--green); border-color: var(--green); }
-.set-check:checked::after {
-  content: ""; position: absolute; left: 5.5px; top: 2px;
-  width: 5px; height: 10px; border: solid #fff;
-  border-width: 0 2px 2px 0; transform: rotate(45deg);
+.set-check:checked {
+  background-color: var(--pill); border-color: var(--pill);
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000000' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'><path d='M4.5 12.5l5 5L19.5 6.5'/></svg>");
 }
+:root[data-theme="light"] .set-check:checked {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23FFFFFF' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'><path d='M4.5 12.5l5 5L19.5 6.5'/></svg>");
+}
+.set-check:disabled { opacity: .45; cursor: default; }
 
 /* skeleton shimmer (AniStation .skeleton) */
 .skel-list { display: flex; flex-direction: column; gap: 9px; }
@@ -472,10 +483,13 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .iptv-row-main { flex: 1; min-width: 0; }
 .iptv-row-name { font-weight: 700; font-size: 15.5px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .iptv-row-sub { color: var(--muted); font-size: 13px; margin-top: 3px; line-height: 1.5; word-break: break-all; }
-.iptv-row-meta { color: var(--muted); font-size: 13px; white-space: nowrap; }
 .iptv-badge-off { color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 700; }
 .iptv-badge-exp { color: var(--danger); font-size: 12.5px; font-weight: 700; }
 .iptv-row-btn { flex: none; }
+/* Edit sits with Refresh/Delete on the row: same .btn surface, with a
+   small pencil glyph (inline SVG in app.js, no emoji). */
+.iptv-edit-btn { display: inline-flex; align-items: center; gap: 6px; }
+.iptv-edit-btn svg { flex: none; }
 /* Restore Free IPTV row: same card surface as a playlist row, shown
    only while the seeded playlist is absent (app.js renderIptvList). */
 .iptv-restore {
@@ -522,7 +536,8 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
    PLAYER — chrome rules ported from AniFam (round 8–10)
    ========================================================================== */
 /* Player mode (AniStation pattern): the player sits BELOW the app
-   title bar, which stays visible above it but trimmed to 48px —
+   title bar, which stays visible above it but trimmed to 40px
+   (48px scaled by the same 54/64 ratio) —
    hamburger, back / forward / refresh and theme switch
    hide, brand + window controls stay. In true fullscreen, or
    maximised + idle, the app bar hides too (player-top-hidden) and
@@ -531,10 +546,10 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
    muted/live values in both app themes. */
 #player-root {
   --muted: #9A9AA0; --live: #FF2D55;
-  position: fixed; left: 0; right: 0; bottom: 0; top: 64px; z-index: 40; background: #000;
+  position: fixed; left: 0; right: 0; bottom: 0; top: 54px; z-index: 40; background: #000;
 }
-body.player-mode #topbar { flex: 0 0 48px; height: 48px; min-height: 48px; max-height: 48px; }
-body.player-mode #player-root { top: 48px; }
+body.player-mode #topbar { flex: 0 0 40px; height: 40px; min-height: 40px; max-height: 40px; }
+body.player-mode #player-root { top: 40px; }
 body.player-mode #topbar #btnSidebarToggle,
 body.player-mode #topbar .tb-nav,
 body.player-mode #topbar #btnTheme { display: none; }
@@ -617,8 +632,8 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .p-vol { width: 80px; accent-color: #fff; filter: drop-shadow(0 1px 3px rgba(0,0,0,.85)); flex: none; }
 .win-controls { display: flex; align-items: center; gap: 2px; }
 .win-btn {
-  width: 30px; height: 24px; border: none; background: transparent; color: var(--muted);
-  display: inline-flex; align-items: center; justify-content: center; border-radius: 7px; padding: 0;
+  width: 25px; height: 20px; border: none; background: transparent; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; padding: 0;
 }
 .win-btn:hover { background: rgba(255, 255, 255, 0.14); color: var(--text); }
 .win-btn:active { background: rgba(255, 255, 255, 0.20); }
@@ -720,10 +735,125 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
   align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.82);
   text-align: center; padding: 20px; z-index: 5;
 }
-.player-overlay.error { background: rgba(20, 5, 5, 0.92); }
-.err-title { font-weight: 800; font-size: 18px; }
-.err-body { color: var(--muted); max-width: 480px; line-height: 1.5; }
-.err-actions { display: flex; gap: 10px; }
+
+/* Stream error — Apple-style alert card (user order 2026-12-04: NO
+   orange, red or pink anywhere in this page). The old overlay took
+   the generic .error colours (pink text on dark red-brown); every
+   property that class sets is overridden here under the ID, and the
+   palette is monochrome glass on the AniStation tokens: dark card
+   #1C1C1E at 72% over a black scrim, light card white at 88%, text
+   #F5F5F7 / #1D1D1F, secondary #9A9AA0-family / #6E6E73, inverted
+   pill for the primary action. Regular Liquid Glass variant (HIG
+   Materials: text-heavy surface over a busy background) — the same
+   blur(24px) saturate(1.4) recipe as the settings sheet, plus a
+   dimming scrim so the card stays legible over any frame. Local
+   --err-* tokens because #player-root pins --muted to its dark
+   value in both themes, which would fail contrast on light glass. */
+#playerError {
+  --err-text: #F5F5F7;
+  --err-muted: rgba(245, 245, 247, 0.66);
+  --err-fill: rgba(28, 28, 30, 0.72);
+  --err-border: rgba(255, 255, 255, 0.14);
+  --err-highlight: rgba(255, 255, 255, 0.09);
+  --err-disc: rgba(255, 255, 255, 0.09);
+  --err-btn: rgba(255, 255, 255, 0.12);
+  --err-btn-hover: rgba(255, 255, 255, 0.2);
+  --err-btn-text: #F5F5F7;
+  --err-primary: #FFFFFF;
+  --err-primary-text: #000000;
+  /* Above the chrome (z 6) so the error state is one calm modal
+     surface; below the sheet backdrop (z 9) / sheet (z 10) so
+     Switch server still opens its menu over the card. */
+  z-index: 8;
+  color: var(--err-text);
+  background: rgba(0, 0, 0, 0.55);
+  -webkit-backdrop-filter: blur(24px) saturate(0.85);
+  backdrop-filter: blur(24px) saturate(0.85);
+  border: none; border-radius: 0; margin: 0; padding: 24px;
+}
+:root[data-theme="light"] #playerError {
+  /* Light glass over a dark video frame darkens the fill, so it runs
+     more opaque than the dark card and the secondary label a step
+     darker than the #6E6E73 token — worst case (black frame) the
+     body text still clears 4.5:1. */
+  --err-text: #1D1D1F;
+  --err-muted: #5A5A5F;
+  --err-fill: rgba(255, 255, 255, 0.88);
+  --err-border: rgba(0, 0, 0, 0.08);
+  --err-highlight: rgba(255, 255, 255, 0.65);
+  --err-disc: rgba(0, 0, 0, 0.06);
+  --err-btn: rgba(0, 0, 0, 0.06);
+  --err-btn-hover: rgba(0, 0, 0, 0.1);
+  --err-btn-text: #1D1D1F;
+  --err-primary: #1D1D1F;
+  --err-primary-text: #FFFFFF;
+  color: var(--err-text);
+  background: rgba(0, 0, 0, 0.55);
+  border: none;
+}
+/* While the error card is up the player chrome (title, LIVE badge,
+   seekbar, controls) steps aside entirely — the card carries its own
+   way out (Back), and nothing coloured competes with it. The scrim
+   above is the fallback where :has() is unavailable. */
+#player-root:has(#playerError:not(.hidden)) .p-chrome {
+  opacity: 0; pointer-events: none;
+}
+.err-card {
+  width: min(440px, 100%);
+  max-height: calc(100% - 8px); overflow-y: auto;
+  padding: 34px 34px 28px; text-align: center;
+  background: var(--err-fill);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  border: 1px solid var(--err-border); border-radius: 26px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 var(--err-highlight);
+  animation: err-in 280ms var(--ease);
+}
+@keyframes err-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+}
+.err-icon {
+  width: 60px; height: 60px; margin: 0 auto 18px; border-radius: 50%;
+  background: var(--err-disc); color: var(--err-muted);
+  display: flex; align-items: center; justify-content: center;
+}
+.err-icon svg { width: 30px; height: 30px; display: block; }
+#playerError .err-title {
+  font-size: 20px; font-weight: 700; line-height: 1.3;
+  letter-spacing: -0.01em; color: var(--err-text);
+}
+#playerError .err-body {
+  margin-top: 8px; font-size: 14.5px; line-height: 1.55;
+  color: var(--err-muted);
+}
+/* One prominent action, full width; the two secondary choices share
+   the row beneath at equal size (HIG Buttons: style, not size,
+   distinguishes the preferred choice). 44px minimum hit height. */
+.err-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+#playerError .err-actions .btn {
+  flex: 1 1 0; min-height: 44px; margin-top: 0; padding: 11px 18px;
+  border-radius: 999px; font-size: 14.5px; font-weight: 600;
+  background: var(--err-btn); color: var(--err-btn-text);
+  border: 1px solid var(--err-border);
+  transition: background var(--fast) var(--ease),
+    opacity var(--fast) var(--ease), transform var(--fast) var(--ease);
+}
+#playerError .err-actions .btn:hover {
+  background: var(--err-btn-hover); filter: none;
+}
+#playerError .err-actions .btn.primary {
+  flex: 1 1 100%; font-weight: 700;
+  background: var(--err-primary); color: var(--err-primary-text);
+  border-color: transparent;
+}
+#playerError .err-actions .btn.primary:hover {
+  background: var(--err-primary); opacity: 0.88;
+}
+#playerError .err-actions .btn:active { transform: scale(0.98); }
+#playerError .err-actions .btn:focus-visible {
+  outline: 2px solid var(--err-text); outline-offset: 2px;
+}
 
 /* (The bottom bar lives in the chrome block above: .p-bottom,
    .p-seek-row, .p-seek, .p-controls — transparent, AniStation.) */
@@ -853,4 +983,8 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 }
 @media (prefers-reduced-transparency: reduce) {
   #toast, .p-sheet, .p-sheet-pop { background: var(--card); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  /* Error card goes opaque on the card token; the scrim keeps its
+     dimming but drops the blur. */
+  #playerError { backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .err-card { background: var(--card); backdrop-filter: none; -webkit-backdrop-filter: none; }
 }

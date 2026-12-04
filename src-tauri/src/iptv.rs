@@ -23,6 +23,13 @@
 //! "Restore Free IPTV" row while it is absent
 //! (`iptv_restore_free_iptv`, matched by URL, not name).
 //!
+//! Playlists are editable (`iptv_update_m3u` / `iptv_update_xtream`):
+//! the same forms as add, prefilled from the public view, re-validated
+//! like add on a trial copy so a failed edit never corrupts the
+//! stored playlist. The Xtream password field starts blank — blank
+//! keeps the stored password, filled replaces it — because the stored
+//! password never reaches the frontend in the first place.
+//!
 //! Channel lists are NEVER written to disk: they are fetched fresh on
 //! open/refresh and kept only in the in-memory catalog cache in
 //! `AppState` (the same rule as the feed M3U cache in `resolve.rs` —
@@ -1583,6 +1590,152 @@ pub struct XtreamForm {
     pub use_all_guides: bool,
 }
 
+/// Build the edited copy of an M3U playlist from the edit form.
+/// Identity and everything the form does not show (id, kind, update
+/// interval, counts, created time) carry over from the stored
+/// playlist; name / URL / User-Agent / on-off ("Turn on playlist",
+/// the row checkbox's replacement) come from the form. Pure — the caller
+/// re-validates the copy (fetch + parse) before persisting it, so a
+/// failed edit never touches the stored playlist. Editing the seeded
+/// Free IPTV playlist's URL away from the iptv-org sports URL makes
+/// `is_free_iptv_playlist` stop matching it, so the Restore Free IPTV
+/// row may reappear — intended, same as deleting it.
+fn apply_m3u_edit(
+    existing: &IptvPlaylist,
+    title: &str,
+    url: &str,
+    user_agent: Option<&str>,
+    enabled: bool,
+) -> Result<IptvPlaylist, String> {
+    if existing.kind != "m3u" {
+        return Err("that playlist is not an M3U playlist".to_string());
+    }
+    let title = title.trim().to_string();
+    let url = url.trim().to_string();
+    if title.is_empty() {
+        return Err("give the playlist a name".to_string());
+    }
+    if url.is_empty() {
+        return Err("give the M3U URL".to_string());
+    }
+    if !(url.to_ascii_lowercase().starts_with("http://")
+        || url.to_ascii_lowercase().starts_with("https://"))
+    {
+        return Err("M3U URL must start with http:// or https://".to_string());
+    }
+    let user_agent = user_agent.unwrap_or("").trim().to_string();
+    let mut pl = existing.clone();
+    pl.title = title;
+    pl.url = url;
+    pl.use_default_ua = user_agent.is_empty();
+    pl.user_agent = user_agent;
+    pl.enabled = enabled;
+    Ok(pl)
+}
+
+/// Build the edited copy of an Xtream playlist from the edit form.
+/// The stored password is never sent to the frontend, so the form's
+/// password field starts blank: blank (after trimming, like the add
+/// path) keeps the stored password, a filled field replaces it.
+/// Identity and unshown fields (id, kind, custom User-Agent, counts,
+/// created time, EPG URLs) carry over; every form field is applied.
+/// Pure — the caller re-validates the copy (`get_account_info` +
+/// catalog fetch) before persisting it.
+fn apply_xtream_edit(existing: &IptvPlaylist, form: &XtreamForm) -> Result<IptvPlaylist, String> {
+    if existing.kind != "xtream" {
+        return Err("that playlist is not an Xtream Codes playlist".to_string());
+    }
+    let title = form.title.trim().to_string();
+    let username = form.username.trim().to_string();
+    let server = normalize_xtream_server(&form.server);
+    if title.is_empty() {
+        return Err("give the playlist a name".to_string());
+    }
+    if username.is_empty() {
+        return Err("username is required".to_string());
+    }
+    if server.is_empty() {
+        return Err("give the server address".to_string());
+    }
+    let mut pl = existing.clone();
+    pl.title = title;
+    pl.username = username;
+    // Blank = keep the stored password; filled = replace it.
+    let password = form.password.trim().to_string();
+    if !password.is_empty() {
+        pl.password = password;
+    }
+    if pl.password.is_empty() {
+        return Err("password is required".to_string());
+    }
+    pl.url = server;
+    pl.enabled = form.enabled;
+    pl.use_default_ua = form.use_default_ua;
+    pl.update_interval = if form.update_interval.is_empty() {
+        "daily".to_string()
+    } else {
+        form.update_interval.clone()
+    };
+    pl.enable_channels = form.enable_channels;
+    pl.enable_movies = form.enable_movies;
+    pl.enable_series = form.enable_series;
+    pl.stream_type = if form.stream_type.is_empty() {
+        "ts".to_string()
+    } else {
+        form.stream_type.clone()
+    };
+    pl.archive_duration = if form.archive_duration.is_empty() {
+        "auto".to_string()
+    } else {
+        form.archive_duration.clone()
+    };
+    pl.load_epg = form.load_epg;
+    pl.use_all_guides = form.use_all_guides;
+    Ok(pl)
+}
+
+/// Validate an Xtream playlist against the live panel
+/// (`get_account_info`) and fold the account facts (expiry, status,
+/// timezone, allowed formats) into it. Shared by add and edit so both
+/// refuse bad credentials / an unreachable server the same way, before
+/// anything is stored. Errors never carry the password (`net_err`
+/// strips the request URL).
+async fn validate_xtream_account(
+    client: &reqwest::Client,
+    pl: &mut IptvPlaylist,
+    now: u64,
+) -> Result<(), String> {
+    let server = normalize_xtream_server(&pl.url);
+    let body = fetch_text(
+        client,
+        &xtream_api_url(&server, "get_account_info", &pl.username, &pl.password),
+        &playlist_ua(pl),
+    )
+    .await
+    .map_err(|e| {
+        if e.contains("HTTP 401") || e.contains("HTTP 403") {
+            "server rejected the request (HTTP 401/403) — check the server address".to_string()
+        } else if e.contains("could not reach") {
+            "could not reach the server — check the server address and your connection".to_string()
+        } else {
+            format!("account check failed: {e}")
+        }
+    })?;
+    let acct = parse_xtream_account(&body)?;
+    if !acct.auth {
+        return Err("invalid username or password (server reports auth failed)".to_string());
+    }
+    pl.expires_at = acct.exp_date;
+    pl.status = Some(xtream_account_status(&acct, now));
+    pl.server_timezone = if acct.timezone.is_empty() {
+        None
+    } else {
+        Some(acct.timezone)
+    };
+    pl.allowed_formats = acct.allowed_formats;
+    Ok(())
+}
+
 /// Add an M3U playlist by URL: fetch + parse in Rust, store the
 /// playlist (count + updated time), cache the channels in memory.
 #[tauri::command]
@@ -1591,6 +1744,7 @@ pub async fn iptv_add_m3u(
     title: String,
     url: String,
     user_agent: Option<String>,
+    enabled: bool,
 ) -> Result<IptvPlaylistView, String> {
     let title = title.trim().to_string();
     let url = url.trim().to_string();
@@ -1613,7 +1767,7 @@ pub async fn iptv_add_m3u(
         url,
         username: String::new(),
         password: String::new(),
-        enabled: true,
+        enabled,
         use_default_ua: user_agent.as_deref().unwrap_or("").trim().is_empty(),
         user_agent: user_agent.unwrap_or_default().trim().to_string(),
         update_interval: "daily".to_string(),
@@ -1672,6 +1826,7 @@ pub async fn iptv_add_m3u_text(
     title: String,
     text: String,
     user_agent: Option<String>,
+    enabled: bool,
 ) -> Result<IptvPlaylistView, String> {
     let title = title.trim().to_string();
     if title.is_empty() {
@@ -1699,7 +1854,7 @@ pub async fn iptv_add_m3u_text(
         url: String::new(),
         username: String::new(),
         password: String::new(),
-        enabled: true,
+        enabled,
         use_default_ua: user_agent.as_deref().unwrap_or("").trim().is_empty(),
         user_agent: user_agent.unwrap_or_default().trim().to_string(),
         update_interval: "daily".to_string(),
@@ -1835,33 +1990,7 @@ pub async fn iptv_add_xtream(
         allowed_formats: Vec::new(),
     };
     // Validate against the live panel before storing anything.
-    let body = fetch_text(
-        &state.api.client,
-        &xtream_api_url(&server, "get_account_info", &username, &password),
-        &playlist_ua(&pl),
-    )
-    .await
-    .map_err(|e| {
-        if e.contains("HTTP 401") || e.contains("HTTP 403") {
-            "server rejected the request (HTTP 401/403) — check the server address".to_string()
-        } else if e.contains("could not reach") {
-            "could not reach the server — check the server address and your connection".to_string()
-        } else {
-            format!("account check failed: {e}")
-        }
-    })?;
-    let acct = parse_xtream_account(&body)?;
-    if !acct.auth {
-        return Err("invalid username or password (server reports auth failed)".to_string());
-    }
-    pl.expires_at = acct.exp_date;
-    pl.status = Some(xtream_account_status(&acct, now));
-    pl.server_timezone = if acct.timezone.is_empty() {
-        None
-    } else {
-        Some(acct.timezone)
-    };
-    pl.allowed_formats = acct.allowed_formats;
+    validate_xtream_account(&state.api.client, &mut pl, now).await?;
     let catalog = fetch_xtream_catalog(&state.api.client, &pl).await?;
     pl.count = catalog.channels.len();
     pl.movie_count = catalog.movies.len();
@@ -1871,6 +2000,103 @@ pub async fn iptv_add_xtream(
     let mut playlists = load_playlists(&state.cache_dir);
     playlists.push(pl.clone());
     save_playlists(&state.cache_dir, &playlists);
+    Ok(pl.to_public())
+}
+
+/// Edit an M3U playlist: same validation as add (fetch + parse the
+/// new URL with the new User-Agent) on a trial copy, and only a
+/// successful fetch replaces the stored playlist — a validation
+/// failure leaves the stored entry, its counts and its cached
+/// catalog untouched. Counts / EPG URLs / updated time refresh from
+/// the fetch; the channel browser reads the refreshed catalog.
+#[tauri::command]
+pub async fn iptv_update_m3u(
+    state: State<'_, crate::AppState>,
+    id: String,
+    title: String,
+    url: String,
+    user_agent: Option<String>,
+    enabled: bool,
+) -> Result<IptvPlaylistView, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    let existing = playlists
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    let mut pl = apply_m3u_edit(existing, &title, &url, user_agent.as_deref(), enabled)?;
+    let (channels, epg_urls, skipped) = fetch_m3u_channels(&state.api.client, &pl).await?;
+    if channels.is_empty() {
+        return Err(format!(
+            "the M3U parsed to no playable channels{}",
+            if skipped > 0 {
+                format!(" ({skipped} entries had no stream URL)")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    pl.count = channels.len();
+    pl.epg_urls = epg_urls;
+    pl.updated_at = now_secs();
+    // Reload before saving: the fetch awaited, so replace the slot in
+    // the current list rather than saving a stale copy of it. The
+    // catalog cache swaps only now that validation has passed.
+    let mut playlists = load_playlists(&state.cache_dir);
+    let slot = playlists
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    *slot = pl.clone();
+    save_playlists(&state.cache_dir, &playlists);
+    cache_catalog(
+        &state,
+        &pl.id.clone(),
+        IptvCatalog {
+            channels,
+            movies: Vec::new(),
+            series: Vec::new(),
+        },
+    );
+    Ok(pl.to_public())
+}
+
+/// Edit an Xtream Codes playlist: same validation as add
+/// (`get_account_info`, then the enabled catalogs) on a trial copy,
+/// and only a successful validation replaces the stored playlist — a
+/// failure leaves the stored entry and its cached catalog untouched.
+/// A blank form password keeps the stored password (it is never sent
+/// to the frontend, so the edit form cannot prefill it); a filled one
+/// replaces it. Expiry / status / counts / updated time refresh from
+/// the panel; the channel browser reads the refreshed catalog.
+#[tauri::command]
+pub async fn iptv_update_xtream(
+    state: State<'_, crate::AppState>,
+    id: String,
+    form: XtreamForm,
+) -> Result<IptvPlaylistView, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    let existing = playlists
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    let mut pl = apply_xtream_edit(existing, &form)?;
+    let now = now_secs();
+    validate_xtream_account(&state.api.client, &mut pl, now).await?;
+    let catalog = fetch_xtream_catalog(&state.api.client, &pl).await?;
+    pl.count = catalog.channels.len();
+    pl.movie_count = catalog.movies.len();
+    pl.series_count = catalog.series.len();
+    pl.updated_at = now;
+    // Reload before saving (validation awaited), then swap the
+    // catalog cache — a failed edit reaches neither.
+    let mut playlists = load_playlists(&state.cache_dir);
+    let slot = playlists
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    *slot = pl.clone();
+    save_playlists(&state.cache_dir, &playlists);
+    cache_catalog(&state, &pl.id.clone(), catalog);
     Ok(pl.to_public())
 }
 
@@ -2735,6 +2961,145 @@ mod tests {
         assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
         assert!(load_playlists(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn xtream_playlist() -> IptvPlaylist {
+        let mut pl = free_iptv_playlist(1_764_600_000);
+        pl.id = "pl-xt".to_string();
+        pl.kind = "xtream".to_string();
+        pl.title = "My Xtream".to_string();
+        pl.url = "http://panel.example.com:8080".to_string();
+        pl.username = "user1".to_string();
+        pl.password = "stored-secret".to_string();
+        pl.update_interval = "weekly".to_string();
+        pl.enable_movies = true;
+        pl.enable_series = true;
+        pl.stream_type = "ts".to_string();
+        pl.count = 214;
+        pl.movie_count = 12;
+        pl.series_count = 3;
+        pl.updated_at = 1_764_600_000;
+        pl
+    }
+
+    fn xtream_form(password: &str) -> XtreamForm {
+        XtreamForm {
+            title: "Renamed Xtream".to_string(),
+            username: "user2".to_string(),
+            password: password.to_string(),
+            server: "panel2.example.com:9000/".to_string(),
+            use_default_ua: false,
+            enabled: false,
+            update_interval: "monthly".to_string(),
+            enable_channels: true,
+            enable_movies: false,
+            enable_series: true,
+            stream_type: "m3u8".to_string(),
+            archive_duration: "7".to_string(),
+            load_epg: false,
+            use_all_guides: false,
+        }
+    }
+
+    #[test]
+    fn xtream_edit_blank_password_keeps_stored_filled_replaces() {
+        let existing = xtream_playlist();
+        // Blank password (the edit form always starts blank — the
+        // stored password never reaches the frontend): kept, while
+        // every other form field is applied.
+        let kept = apply_xtream_edit(&existing, &xtream_form("")).expect("blank keeps");
+        assert_eq!(kept.password, "stored-secret");
+        assert_eq!(kept.title, "Renamed Xtream");
+        assert_eq!(kept.username, "user2");
+        assert_eq!(kept.url, "http://panel2.example.com:9000");
+        assert!(!kept.use_default_ua);
+        assert!(!kept.enabled);
+        assert_eq!(kept.update_interval, "monthly");
+        assert!(kept.enable_channels);
+        assert!(!kept.enable_movies);
+        assert!(kept.enable_series);
+        assert_eq!(kept.stream_type, "m3u8");
+        assert_eq!(kept.archive_duration, "7");
+        assert!(!kept.load_epg);
+        assert!(!kept.use_all_guides);
+        // Identity and unshown state carry over.
+        assert_eq!(kept.id, existing.id);
+        assert_eq!(kept.kind, "xtream");
+        assert_eq!(kept.created_at, existing.created_at);
+        assert_eq!(kept.count, existing.count);
+        // Whitespace-only is blank too (the add path trims).
+        let kept_ws = apply_xtream_edit(&existing, &xtream_form("   ")).expect("ws keeps");
+        assert_eq!(kept_ws.password, "stored-secret");
+        // A filled password replaces the stored one.
+        let replaced =
+            apply_xtream_edit(&existing, &xtream_form("new-secret")).expect("filled replaces");
+        assert_eq!(replaced.password, "new-secret");
+        // Neither password ever appears in the frontend-bound view —
+        // no password field at all, and no value leak.
+        for pl in [&existing, &kept, &replaced] {
+            let view_json = serde_json::to_string(&pl.to_public()).expect("view serializes");
+            assert!(
+                !view_json.contains("stored-secret") && !view_json.contains("new-secret"),
+                "password must not leak into the view"
+            );
+            assert!(
+                !view_json.contains("\"password\""),
+                "view must have no password field"
+            );
+        }
+        // Validation still applies on edit: empty name / username /
+        // server are refused, and editing the wrong kind is refused.
+        let mut form = xtream_form("");
+        form.title = "  ".to_string();
+        assert!(apply_xtream_edit(&existing, &form).is_err());
+        let mut form = xtream_form("");
+        form.username = String::new();
+        assert!(apply_xtream_edit(&existing, &form).is_err());
+        let mut form = xtream_form("");
+        form.server = String::new();
+        assert!(apply_xtream_edit(&existing, &form).is_err());
+        assert!(apply_xtream_edit(&user_playlist(), &xtream_form("")).is_err());
+    }
+
+    #[test]
+    fn m3u_edit_applies_form_and_preserves_the_rest() {
+        // Free IPTV renamed only: still the Free IPTV playlist
+        // (matched by URL), weekly interval and identity preserved.
+        let seeded = free_iptv_playlist(1_764_600_000);
+        let renamed = apply_m3u_edit(&seeded, "Sports (mine)", FREE_IPTV_URL, None, true)
+            .expect("rename edits");
+        assert_eq!(renamed.title, "Sports (mine)");
+        assert_eq!(renamed.id, seeded.id);
+        assert_eq!(renamed.created_at, seeded.created_at);
+        assert_eq!(renamed.update_interval, "weekly");
+        assert!(renamed.enabled);
+        assert!(is_free_iptv_playlist(&renamed));
+        // URL edited away: no longer Free IPTV, so Restore may
+        // reappear (acceptable, by design) — and a custom User-Agent
+        // turns the default-UA flag off, clearing it turns it back on.
+        let moved = apply_m3u_edit(
+            &seeded,
+            "Other sports",
+            "https://example.invalid/other.m3u",
+            Some("MyPlayer/1.0"),
+            true,
+        )
+        .expect("url edits");
+        assert_eq!(moved.url, "https://example.invalid/other.m3u");
+        assert_eq!(moved.user_agent, "MyPlayer/1.0");
+        assert!(!moved.use_default_ua);
+        assert!(!is_free_iptv_playlist(&moved));
+        let cleared = apply_m3u_edit(&moved, "Other sports", &moved.url.clone(), Some(""), false)
+            .expect("ua clears");
+        assert!(cleared.user_agent.is_empty());
+        assert!(cleared.use_default_ua);
+        // "Turn on playlist" off in the edit form turns it off.
+        assert!(!cleared.enabled);
+        // Same validation as add; wrong kind refused.
+        assert!(apply_m3u_edit(&seeded, "", FREE_IPTV_URL, None, true).is_err());
+        assert!(apply_m3u_edit(&seeded, "Name", "", None, true).is_err());
+        assert!(apply_m3u_edit(&seeded, "Name", "ftp://x/y.m3u", None, true).is_err());
+        assert!(apply_m3u_edit(&xtream_playlist(), "Name", FREE_IPTV_URL, None, true).is_err());
     }
 
     #[test]

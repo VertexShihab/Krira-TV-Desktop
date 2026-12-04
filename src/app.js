@@ -81,7 +81,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.0');
+      return Promise.resolve('0.4.1');
     case 'resolve_stream':
     case 'resolve_channel': {
       const u = new URLSearchParams(location.search).get('mockStream');
@@ -121,7 +121,7 @@ function mockInvoke(cmd, args) {
     case 'iptv_add_m3u_text':
       return Promise.resolve({
         id: 'mock-pl', kind: 'm3u', title: (args && args.title) || 'Sample IPTV',
-        url: (args && args.url) || '', username: '', enabled: true, use_default_ua: true,
+        url: (args && args.url) || '', username: '', enabled: !args || args.enabled !== false, use_default_ua: true,
         user_agent: '', update_interval: 'daily', enable_channels: true, enable_movies: false,
         enable_series: false, stream_type: 'm3u8', archive_duration: 'auto', load_epg: true,
         use_all_guides: true, count: 3, movie_count: 0, series_count: 0, updated_at: now,
@@ -138,6 +138,31 @@ function mockInvoke(cmd, args) {
         series_count: 1, updated_at: now, created_at: now, expires_at: now + 86400 * 30,
         status: 'active', epg_urls: [], server_timezone: null, allowed_formats: ['m3u8', 'ts'],
       });
+    case 'iptv_update_m3u':
+      return Promise.resolve({
+        id: (args && args.id) || 'mock-pl', kind: 'm3u', title: (args && args.title) || 'Sample IPTV',
+        url: (args && args.url) || '', username: '', enabled: !args || args.enabled !== false, use_default_ua: !(args && args.userAgent),
+        user_agent: (args && args.userAgent) || '', update_interval: 'daily', enable_channels: true,
+        enable_movies: false, enable_series: false, stream_type: 'm3u8', archive_duration: 'auto',
+        load_epg: true, use_all_guides: true, count: 3, movie_count: 0, series_count: 0,
+        updated_at: now, created_at: now, expires_at: null, status: null, epg_urls: [],
+        server_timezone: null, allowed_formats: ['m3u8'],
+      });
+    case 'iptv_update_xtream': {
+      const f = (args && args.form) || {};
+      return Promise.resolve({
+        id: (args && args.id) || 'mock-xt', kind: 'xtream', title: f.title || 'Xtream',
+        url: f.server || '', username: f.username || '',
+        enabled: f.enabled !== false, use_default_ua: f.use_default_ua !== false, user_agent: '',
+        update_interval: f.update_interval || 'daily',
+        enable_channels: f.enable_channels !== false, enable_movies: f.enable_movies !== false,
+        enable_series: f.enable_series !== false, stream_type: f.stream_type || 'ts',
+        archive_duration: f.archive_duration || 'auto', load_epg: f.load_epg !== false,
+        use_all_guides: f.use_all_guides !== false, count: 2, movie_count: 1,
+        series_count: 1, updated_at: now, created_at: now, expires_at: now + 86400 * 30,
+        status: 'active', epg_urls: [], server_timezone: null, allowed_formats: ['m3u8', 'ts'],
+      });
+    }
     case 'iptv_restore_free_iptv':
       return Promise.resolve({
         id: 'mock-free', kind: 'm3u', title: 'Free IPTV',
@@ -254,6 +279,7 @@ const els = {
   m3uUrl: $('m3uUrl'),
   m3uFile: $('m3uFile'),
   m3uUa: $('m3uUa'),
+  m3uEnabled: $('m3uEnabled'),
   m3uError: $('m3uError'),
   xtName: $('xtName'),
   xtUser: $('xtUser'),
@@ -311,7 +337,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.0',
+  version: '0.4.1',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // IPTV (v0.3.3): saved playlists, the open browser playlist, the
@@ -326,6 +352,7 @@ const state = {
     openSeries: null, // series id with its episodes expanded
     episodes: {}, // series id -> [episodes]
     epg: {}, // channel id -> [programmes]
+    editing: null, // playlist id open in an edit form, null when adding
   },
   qualityPref: localStorage.getItem('vertex.quality') || 'auto',
   forceLow: localStorage.getItem('vertex.forceLow') === '1',
@@ -345,8 +372,8 @@ function toast(msg) {
    Persisted as vertex.theme in localStorage. */
 const THEME_KEY = 'vertex.theme';
 const THEME_SVG = {
-  sun: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
-  moon: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>',
+  sun: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>',
 };
 function currentTheme() { return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'; }
 function syncThemeBtn() {
@@ -433,10 +460,10 @@ function clearPageSearch(input, clearBtn) {
    on pointerdown, so clicks keep working; interactive children are
    excluded. Double-click on the bar toggles maximise/restore. */
 const TB_WIN_SVG = {
-  min: '<svg viewBox="0 0 12 12" width="12" height="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 6h8"/></svg>',
-  max: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>',
-  restore: '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="4.5" width="6" height="6" rx="1"/><path d="M4 4.5v-3h6v6h-2.5"/></svg>',
-  close: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19"/></svg>',
+  min: '<svg viewBox="0 0 12 12" width="10" height="10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 6h8"/></svg>',
+  max: '<svg viewBox="0 0 12 12" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>',
+  restore: '<svg viewBox="0 0 12 12" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="4.5" width="6" height="6" rx="1"/><path d="M4 4.5v-3h6v6h-2.5"/></svg>',
+  close: '<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19"/></svg>',
 };
 function tbWindow() {
   try { return window.__TAURI__?.window?.getCurrentWindow?.() || null; } catch { return null; }
@@ -583,6 +610,10 @@ function starSvg(fav) {
     : `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
 }
 
+// Play triangle for card hints — drawn SVG, never the U+25B6 glyph
+// (it can present as an emoji; no-emoji rule).
+const PLAY_SVG = '<svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true" style="vertical-align:-1px"><path d="M8 5.14v13.72c0 .8.87 1.3 1.56.88l10.5-6.86a1.04 1.04 0 0 0 0-1.76L9.56 4.26A1.04 1.04 0 0 0 8 5.14z"/></svg>';
+
 function teamLogo(team, cls) {
   const name = (team && team.name) || '?';
   const letter = esc(name.trim().charAt(0).toUpperCase() || '?');
@@ -636,7 +667,7 @@ function switchTab(tab) {
 
 /* --- view history: back / forward (v0.3.2) --------------------------------
    The top bar's back / forward buttons walk the app's view history:
-   home ↔ channels / highlights / scores / settings, and the player.
+   home / channels / highlights / scores / settings, and the player.
    Entries are {kind:'view', tab} or {kind:'player', play} where play is
    the exact playStreams() argument set, so Forward re-opens the same
    stream. The player is an overlay, not a tab: opening it pushes an
@@ -658,7 +689,7 @@ function syncNavButtons() {
 
 function openPlayerEntry(play) {
   window.VertexPlayer.setQualityPref(state.qualityPref, state.forceLow);
-  window.VertexPlayer.open({ title: play.title, sub: play.sub, isLive: play.isLive, streams: play.streams, streamIndex: play.index || 0 });
+  window.VertexPlayer.open({ title: play.title, sub: play.sub, isLive: play.isLive, streams: play.streams, streamIndex: play.index || 0, reconnect: !!play.reconnect });
 }
 
 // Drop the (single) player entry wherever it sits — opening a new
@@ -1289,8 +1320,8 @@ function openChannelStreams(ch) {
 // inside the player settings, and its failover walks the same list.
 // Opening the player is a history step (v0.3.2): the play arguments
 // are stored on the stack so Forward re-opens this same stream.
-function playStreams(title, sub, isLive, streams, index) {
-  pushNav({ kind: 'player', play: { title, sub, isLive, streams, index: index || 0 } });
+function playStreams(title, sub, isLive, streams, index, opts) {
+  pushNav({ kind: 'player', play: { title, sub, isLive, streams, index: index || 0, reconnect: !!(opts && opts.reconnect) } });
 }
 
 // --- channels -----------------------------------------------------------------
@@ -1367,7 +1398,7 @@ function renderChannels() {
       <span class="star ${fav ? 'fav' : ''}" data-star="${esc(key)}" title="Favourite">${starSvg(fav)}</span>
       <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
       <span class="meta">${ch.category ? `<span class="badge">${esc(ch.category)}</span>` : ''}<span>${esc(streamsLabel(streams))}</span></span>
-      <span class="foot"><span class="play-hint">▶ Play</span></span>`;
+      <span class="foot"><span class="play-hint">${PLAY_SVG} Play</span></span>`;
     card.querySelector('[data-star]').addEventListener('click', (e) => {
       e.stopPropagation();
       if (state.favourites.has(key)) state.favourites.delete(key);
@@ -1632,27 +1663,19 @@ function renderIptvList() {
         <span class="iptv-row-sub">${esc(pl.url || 'File import')}</span>
         <span class="iptv-row-sub">${esc(iptvExpiryLine(pl))}${pl.count ? ` · ${pl.count} channel${pl.count === 1 ? '' : 's'}` : ''}${pl.movie_count ? ` · ${pl.movie_count} movies` : ''}${pl.series_count ? ` · ${pl.series_count} series` : ''}</span>
       </span>
-      <label class="iptv-row-meta" title="Turn on playlist"><input type="checkbox" class="set-check" data-iptv-toggle="${esc(pl.id)}" ${pl.enabled ? 'checked' : ''}> On</label>
+      <button class="btn iptv-row-btn iptv-edit-btn" type="button" data-iptv-edit="${esc(pl.id)}"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>Edit</button>
       <button class="btn iptv-row-btn" type="button" data-iptv-refresh="${esc(pl.id)}">Refresh</button>
       <button class="btn iptv-row-btn" type="button" data-iptv-delete="${esc(pl.id)}">Delete</button>`;
     row.addEventListener('click', (e) => {
-      if (e.target.closest('[data-iptv-toggle], [data-iptv-refresh], [data-iptv-delete], label')) return;
+      if (e.target.closest('[data-iptv-edit], [data-iptv-refresh], [data-iptv-delete]')) return;
       openIptvBrowse(pl.id);
     });
     row.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.target.closest('button, input, label')) openIptvBrowse(pl.id);
     });
-    row.querySelector('[data-iptv-toggle]').addEventListener('change', async (e) => {
+    row.querySelector('[data-iptv-edit]').addEventListener('click', (e) => {
       e.stopPropagation();
-      try {
-        await invoke('iptv_set_playlist_enabled', { id: pl.id, enabled: e.target.checked });
-        pl.enabled = e.target.checked;
-        renderIptvList();
-        toast(e.target.checked ? 'Playlist turned on.' : 'Playlist turned off.');
-      } catch (err) {
-        e.target.checked = !e.target.checked;
-        toast('Could not change playlist: ' + (err && err.message ? err.message : err));
-      }
+      openIptvEdit(pl);
     });
     row.querySelector('[data-iptv-refresh]').addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1737,7 +1760,7 @@ function iptvChannelCard(ch, kind, playlistTitle) {
     : `<span class="logo logo-fallback">${letter}</span>`;
   card.innerHTML = `
     <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
-    <span class="meta">${ch.group ? `<span class="badge">${esc(ch.group)}</span>` : ''}<span>▶ Play</span></span>
+    <span class="meta">${ch.group ? `<span class="badge">${esc(ch.group)}</span>` : ''}<span>${PLAY_SVG} Play</span></span>
     <span class="iptv-epg" id="epg-${esc(ch.id)}"></span>`;
   card.addEventListener('click', () => playIptvItem(ch, kind, playlistTitle));
   return card;
@@ -1746,8 +1769,13 @@ function iptvChannelCard(ch, kind, playlistTitle) {
 function playIptvItem(item, kind, playlistTitle) {
   const isLive = kind === 'live';
   const sub = playlistTitle + (item.group ? ' · ' + item.group : '');
+  // Custom IPTV is single-stream: no failover target exists, so the
+  // player gets `reconnect` — a dropped stream re-resolves in place
+  // with backoff (fresh proxy session) instead of dropping to the
+  // error page until the user backs out and reopens it by hand.
   playStreams(item.name || 'Channel', sub, isLive,
-    [{ label: item.name || 'Stream', resolve: () => invoke('iptv_resolve_channel', { playlistId: state.iptv.browse.playlist.id, itemId: item.id, kind }) }], 0);
+    [{ label: item.name || 'Stream', resolve: () => invoke('iptv_resolve_channel', { playlistId: state.iptv.browse.playlist.id, itemId: item.id, kind }) }], 0,
+    { reconnect: true });
 }
 
 // Fetch now/next EPG for the channels of one expanded group (Xtream
@@ -1919,7 +1947,7 @@ function renderIptvBrowse() {
               const b = document.createElement('button');
               b.type = 'button';
               b.className = 'iptv-ep-row';
-              b.innerHTML = `<span class="iptv-cat-name">S${ep.season} E${ep.episode} — ${esc(ep.title)}</span><span class="iptv-cat-chev">▶</span>`;
+              b.innerHTML = `<span class="iptv-cat-name">S${ep.season} E${ep.episode} — ${esc(ep.title)}</span><span class="iptv-cat-chev"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-3px"><path d="m9 6 6 6-6 6"/></svg></span>`;
               b.addEventListener('click', () => playIptvItem({ id: ep.id, name: `${s.name} — ${ep.title}`, group: `Season ${ep.season}` }, 'series', pl.title));
               wrap.appendChild(b);
             });
@@ -2008,23 +2036,115 @@ els.forceLow.addEventListener('change', () => {
 
 // --- IPTV wiring (v0.3.3) -----------------------------------------------------
 // The two "add" buttons open the matching form; the empty-state
-// buttons do the same. Forms validate in Rust (M3U fetch + parse,
-// Xtream get_account_info) and report the error inline — nothing is
-// stored until the server answers. The password value is passed
+// buttons do the same. Each playlist row's Edit button opens the SAME
+// form prefilled (openIptvEdit) with editing wording — state.iptv
+// .editing holds the playlist id, null when adding. Forms validate in
+// Rust (M3U fetch + parse, Xtream get_account_info) and report the
+// error inline — nothing is stored until the server answers, so a
+// failed edit leaves the stored playlist untouched, and Cancel never
+// invokes anything. The Xtream password is never sent to this
+// frontend: the edit form starts it blank, blank keeps the stored
+// password, a typed one replaces it. The typed value is passed
 // straight to the invoke; it is never kept in state or localStorage.
 
+function iptvSetSelect(el, value, fallback) {
+  el.value = [...el.options].some((o) => o.value === value) ? value : fallback;
+}
+
+// Reset both forms to their "New" state: blank fields, default
+// options, add wording. Runs before an add form opens (so a cancelled
+// edit never leaks its prefill into a new playlist) and after a save.
+function iptvResetForms() {
+  state.iptv.editing = null;
+  els.m3uName.value = '';
+  els.m3uUrl.value = '';
+  els.m3uUa.value = '';
+  els.m3uEnabled.checked = true;
+  els.m3uFile.value = '';
+  $('m3uFileRow').classList.remove('hidden');
+  $('m3uFormTitle').textContent = 'New M3U playlist';
+  $('btnM3uSave').textContent = 'Add playlist';
+  $('btnM3uCancel').textContent = 'Back';
+  els.xtName.value = '';
+  els.xtUser.value = '';
+  els.xtPass.value = '';
+  els.xtPass.placeholder = '';
+  $('xtPassDesc').textContent = 'Stored on this computer only, never shown or logged.';
+  els.xtServer.value = '';
+  els.xtDefaultUa.checked = true;
+  els.xtEnabled.checked = true;
+  els.xtInterval.value = 'daily';
+  els.xtEnableChannels.checked = true;
+  els.xtEnableMovies.checked = true;
+  els.xtEnableSeries.checked = true;
+  els.xtStreamType.value = 'ts';
+  els.xtArchive.value = 'auto';
+  els.xtLoadEpg.checked = true;
+  els.xtAllGuides.checked = true;
+  $('xtFormTitle').textContent = 'New Xtream Codes playlist';
+  $('btnXtreamSave').textContent = 'Check account & add playlist';
+  $('btnXtreamCancel').textContent = 'Back';
+}
+
 function iptvShowForm(which) {
+  iptvResetForms();
   els.m3uError.classList.add('hidden');
   els.xtError.classList.add('hidden');
   showIptvSub(which);
+}
+
+// Edit: the same form as New, prefilled from the playlist's public
+// view (which never carries a password). Free IPTV edits like any
+// other M3U playlist; if its URL is edited away from the seeded one,
+// the Restore Free IPTV row may reappear — by design.
+function openIptvEdit(pl) {
+  iptvResetForms();
+  state.iptv.editing = pl.id;
+  els.m3uError.classList.add('hidden');
+  els.xtError.classList.add('hidden');
+  if (pl.kind === 'xtream') {
+    els.xtName.value = pl.title || '';
+    els.xtUser.value = pl.username || '';
+    // Always blank: blank keeps the stored password on save.
+    els.xtPass.value = '';
+    els.xtPass.placeholder = 'Leave blank to keep current password';
+    $('xtPassDesc').textContent = 'Leave blank to keep the current password. Stored on this computer only, never shown or logged.';
+    els.xtServer.value = pl.url || '';
+    els.xtDefaultUa.checked = pl.use_default_ua !== false;
+    els.xtEnabled.checked = pl.enabled !== false;
+    iptvSetSelect(els.xtInterval, pl.update_interval, 'daily');
+    els.xtEnableChannels.checked = pl.enable_channels !== false;
+    els.xtEnableMovies.checked = pl.enable_movies !== false;
+    els.xtEnableSeries.checked = pl.enable_series !== false;
+    iptvSetSelect(els.xtStreamType, pl.stream_type, 'ts');
+    iptvSetSelect(els.xtArchive, pl.archive_duration, 'auto');
+    els.xtLoadEpg.checked = pl.load_epg !== false;
+    els.xtAllGuides.checked = pl.use_all_guides !== false;
+    $('xtFormTitle').textContent = 'Edit Xtream Codes playlist';
+    $('btnXtreamSave').textContent = 'Save changes';
+    $('btnXtreamCancel').textContent = 'Cancel';
+    showIptvSub('xtream');
+  } else {
+    els.m3uName.value = pl.title || '';
+    els.m3uUrl.value = pl.url || '';
+    els.m3uUa.value = pl.user_agent || '';
+    els.m3uEnabled.checked = pl.enabled !== false;
+    // Editing re-fetches the URL; the file picker is add-only.
+    $('m3uFileRow').classList.add('hidden');
+    $('m3uFormTitle').textContent = 'Edit M3U playlist';
+    $('btnM3uSave').textContent = 'Save changes';
+    $('btnM3uCancel').textContent = 'Cancel';
+    showIptvSub('m3u');
+  }
 }
 
 $('btnIptvAddM3u').addEventListener('click', () => iptvShowForm('m3u'));
 $('btnIptvEmptyM3u').addEventListener('click', () => iptvShowForm('m3u'));
 $('btnIptvAddXtream').addEventListener('click', () => iptvShowForm('xtream'));
 $('btnIptvEmptyXtream').addEventListener('click', () => iptvShowForm('xtream'));
-$('btnM3uCancel').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
-$('btnXtreamCancel').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
+// Cancel/Back: no invoke, nothing stored — the playlist is untouched.
+$('btnM3uCancel').addEventListener('click', () => { iptvResetForms(); showIptvSub('list'); loadIptvPlaylists(); });
+$('btnXtreamCancel').addEventListener('click', () => { iptvResetForms(); showIptvSub('list'); loadIptvPlaylists(); });
 $('btnIptvBack').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
 $('btnIptvRestore').addEventListener('click', async () => {
   const btn = $('btnIptvRestore');
@@ -2059,39 +2179,42 @@ els.iptvSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('clic
 
 $('btnM3uSave').addEventListener('click', async () => {
   const btn = $('btnM3uSave');
+  const editingId = state.iptv.editing;
   const name = els.m3uName.value.trim();
   const url = els.m3uUrl.value.trim();
   const ua = els.m3uUa.value.trim();
   els.m3uError.classList.add('hidden');
   btn.disabled = true;
-  btn.textContent = 'Adding…';
+  btn.textContent = editingId ? 'Saving…' : 'Adding…';
   try {
-    let added;
-    const file = els.m3uFile.files && els.m3uFile.files[0];
-    if (file) {
+    let saved;
+    const file = !editingId && els.m3uFile.files && els.m3uFile.files[0];
+    if (editingId) {
+      saved = await invoke('iptv_update_m3u', { id: editingId, title: name, url, userAgent: ua || null, enabled: els.m3uEnabled.checked });
+    } else if (file) {
       const text = await file.text();
-      added = await invoke('iptv_add_m3u_text', { title: name, text, userAgent: ua || null });
+      saved = await invoke('iptv_add_m3u_text', { title: name, text, userAgent: ua || null, enabled: els.m3uEnabled.checked });
     } else {
-      added = await invoke('iptv_add_m3u', { title: name, url, userAgent: ua || null });
+      saved = await invoke('iptv_add_m3u', { title: name, url, userAgent: ua || null, enabled: els.m3uEnabled.checked });
     }
-    toast(`Playlist added — ${added.count} channels.`);
-    els.m3uName.value = '';
-    els.m3uUrl.value = '';
-    els.m3uUa.value = '';
-    els.m3uFile.value = '';
+    toast(editingId ? `Playlist updated — ${saved.count} channels.` : `Playlist added — ${saved.count} channels.`);
+    iptvResetForms();
     showIptvSub('list');
     await loadIptvPlaylists();
   } catch (e) {
+    // Validation failed in Rust: the stored playlist is untouched and
+    // the form (with its prefill) stays open for correction.
     els.m3uError.textContent = e && e.message ? e.message : String(e);
     els.m3uError.classList.remove('hidden');
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Add playlist';
+    btn.textContent = state.iptv.editing ? 'Save changes' : 'Add playlist';
   }
 });
 
 $('btnXtreamSave').addEventListener('click', async () => {
   const btn = $('btnXtreamSave');
+  const editingId = state.iptv.editing;
   els.xtError.classList.add('hidden');
   btn.disabled = true;
   btn.textContent = 'Checking account…';
@@ -2099,6 +2222,8 @@ $('btnXtreamSave').addEventListener('click', async () => {
     const form = {
       title: els.xtName.value.trim(),
       username: els.xtUser.value.trim(),
+      // Editing: blank keeps the stored password (Rust-side), a typed
+      // password replaces it. Adding: required, checked in Rust.
       password: els.xtPass.value,
       server: els.xtServer.value.trim(),
       use_default_ua: els.xtDefaultUa.checked,
@@ -2112,21 +2237,22 @@ $('btnXtreamSave').addEventListener('click', async () => {
       load_epg: els.xtLoadEpg.checked,
       use_all_guides: els.xtAllGuides.checked,
     };
-    const added = await invoke('iptv_add_xtream', { form });
-    const exp = added.expires_at ? ' · expires ' + fmtDateTime(added.expires_at) : ' · no expiry reported';
-    toast(`Playlist added — ${added.count} channels${exp}.`);
-    els.xtName.value = '';
-    els.xtUser.value = '';
-    els.xtPass.value = '';
-    els.xtServer.value = '';
+    const saved = editingId
+      ? await invoke('iptv_update_xtream', { id: editingId, form })
+      : await invoke('iptv_add_xtream', { form });
+    const exp = saved.expires_at ? ' · expires ' + fmtDateTime(saved.expires_at) : ' · no expiry reported';
+    toast(editingId ? `Playlist updated — ${saved.count} channels${exp}.` : `Playlist added — ${saved.count} channels${exp}.`);
+    iptvResetForms();
     showIptvSub('list');
     await loadIptvPlaylists();
   } catch (e) {
+    // Validation failed in Rust: the stored playlist is untouched and
+    // the form (with its prefill) stays open for correction.
     els.xtError.textContent = e && e.message ? e.message : String(e);
     els.xtError.classList.remove('hidden');
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Check account & add playlist';
+    btn.textContent = state.iptv.editing ? 'Save changes' : 'Check account & add playlist';
   }
 });
 

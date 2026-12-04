@@ -87,6 +87,12 @@ pub struct ProxyState {
     pub sessions: Mutex<HashMap<String, Session>>,
     pub resources: Mutex<HashMap<String, Resource>>,
     pub order: Mutex<VecDeque<String>>,
+    /// Resource tokens in least-recently-used order (front = oldest).
+    /// Registration, dedupe hits and proxy fetches move a token to
+    /// the back, so eviction never takes a token the player is
+    /// actively reloading (e.g. the variant playlist URL hls.js
+    /// holds for the whole session).
+    pub resource_order: Mutex<VecDeque<String>>,
 }
 
 impl ProxyState {
@@ -95,12 +101,20 @@ impl ProxyState {
             // Upstream hosts gate on the User-Agent (a bare reqwest UA
             // gets a 403 from several stream hosts); the proxy sends
             // the same browser UA as the feed/resolve client.
-            // The client timeout (30 s) is only the backstop: every
-            // proxy fetch sets its own per-request timeout —
-            // `SEGMENT_TIMEOUT_SECS` for media, `MANIFEST_TIMEOUT_SECS`
-            // for playlists / manifests (see `handle_head`).
+            // NO total client timeout: reqwest's total deadline covers
+            // the whole body, and a live MPEG-TS upstream is an
+            // infinite body — the old 30 s client timeout (and the
+            // 20 s per-request one) cut every custom-IPTV .ts stream
+            // ~20 s in, measured on a local fixture (error at
+            // 20.02 s). Instead: a connect timeout plus a read-idle
+            // timeout (resets after every successful read, so a
+            // flowing live stream never trips it, a stalled one does).
+            // Finite bodies keep per-request total timeouts —
+            // `SEGMENT_TIMEOUT_SECS` / `MANIFEST_TIMEOUT_SECS` (see
+            // `upstream_total_timeout`).
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
+                .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .read_timeout(std::time::Duration::from_secs(READ_IDLE_TIMEOUT_SECS))
                 .user_agent(crate::feeds::CHROME_UA)
                 .build()
                 .expect("reqwest client builds"),
@@ -108,6 +122,7 @@ impl ProxyState {
             sessions: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
             order: Mutex::new(VecDeque::new()),
+            resource_order: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -141,49 +156,112 @@ pub fn register_session(
     drm: Option<DrmInfo>,
 ) -> (String, String) {
     let token = random_token();
-    let mut sessions = state.sessions.lock().unwrap();
-    let mut order = state.order.lock().unwrap();
-    sessions.insert(
-        token.clone(),
-        Session {
-            upstream,
-            headers,
-            kind,
-            drm,
-        },
-    );
-    order.push_back(token.clone());
-    while order.len() > MAX_SESSIONS {
-        if let Some(old) = order.pop_front() {
-            sessions.remove(&old);
-            let mut resources = state.resources.lock().unwrap();
-            resources.retain(|_, r| r.master != old);
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.insert(
+            token.clone(),
+            Session {
+                upstream,
+                headers,
+                kind,
+                drm,
+            },
+        );
+    }
+    // Locks are taken one at a time (never nested across maps): the
+    // old code held `order` while locking `resources` here and held
+    // `resources` while locking `order` in register_resource — a
+    // lock-order inversion waiting for two concurrent rewrites.
+    let mut evicted: Vec<String> = Vec::new();
+    {
+        let mut order = state.order.lock().unwrap();
+        order.push_back(token.clone());
+        while order.len() > MAX_SESSIONS {
+            if let Some(old) = order.pop_front() {
+                evicted.push(old);
+            }
+        }
+    }
+    if !evicted.is_empty() {
+        {
+            let mut sessions = state.sessions.lock().unwrap();
+            for old in &evicted {
+                sessions.remove(old);
+            }
+        }
+        let mut resources = state.resources.lock().unwrap();
+        let mut resource_order = state.resource_order.lock().unwrap();
+        let before = resources.len();
+        resources.retain(|_, r| !evicted.contains(&r.master));
+        if resources.len() != before {
+            resource_order.retain(|t| resources.contains_key(t));
         }
     }
     (format!("{}/hls?token={token}", proxy_base(state)), token)
 }
 
+/// Move a resource token to the back of the LRU order (most recently
+/// used). Caller must hold `resource_order`.
+fn touch_resource_order(order: &mut VecDeque<String>, token: &str) {
+    order.retain(|t| t != token);
+    order.push_back(token.to_string());
+}
+
 /// Register one sub-resource URL (concrete or DASH template) under a
 /// master token. Returns the sub-token.
+///
+/// Two fixes over the original (custom-IPTV mid-stream 404s):
+/// - Dedupe: re-registering the same (master, upstream) — every
+///   playlist reload rewrites the same variant/segment lines —
+///   returns the existing token instead of minting a new one, so a
+///   long session no longer burns through the resource cap.
+/// - Eviction is LRU one-by-one and prefers other sessions' oldest
+///   resources; the old code evicted the OLDEST session's resources
+///   wholesale, which for a single IPTV session meant wiping its
+///   own just-issued tokens at the cap (measured: 410 of 600
+///   same-URL variant tokens dead, total collapsing below the cap),
+///   so segment fetches started 404ing mid-stream.
 pub fn register_resource(
     state: &ProxyState,
     master: &str,
     upstream: String,
     headers: HashMap<String, String>,
 ) -> String {
-    let token = random_token();
     let mut resources = state.resources.lock().unwrap();
-    if resources.len() >= MAX_RESOURCES {
-        // Evict the oldest session's resources to make room.
-        let oldest = state
-            .order
-            .lock()
-            .map(|o| o.front().cloned())
-            .unwrap_or(None);
-        if let Some(old) = oldest {
-            resources.retain(|_, r| r.master != old);
+    let mut resource_order = state.resource_order.lock().unwrap();
+    // Dedupe hit: same master + upstream already registered.
+    if let Some((existing, _)) = resources
+        .iter()
+        .find(|(_, r)| r.master == master && r.upstream == upstream)
+    {
+        let existing = existing.clone();
+        touch_resource_order(&mut resource_order, &existing);
+        return existing;
+    }
+    while resources.len() >= MAX_RESOURCES {
+        // Victim: least-recently-used resource of a session other
+        // than the one registering; only when every resource belongs
+        // to the registering session does its own oldest go. A token
+        // issued or fetched recently sits at the back and survives.
+        let victim = resource_order
+            .iter()
+            .find(|t| {
+                resources
+                    .get(*t)
+                    .map(|r| r.master != master)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .or_else(|| resource_order.front().cloned());
+        match victim {
+            Some(v) => {
+                resources.remove(&v);
+                resource_order.retain(|t| t != &v);
+            }
+            None => break, // order empty but map full: cannot happen; bail
         }
     }
+    let token = random_token();
     resources.insert(
         token.clone(),
         Resource {
@@ -192,7 +270,26 @@ pub fn register_resource(
             master: master.to_string(),
         },
     );
+    resource_order.push_back(token.clone());
     token
+}
+
+/// Mark a session and (for sub-resources) its token as recently used:
+/// the playing session must be the last thing eviction touches, even
+/// while other sessions register resources (race prefetches, channel
+/// hops, recovery re-resolves).
+fn touch_session_and_resource(state: &ProxyState, master: &str, resource: Option<&str>) {
+    {
+        let mut order = state.order.lock().unwrap();
+        if order.iter().any(|t| t == master) {
+            order.retain(|t| t != master);
+            order.push_back(master.to_string());
+        }
+    }
+    if let Some(token) = resource {
+        let mut resource_order = state.resource_order.lock().unwrap();
+        touch_resource_order(&mut resource_order, token);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -571,6 +668,10 @@ struct UpstreamTarget {
     /// `.m3u8` / `.mpd`): manifests get the longer upstream
     /// timeout and are always buffered for rewriting.
     is_manifest: bool,
+    /// True for a master raw-MPEG-TS session (custom-IPTV `.ts`):
+    /// the upstream body is an infinite live stream, so it must NOT
+    /// get a total-body timeout (see `upstream_total_timeout`).
+    is_live_ts: bool,
 }
 
 /// Upstream timeout for media segments: matches dash.js
@@ -579,6 +680,28 @@ struct UpstreamTarget {
 const SEGMENT_TIMEOUT_SECS: u64 = 20;
 /// Upstream timeout for playlists / manifests (30 s).
 const MANIFEST_TIMEOUT_SECS: u64 = 30;
+/// TCP/TLS connect timeout for every upstream fetch.
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Read-idle timeout: no bytes for this long = stalled upstream.
+/// Resets after every successful read, so it bounds stalls without
+/// bounding total stream duration (live TS runs for hours).
+const READ_IDLE_TIMEOUT_SECS: u64 = 20;
+
+/// Total-body deadline for one upstream fetch, if any. Manifests and
+/// segments are finite bodies and keep their deadlines; a live TS
+/// master stream is infinite and gets none — connect + read-idle
+/// timeouts on the client bound it instead. (The old code applied
+/// the 20 s segment deadline to live TS too, cutting every custom
+/// IPTV .ts channel ~20 s after it started playing.)
+fn upstream_total_timeout(is_manifest: bool, is_live_ts: bool) -> Option<std::time::Duration> {
+    if is_live_ts {
+        None
+    } else if is_manifest {
+        Some(std::time::Duration::from_secs(MANIFEST_TIMEOUT_SECS))
+    } else {
+        Some(std::time::Duration::from_secs(SEGMENT_TIMEOUT_SECS))
+    }
+}
 /// Idle time after which a keep-alive proxy connection with no
 /// further request is closed (prevents leaked tasks).
 const KEEP_ALIVE_IDLE_SECS: u64 = 60;
@@ -729,6 +852,7 @@ async fn handle_head(
                 // A master session URL is the manifest itself for
                 // HLS / DASH; an MP4 highlight is media.
                 is_manifest: matches!(s.kind, StreamKind::Hls | StreamKind::Dash),
+                is_live_ts: matches!(s.kind, StreamKind::Ts),
             })
         } else {
             drop(sessions);
@@ -741,6 +865,9 @@ async fn handle_head(
                     headers: r.headers.clone(),
                     master: r.master.clone(),
                     is_manifest,
+                    // Sub-resources are finite segments/keys/variants,
+                    // never the infinite live body itself.
+                    is_live_ts: false,
                 }
             })
         }
@@ -749,6 +876,17 @@ async fn handle_head(
         respond(stream, 404, "text/plain", b"unknown token").await?;
         return Ok(true);
     };
+    // Actively fetched = recently used: eviction must not take the
+    // playing session's tokens while other sessions register theirs.
+    touch_session_and_resource(
+        &state,
+        &target.master,
+        if target.master == token {
+            None
+        } else {
+            Some(token.as_str())
+        },
+    );
     // The session's DRM material (looked up by master token, so
     // variant manifests fetched as sub-resources get it too): it
     // decides whether the served MPD advertises ClearKey.
@@ -757,16 +895,13 @@ async fn handle_head(
         sessions.get(&target.master).and_then(|s| s.drm.clone())
     };
 
-    // Per-request upstream timeout: segments fail fast at 20 s
-    // (dash.js `fragmentRequestTimeout`), manifests get 30 s.
-    let mut req = state
-        .client
-        .get(&target.upstream)
-        .timeout(std::time::Duration::from_secs(if target.is_manifest {
-            MANIFEST_TIMEOUT_SECS
-        } else {
-            SEGMENT_TIMEOUT_SECS
-        }));
+    // Per-request total timeout for finite bodies (segments 20 s,
+    // manifests 30 s); none for a live TS master stream — the
+    // client's connect + read-idle timeouts bound that instead.
+    let mut req = state.client.get(&target.upstream);
+    if let Some(total) = upstream_total_timeout(target.is_manifest, target.is_live_ts) {
+        req = req.timeout(total);
+    }
     for (k, v) in &target.headers {
         req = req.header(k.as_str(), v.as_str());
     }
@@ -1970,6 +2105,269 @@ mod tests {
             "PROBE h2: feed CDN negotiated {:?} (status {})",
             resp.version(),
             resp.status()
+        );
+    }
+    /// Live-TS timeout regression: finite bodies keep total
+    /// deadlines, the infinite live TS body gets none.
+    #[test]
+    fn live_ts_gets_no_total_body_timeout() {
+        assert_eq!(upstream_total_timeout(false, true), None);
+        assert_eq!(
+            upstream_total_timeout(false, false),
+            Some(std::time::Duration::from_secs(SEGMENT_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            upstream_total_timeout(true, false),
+            Some(std::time::Duration::from_secs(MANIFEST_TIMEOUT_SECS))
+        );
+    }
+
+    /// Playlist reloads re-register the same lines: dedupe must
+    /// return the existing token, per master session.
+    #[test]
+    fn register_resource_dedupes_same_master_and_url() {
+        let state = ProxyState::new();
+        let (_u, master) = register_session(
+            &state,
+            "http://127.0.0.1:9/master.m3u8".into(),
+            HashMap::new(),
+            StreamKind::Hls,
+            None,
+        );
+        let a = register_resource(
+            &state,
+            &master,
+            "http://127.0.0.1:9/video.m3u8".into(),
+            HashMap::new(),
+        );
+        let b = register_resource(
+            &state,
+            &master,
+            "http://127.0.0.1:9/video.m3u8".into(),
+            HashMap::new(),
+        );
+        assert_eq!(a, b, "same master + URL dedupes to one token");
+        assert_eq!(state.resources.lock().unwrap().len(), 1);
+        let (_u2, other) = register_session(
+            &state,
+            "http://127.0.0.1:9/other.m3u8".into(),
+            HashMap::new(),
+            StreamKind::Hls,
+            None,
+        );
+        let c = register_resource(
+            &state,
+            &other,
+            "http://127.0.0.1:9/video.m3u8".into(),
+            HashMap::new(),
+        );
+        assert_ne!(a, c, "a different session gets its own token");
+    }
+
+    /// Eviction at the cap must never wipe the active session's
+    /// tokens wholesale (the old behaviour 404ed segment fetches
+    /// mid-stream for single-session IPTV): the cap holds, the
+    /// just-issued token survives, and a fetched (touched) token
+    /// survives other sessions registering past the cap.
+    #[test]
+    fn resource_eviction_never_wipes_active_session() {
+        let state = ProxyState::new();
+        let (_u, master) = register_session(
+            &state,
+            "http://127.0.0.1:9/master.m3u8".into(),
+            HashMap::new(),
+            StreamKind::Hls,
+            None,
+        );
+        let variant = register_resource(
+            &state,
+            &master,
+            "http://127.0.0.1:9/video.m3u8".into(),
+            HashMap::new(),
+        );
+        // Fill past the cap with unique segment URLs, re-registering
+        // the variant line on every simulated playlist reload.
+        let mut last = String::new();
+        for i in 0..(MAX_RESOURCES + 500) {
+            last = register_resource(
+                &state,
+                &master,
+                format!("http://127.0.0.1:9/seg{i}.ts"),
+                HashMap::new(),
+            );
+            if i % 10 == 0 {
+                let again = register_resource(
+                    &state,
+                    &master,
+                    "http://127.0.0.1:9/video.m3u8".into(),
+                    HashMap::new(),
+                );
+                assert_eq!(again, variant, "variant token is stable across reloads");
+            }
+        }
+        {
+            let resources = state.resources.lock().unwrap();
+            assert_eq!(resources.len(), MAX_RESOURCES, "cap holds exactly");
+            assert!(resources.contains_key(&variant), "variant token survives");
+            assert!(resources.contains_key(&last), "just-issued token survives");
+        }
+        // Another session registering past the cap evicts stale
+        // resources, not the active session's touched variant token.
+        touch_session_and_resource(&state, &master, Some(&variant));
+        let (_u2, other) = register_session(
+            &state,
+            "http://127.0.0.1:9/other.m3u8".into(),
+            HashMap::new(),
+            StreamKind::Hls,
+            None,
+        );
+        for i in 0..100 {
+            register_resource(
+                &state,
+                &other,
+                format!("http://127.0.0.1:9/other-seg{i}.ts"),
+                HashMap::new(),
+            );
+        }
+        let resources = state.resources.lock().unwrap();
+        assert_eq!(resources.len(), MAX_RESOURCES);
+        assert!(
+            resources.contains_key(&variant),
+            "touched variant token survives other sessions' registrations"
+        );
+    }
+
+    /// Probe (ignored, ~45 s — run with `-- --ignored --nocapture`):
+    /// live TS upstream (infinite body) through the proxy. Before
+    /// the timeout fix this errored at 20.02 s; it must now still be
+    /// streaming when the probe gives up at 45 s.
+    #[tokio::test]
+    #[ignore]
+    async fn probe_live_ts_through_proxy() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let head =
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n";
+                    if sock.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // One TS packet (188 B, sync 0x47) every 50 ms, forever.
+                    let mut pkt = [0u8; 188];
+                    pkt[0] = 0x47;
+                    loop {
+                        if sock.write_all(&pkt).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        });
+        let state = Arc::new(ProxyState::new());
+        let _port = start_proxy(Arc::clone(&state)).await.expect("proxy starts");
+        let (proxy_url, _token) = register_session(
+            &state,
+            format!("http://127.0.0.1:{upstream_port}/live.ts"),
+            HashMap::new(),
+            StreamKind::Ts,
+            None,
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let t0 = std::time::Instant::now();
+        let mut resp = client.get(&proxy_url).send().await.expect("proxy fetch");
+        println!(
+            "PROBE ts: status {} after {:?}",
+            resp.status(),
+            t0.elapsed()
+        );
+        let mut bytes = 0usize;
+        let mut chunks = 0usize;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(c)) => {
+                    bytes += c.len();
+                    chunks += 1;
+                }
+                Ok(None) => {
+                    println!(
+                        "PROBE ts: clean EOF at {:?} bytes={bytes} chunks={chunks}",
+                        t0.elapsed()
+                    );
+                    break;
+                }
+                Err(e) => {
+                    println!(
+                        "PROBE ts: ERROR at {:?} bytes={bytes} chunks={chunks}: {e}",
+                        t0.elapsed()
+                    );
+                    break;
+                }
+            }
+            if t0.elapsed() > std::time::Duration::from_secs(45) {
+                println!(
+                    "PROBE ts: still streaming at {:?} bytes={bytes} chunks={chunks} (giving up)",
+                    t0.elapsed()
+                );
+                break;
+            }
+        }
+    }
+
+    /// Probe (ignored): resource-token self-eviction for a single
+    /// session. Before the dedupe/LRU fix: 190 of 600 same-URL
+    /// variant tokens alive, 1904 total (wholesale wipe). After:
+    /// one variant token, reused every reload.
+    #[test]
+    #[ignore]
+    fn probe_resource_self_eviction() {
+        let state = ProxyState::new();
+        let (_url, master) = register_session(
+            &state,
+            "http://127.0.0.1:9/master.m3u8".into(),
+            HashMap::new(),
+            StreamKind::Hls,
+            None,
+        );
+        // Simulate playlist reloads: each rewrite registers fresh
+        // sub-tokens for the same variant + segment lines.
+        let mut variant_tokens = Vec::new();
+        for i in 0..600 {
+            let v = register_resource(
+                &state,
+                &master,
+                "http://127.0.0.1:9/video.m3u8".into(),
+                HashMap::new(),
+            );
+            variant_tokens.push(v);
+            for s in 0..9 {
+                register_resource(
+                    &state,
+                    &master,
+                    format!("http://127.0.0.1:9/seg{}.ts", i * 9 + s),
+                    HashMap::new(),
+                );
+            }
+        }
+        let resources = state.resources.lock().unwrap();
+        let alive = variant_tokens
+            .iter()
+            .filter(|t| resources.contains_key(*t))
+            .count();
+        println!(
+            "PROBE resources: registered {} variant tokens for the SAME url, {} still alive, total resources {} (cap {})",
+            variant_tokens.len(), alive, resources.len(), MAX_RESOURCES
+        );
+        println!(
+            "PROBE resources: most recent variant token alive = {}",
+            resources.contains_key(variant_tokens.last().unwrap())
         );
     }
 }

@@ -87,6 +87,27 @@
     return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
 
+  // In-place recovery budget (custom-IPTV drop fix): a fatal engine
+  // error first retries in place with backoff (HLS startLoad /
+  // recoverMediaError), then escalates to a full re-resolve (fresh
+  // proxy session — the same thing Back + reopen does, which is what
+  // users were doing by hand) before the error overlay. Attempts are
+  // capped AND windowed, so a dead stream still surfaces the overlay
+  // instead of reconnecting forever. 60 s of clean playback resets
+  // the budget (see _watchdogTick), so a drop an hour in gets a fresh
+  // one. Re-resolve escalation only runs for contexts flagged
+  // `reconnect` (custom IPTV, single-stream — app.js playIptvItem);
+  // multi-server contexts fail over to the next server instead, and
+  // the v0.3.2 watchdog ladder is unchanged.
+  // Two in-place attempts: a fatal already arrives ~8 s into hls.js's
+  // own segment retries (measured, local 403/404/drop fixtures), and
+  // each startLoad cycle takes ~13 s to fail again — three attempts
+  // pushed the re-resolve past 50 s on the fixture. Two keeps the
+  // whole recovery inside ~30 s for the common failure shapes.
+  const RECOVER_INPLACE_BACKOFF_MS = [1000, 3000]; // network fatal
+  const RECOVER_MEDIA_MAX = 2; // recoverMediaError attempts before escalating
+  const RECOVER_RERESOLVE_BACKOFF_MS = [1000, 3000, 8000];
+  const RECOVER_WINDOW_MS = 75000; // whole budget must fit in this window
   const ERR_TITLE_DEFAULT = 'This stream could not be played';
   const ERR_BODY_DEFAULT = 'The stream may be offline right now. Try another stream, or pick a different match or channel.';
   const IDLE_MS = 3000; // AniStation: 3 s of no mouse movement auto-hides chrome
@@ -192,6 +213,17 @@
     _maxTimer: null,
     _toastTimer: null,
     _seekGuard: null,
+    _recoverInplace: 0,    // in-place retries used this budget
+    _recoverReresolve: 0,  // full re-resolve retries used this budget
+    _recoverTimer: null,   // pending backoff timer (one at a time)
+    _recoverSince: 0,      // performance.now() the budget window opened
+    _recoverLastAt: 0,     // performance.now() of the last recovery action
+    _recoveringLoad: false, // next _loadStream is a recovery re-resolve
+    // Backoff/window values (constants above; a field so tests can
+    // shrink them instead of waiting out real seconds).
+    _recoverBackoffMs: { inplace: RECOVER_INPLACE_BACKOFF_MS, reresolve: RECOVER_RERESOLVE_BACKOFF_MS },
+    _recoverWindowMs: RECOVER_WINDOW_MS,
+    _stopping: false,      // intentional teardown: ignore <video> errors
   };
 
   /* ------------------------------ chrome / idle ------------------------------ */
@@ -321,6 +353,8 @@
     P._watchLowRsSince = 0;
     P._autoCapAt = 0;
     P._autoCapLevel = -1;
+    P._resetRecovery();
+    P._stopping = false;
     els.root.hidden = false;
     els.root.classList.remove('idle');
     P.mini = false;
@@ -373,6 +407,8 @@
   };
 
   P._stopPlayback = function () {
+    P._stopping = true;
+    if (P._recoverTimer) { clearTimeout(P._recoverTimer); P._recoverTimer = null; }
     clearTimeout(P._stallTimer);
     P._stopWatchdog();
     P._setStage(null);
@@ -401,6 +437,118 @@
     els.error.classList.remove('hidden');
   };
 
+  /* ------------------------------ recovery ------------------------------
+     Capped in-place recovery (see the RECOVER_* constants): fatal
+     engine errors retry in place with backoff, then escalate — next
+     server when one exists (multi-server ladder unchanged), else a
+     full re-resolve for `reconnect` contexts (custom IPTV: fresh
+     proxy session, exactly what Back + reopen does), else the error
+     overlay. One pending backoff timer at a time: duplicate fatal
+     events while a retry is already scheduled are ignored, and the
+     stall timer re-arms instead of firing mid-recovery. */
+
+  P._resetRecovery = function () {
+    if (P._recoverTimer) { clearTimeout(P._recoverTimer); P._recoverTimer = null; }
+    P._recoverInplace = 0;
+    P._recoverReresolve = 0;
+    P._recoverSince = 0;
+    P._recoverLastAt = 0;
+    P._recoveringLoad = false;
+  };
+
+  // True while the budget window still has room for another attempt.
+  P._recoverWindowOpen = function () {
+    return !P._recoverSince
+      || performance.now() - P._recoverSince <= P._recoverWindowMs;
+  };
+
+  P._recoverNote = function () {
+    const now = performance.now();
+    if (!P._recoverSince) P._recoverSince = now;
+    P._recoverLastAt = now;
+    els.spinner.classList.add('on');
+    P._setStage('Reconnecting…');
+  };
+
+  // In-place retry with backoff (HLS startLoad / recoverMediaError).
+  // `action` runs after the backoff if this stream is still current.
+  P._recoverInPlace = function (kind, gen, action) {
+    if (!P.ctx || els.root.hidden) return;
+    if (P._recoverTimer) return; // a retry is already scheduled
+    const cap = kind === 'media' ? RECOVER_MEDIA_MAX : P._recoverBackoffMs.inplace.length;
+    if (P._recoverInplace >= cap || !P._recoverWindowOpen()) {
+      P._escalateRecovery();
+      return;
+    }
+    const delay = P._recoverBackoffMs.inplace[Math.min(P._recoverInplace, P._recoverBackoffMs.inplace.length - 1)];
+    P._recoverInplace++;
+    P._recoverNote();
+    P._recoverTimer = setTimeout(() => {
+      P._recoverTimer = null;
+      if (gen !== P._gen || els.root.hidden || !P.ctx) return;
+      try { action(); } catch (_) { /* engine gone: stall timer is the backstop */ }
+      P._armStallTimer(20000);
+    }, delay);
+  };
+
+  // Escalation once in-place retries are spent (or the engine has no
+  // in-place retry, e.g. mpegts.js / native <video>): fail over when
+  // another server exists, re-resolve for reconnect contexts, else
+  // the error overlay.
+  P._escalateRecovery = function () {
+    if (!P.ctx || els.root.hidden) return;
+    if (P._recoverTimer) return;
+    if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
+    const next = P._nextAvailableStream(P.ctx.streamIndex);
+    if (next >= 0) {
+      const cur = P.ctx.streams[P.ctx.streamIndex];
+      P._toast('“' + ((cur && cur.label) || 'Server') + '” is not responding — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
+      P.ctx.streamIndex = next;
+      P._watchTrips = 0;
+      P._tpSamples = [];
+      P._renderMenu();
+      P._gen++; // invalidate the abandoned load (see _armStallTimer)
+      P._loadStream(P._gen);
+      return;
+    }
+    if (P.ctx.reconnect) { P._recoverReResolve(); return; }
+    P._showError();
+  };
+
+  // Full re-resolve retry: drop the cached resolve (stale proxy
+  // session / expired token) and load the same stream again after a
+  // backoff. Budget exhausted -> error overlay (no server is left:
+  // _escalateRecovery already checked, or this is single-stream).
+  P._recoverReResolve = function () {
+    if (!P.ctx || els.root.hidden) return;
+    if (P._recoverTimer) return; // already reconnecting
+    // The window caps repeat attempts, but never blocks the FIRST
+    // re-resolve: slow failure shapes (segment stall: 15 s fragment
+    // timeout per cycle) can burn the window on in-place retries,
+    // and the fresh session is exactly what fixes those.
+    if (P._recoverReresolve >= P._recoverBackoffMs.reresolve.length
+      || (P._recoverReresolve > 0 && !P._recoverWindowOpen())) {
+      P._showError();
+      return;
+    }
+    const delay = P._recoverBackoffMs.reresolve[P._recoverReresolve];
+    P._recoverReresolve++;
+    P._recoverNote();
+    if (P._recoverReresolve === 1) P._toast('Connection lost — reconnecting…');
+    P._armStallTimer(20000); // recovery gets a fair window, not the old one
+    P._recoverTimer = setTimeout(() => {
+      P._recoverTimer = null;
+      if (els.root.hidden || !P.ctx) return;
+      const stream = P.ctx.streams[P.ctx.streamIndex];
+      if (stream) { stream._resolved = null; stream.failReason = null; }
+      P._watchTrips = 0;
+      P._tpSamples = [];
+      P._recoveringLoad = true; // _loadStream must not reset the budget
+      P._gen++; // old engine callbacks are stale from here on
+      P._loadStream(P._gen);
+    }, delay);
+  };
+
   // Pre-play stall timer: fires only while nothing is playable yet
   // (readyState < 2). The first load gets 30 s (resolve + cold manifest
   // + first segments); every `playing` event re-arms it at 20 s, so a
@@ -416,6 +564,7 @@
     P._stallTimer = setTimeout(() => {
       if (els.root.hidden || !P.ctx) return;
       if (els.video.readyState >= 2 || !els.error.classList.contains('hidden')) return;
+      if (P._recoverTimer) { P._armStallTimer(20000); return; } // mid-recovery
       if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
       const next = P._nextAvailableStream(P.ctx.streamIndex);
       if (next >= 0) {
@@ -433,8 +582,9 @@
         P._loadStream(P._gen);
         return;
       }
+      if (P.ctx.reconnect) { P._recoverReResolve(); return; }
       P._showError();
-    }, ms || 30000);
+    }, ms || (P._recoverSince ? 20000 : 30000));
   };
 
   /* ------------------------------ stall watchdog ------------------------------
@@ -543,6 +693,10 @@
       // transient dip must not pin the rest of the match at a low level.
       // The cap is per-Hls-instance anyway — a new stream starts uncapped.
       if (P._autoCapAt && buf - t > 10 && now - P._autoCapAt > 90000) P._liftAutoCap();
+      // A stream that recovered and then played cleanly for 60 s has
+      // earned a fresh recovery budget for the next drop.
+      if ((P._recoverInplace || P._recoverReresolve) && P._recoverLastAt
+        && now - P._recoverLastAt > 60000) P._resetRecovery();
       return;
     }
     if (now - P._watchLastAdvance <= 10000) return;
@@ -598,6 +752,12 @@
         P._autoCapLevel = -1;
         P._renderMenu();
         P._loadStream(P._gen);
+      } else if (P.ctx.reconnect) {
+        // Single-stream custom IPTV: no failover target exists, so
+        // re-resolve the same stream (fresh proxy session) with
+        // backoff instead of dropping straight to the error page.
+        P._watchTrips = 0;
+        P._recoverReResolve();
       } else {
         P._showError();
       }
@@ -730,6 +890,8 @@
   P._loadStream = async function (gen) {
     const stream = P.ctx.streams[P.ctx.streamIndex];
     if (!stream) { P._showError(); return; }
+    if (P._recoveringLoad) P._recoveringLoad = false;
+    else P._resetRecovery();
     P._stopPlayback();
     P._startWatchdog();
     els.error.classList.add('hidden');
@@ -769,12 +931,17 @@
         P._loadStream(gen);
         return;
       }
+      if (P.ctx.reconnect) { P._recoverReResolve(); return; }
       P._showError();
       return;
     }
     if (gen !== P._gen) return; // closed while resolving
     const url = resolved && (resolved.proxy_url || resolved.url);
-    if (!url) { P._showError(); return; }
+    if (!url) {
+      if (P.ctx.reconnect) { P._recoverReResolve(); return; }
+      P._showError();
+      return;
+    }
     P._setStage('Manifest…');
     // The backend sniffs the resolved URL's kind: live events are
     // DASH, channels HLS, highlights MP4. Each gets its own engine.
@@ -809,6 +976,7 @@
   };
 
   P._attachHls = function (url, gen) {
+    P._stopping = false;
     const v = els.video;
     P.levels = null;
     P._renderMenu();
@@ -834,10 +1002,20 @@
       hls.on(Hls.Events.FRAG_LOADED, () => P._sampleThroughput());
       hls.on(Hls.Events.LEVEL_SWITCHED, () => P._paintQuality());
       hls.on(Hls.Events.ERROR, (_e, data) => {
-        if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
-        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
-        else P._showError();
+        if (!data.fatal || gen !== P._gen || P.hls !== hls) return;
+        // Fatal network/media errors retry in place with backoff
+        // (segment 403/404/drop/stall all land here as NETWORK_ERROR
+        // after hls.js's own retries, ~8 s in — measured on local
+        // fixtures); the budget then escalates to failover or a full
+        // re-resolve instead of startLoad() in a tight loop forever
+        // or an instant error page.
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          P._recoverInPlace('network', gen, () => { if (P.hls === hls) hls.startLoad(); });
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          P._recoverInPlace('media', gen, () => { if (P.hls === hls) hls.recoverMediaError(); });
+        } else {
+          P._escalateRecovery();
+        }
       });
     } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
       v.src = url;
@@ -861,6 +1039,7 @@
   // Widevine + PlayReady only). Any other scheme has no CDM in this
   // build and is reported as such — no license flow is attempted.
   P._attachDash = function (url, gen, drm) {
+    P._stopping = false;
     const v = els.video;
     P.levels = null;
     P._renderMenu();
@@ -969,6 +1148,7 @@
 
   // Plain MP4 (highlights): the <video> element plays it natively.
   P._attachMp4 = function (url, gen) {
+    P._stopping = false;
     const v = els.video;
     P.levels = null;
     P._renderMenu();
@@ -983,12 +1163,13 @@
   // transmuxes it in JS (demux + remux to fMP4 over MSE) — the same
   // engine iptvnator routes `.ts` to. The video element's generic
   // `playing` / `canplay` listeners clear the spinner and stamp the
-  // first frame, exactly as for HLS/DASH/MP4. mpegts.js retries a
-  // dropped connection itself; the stall timer + watchdog stay the
-  // backstop that surfaces a truly dead stream, and _stopPlayback
-  // destroys the player. Without MSE support the stream is reported
+  // first frame, exactly as for HLS/DASH/MP4. A dropped connection
+  // reconnects via a fresh re-resolve (see onMpegTsDead); the stall
+  // timer + watchdog stay the backstop, and _stopPlayback destroys
+  // the player. Without MSE support the stream is reported
   // as unplayable instead of spinning forever.
   P._attachMpegTs = function (url, gen) {
+    P._stopping = false;
     const v = els.video;
     P.levels = null;
     P._renderMenu();
@@ -1003,12 +1184,24 @@
     P.mpegts = player;
     player.attachMediaElement(v);
     player.load();
+    // A dropped live TS connection (upstream close/reset, proxy
+    // session gone) surfaces here as ERROR, or as LOADING_COMPLETE
+    // when the upstream simply ends. mpegts.js has no useful
+    // in-place reconnect for a dead proxy session, so reconnect
+    // contexts go straight to a fresh re-resolve with backoff —
+    // the old behaviour only logged this and let the buffer drain
+    // into the stall timer and the error page. Non-reconnect
+    // contexts keep the log-only behaviour (stall timer backstop).
+    const onMpegTsDead = (what) => {
+      if (gen !== P._gen || P.mpegts !== player) return;
+      if (window.console && console.warn) console.warn('[vertex] mpegts ' + what);
+      if (P.ctx && P.ctx.reconnect) P._recoverReResolve();
+    };
     if (mpegts.Events && mpegts.Events.ERROR) {
-      player.on(mpegts.Events.ERROR, (_type, _detail) => {
-        if (window.console && console.warn) console.warn('[vertex] mpegts error', _type);
-        // mpegts.js retries internally; the stall timer surfaces a
-        // stream that never recovers.
-      });
+      player.on(mpegts.Events.ERROR, (_type, _detail) => onMpegTsDead('error ' + _type));
+    }
+    if (mpegts.Events && mpegts.Events.LOADING_COMPLETE && P.ctx.isLive) {
+      player.on(mpegts.Events.LOADING_COMPLETE, () => onMpegTsDead('loading complete (live EOF)'));
     }
     P._setStage('First frame…');
     v.play().catch(() => P._autoplayBlocked());
@@ -1688,7 +1881,10 @@
     v.addEventListener('timeupdate', () => P._paintTime());
     v.addEventListener('progress', () => P._paintBuffer());
     v.addEventListener('error', () => {
-      P._showError();
+      if (P._stopping || els.root.hidden || !P.ctx) return;
+      if (!els.error.classList.contains('hidden')) return; // overlay already up
+      if (P.hls || P.dash || P.mpegts) return; // engine fatal path handles it
+      P._escalateRecovery();
     });
     v.addEventListener('ended', () => { /* live streams rarely end; VOD highlights do */ });
 
@@ -1902,8 +2098,12 @@
       els.spinner.classList.add('on');
       // Retry re-tries the CURRENT server from scratch: the failover
       // history is cleared so a previously failed-over server is
-      // tried again instead of skipped.
+      // tried again instead of skipped, and the cached resolve is
+      // dropped so Retry gets a fresh proxy session instead of
+      // reusing the stale token that just failed.
       P._failoverTried = new Set();
+      const cur = P.ctx.streams[P.ctx.streamIndex];
+      if (cur) { cur._resolved = null; cur.failReason = null; }
       P._loadStream(P._gen);
     };
     // The error overlay covers the bottom bar, so the gear is not

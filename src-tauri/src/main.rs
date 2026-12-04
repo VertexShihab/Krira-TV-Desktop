@@ -190,6 +190,8 @@ fn main() {
             iptv::iptv_add_m3u_text,
             iptv::iptv_restore_free_iptv,
             iptv::iptv_add_xtream,
+            iptv::iptv_update_m3u,
+            iptv::iptv_update_xtream,
             iptv::iptv_delete_playlist,
             iptv::iptv_set_playlist_enabled,
             iptv::iptv_refresh_playlist,
