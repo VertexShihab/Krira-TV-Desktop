@@ -47,9 +47,15 @@
 //! or a refused TCP connect confirmed by a failed manifest
 //! connect); timeouts, 5xx, resolve failures and anything ambiguous
 //! stay `unknown` rather than a false offline. Results (including
-//! unknowns) are cached per stream for 5 minutes; at most 4 probes
-//! run at once, at most 64 channels and 128 stream probes per call
-//! (the rest come back unchecked for the next screenful). With a
+//! unknowns) are cached per stream for 5 minutes; at most 12 probes
+//! run at once across all calls (at most 4 against one manifest
+//! host), at most 64 channels and 128 stream probes per call (the
+//! rest come back unchecked for the next screenful). Every result
+//! streams to the frontend the moment it lands as a
+//! `latency:result` event (`partial: true` while a channel still
+//! has streams in flight), so a chip never waits for the slowest
+//! channel in its batch; the command's return value is the same
+//! final results, for callers that only await. With a
 //! user proxy enabled the direct TCP connect is skipped (it would
 //! bypass the proxy and could false-offline) and the manifest fetch
 //! through the proxied client decides alone. Resolved URLs and
@@ -427,6 +433,9 @@ pub struct StreamHealth {
 /// online stream's connect time). For an IPTV item `streams` is
 /// empty and `health` is the host-level result. `ms` is `null`
 /// when unmeasured — the UI shows no number then, never a fake one.
+/// `partial` is true on a streamed snapshot taken while some of the
+/// channel's streams are still being probed (those slots read
+/// `checked: false` / unknown); the final result has it false.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelLatency {
@@ -434,6 +443,7 @@ pub struct ChannelLatency {
     pub ms: Option<u32>,
     pub health: String,
     pub streams: Vec<StreamHealth>,
+    pub partial: bool,
 }
 
 impl ChannelLatency {
@@ -444,11 +454,75 @@ impl ChannelLatency {
             ms,
             health: health.as_str().to_string(),
             streams: Vec::new(),
+            partial: false,
         }
     }
 
     fn unknown(id: String) -> Self {
         Self::host(id, None, Health::Unknown)
+    }
+}
+
+/// Streamed per-result event: one channel/item verdict the moment
+/// it lands, instead of the whole batch at the end. The frontend
+/// listens for `latency:result` and repaints that one chip.
+pub(crate) const LATENCY_RESULT_EVENT: &str = "latency:result";
+
+/// `latency:result` payload, camelCase:
+/// `{ kind, playlistId, result }` — `kind` is `"krira"` or
+/// `"iptv"` (playlistId empty for Krira), `result` is one
+/// [`ChannelLatency`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LatencyResultEvent {
+    pub kind: String,
+    pub playlist_id: String,
+    pub result: ChannelLatency,
+}
+
+pub(crate) fn emit_latency_result(
+    app: &tauri::AppHandle,
+    kind: &str,
+    playlist_id: &str,
+    result: ChannelLatency,
+) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        LATENCY_RESULT_EVENT,
+        LatencyResultEvent {
+            kind: kind.to_string(),
+            playlist_id: playlist_id.to_string(),
+            result,
+        },
+    );
+}
+
+/// Snapshot one channel from its stream slots: filled slots as-is,
+/// pending slots as unchecked/unknown, aggregate over what is
+/// known so far. `partial` while any slot is still pending. The
+/// aggregate never invents offline: pending slots are unknown, so
+/// offline still needs every stream proven offline.
+fn channel_snapshot(id: &str, slots: &[Option<StreamHealth>]) -> ChannelLatency {
+    let streams: Vec<StreamHealth> = slots
+        .iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            slot.clone().unwrap_or(StreamHealth {
+                index,
+                ms: None,
+                health: Health::Unknown.as_str().to_string(),
+                checked: false,
+            })
+        })
+        .collect();
+    let partial = slots.iter().any(|s| s.is_none());
+    let (health, ms) = aggregate_health(&streams);
+    ChannelLatency {
+        id: id.to_string(),
+        ms,
+        health: health.as_str().to_string(),
+        streams,
+        partial,
     }
 }
 
@@ -481,9 +555,39 @@ const LATENCY_MAX_IDS_PER_CALL: usize = 64;
 /// several channels/streams probe once). Streams past the cap
 /// come back `checked: false`.
 const HEALTH_MAX_STREAM_PROBES_PER_CALL: usize = 128;
-/// Max probes running at once (each probe is a resolve + a connect
-/// + a manifest fetch).
-const LATENCY_CONCURRENCY: usize = 4;
+/// Max probes running at once across ALL calls (visible batch +
+/// background prefetch + periodic refresh share this one budget,
+/// so parallel frontend calls cannot multiply the load). Each
+/// probe is a resolve + a connect + a manifest fetch; 12 keeps a
+/// screenful filling in about one probe-time instead of queuing
+/// behind a 4-wide gate, without bursting a host.
+const LATENCY_CONCURRENCY: usize = 12;
+/// Max probes against one manifest host at once (per-host
+/// politeness: a grid of channels on one CDN must not look like a
+/// burst to that CDN).
+const LATENCY_PER_HOST_CONCURRENCY: usize = 4;
+
+/// The shared probe budget (see [`LATENCY_CONCURRENCY`]). Tokio's
+/// semaphore wakes waiters FIFO, so jobs spawned first (the
+/// visible cards, which the frontend sends first) probe first.
+fn probe_budget() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static BUDGET: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    BUDGET.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(LATENCY_CONCURRENCY)))
+}
+
+/// Per-manifest-host probe budgets, keyed by lowercase host. Hosts
+/// are few (CDNs), so the map stays small for the app's lifetime.
+fn host_budget(host: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+    static HOSTS: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>> =
+        OnceLock::new();
+    let hosts = HOSTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = hosts.lock().unwrap();
+    map.entry(host.to_ascii_lowercase())
+        .or_insert_with(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(LATENCY_PER_HOST_CONCURRENCY))
+        })
+        .clone()
+}
 /// TCP connect timeout per probe.
 const LATENCY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Manifest fetch timeout per probe (headers + first chunk).
@@ -716,58 +820,70 @@ async fn probe_resolved_stream(
         return ProbeOutcome::unknown();
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let tcp = if proxy_enabled {
-        TcpOutcome::Skipped
-    } else {
-        tcp_connect_probe(host, port, LATENCY_CONNECT_TIMEOUT).await
+    // Per-host politeness: at most a few probes touch one manifest
+    // host at once, however many channels share it.
+    let _host_permit = host_budget(host).acquire_owned().await.ok();
+    // The timed TCP connect and the manifest fetch run CONCURRENTLY
+    // (they used to be serial, so every probe paid connect time on
+    // top of fetch time). Classification is unchanged: it combines
+    // both outcomes exactly as before.
+    let tcp_probe = async {
+        if proxy_enabled {
+            TcpOutcome::Skipped
+        } else {
+            tcp_connect_probe(host, port, LATENCY_CONNECT_TIMEOUT).await
+        }
     };
+    let manifest_probe = async {
+        let mut request = client.get(url).timeout(manifest_timeout);
+        for (name, value) in headers {
+            // Hop-by-hop / authority headers from the resolve would
+            // break or misroute this fetch; everything else (UA,
+            // Referer, Origin, Cookie, custom auth) goes through so
+            // the answer matches what playback would get.
+            if name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("connection")
+            {
+                continue;
+            }
+            if let (Ok(n), Ok(v)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                request = request.header(n, v);
+            }
+        }
+        match request.send().await {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                // First chunk only, capped for the sniff; dropping the
+                // response here closes a live TS stream immediately.
+                let body = match resp.chunk().await {
+                    Ok(Some(chunk)) => Some(chunk[..chunk.len().min(8192)].to_vec()),
+                    Ok(None) => Some(Vec::new()),
+                    Err(_) => None,
+                };
+                ManifestOutcome::Response {
+                    status,
+                    body,
+                    content_type,
+                }
+            }
+            Err(e) if e.is_connect() => ManifestOutcome::ConnectFailed,
+            Err(_) => ManifestOutcome::Failed,
+        }
+    };
+    let (tcp, manifest) = tokio::join!(tcp_probe, manifest_probe);
     let ms = match tcp {
         TcpOutcome::Connected(ms) => Some(ms),
         _ => None,
-    };
-    let mut request = client.get(url).timeout(manifest_timeout);
-    for (name, value) in headers {
-        // Hop-by-hop / authority headers from the resolve would
-        // break or misroute this fetch; everything else (UA,
-        // Referer, Origin, Cookie, custom auth) goes through so
-        // the answer matches what playback would get.
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("connection")
-        {
-            continue;
-        }
-        if let (Ok(n), Ok(v)) = (
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-            reqwest::header::HeaderValue::from_str(value),
-        ) {
-            request = request.header(n, v);
-        }
-    }
-    let manifest = match request.send().await {
-        Ok(mut resp) => {
-            let status = resp.status().as_u16();
-            let content_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            // First chunk only, capped for the sniff; dropping the
-            // response here closes a live TS stream immediately.
-            let body = match resp.chunk().await {
-                Ok(Some(chunk)) => Some(chunk[..chunk.len().min(8192)].to_vec()),
-                Ok(None) => Some(Vec::new()),
-                Err(_) => None,
-            };
-            ManifestOutcome::Response {
-                status,
-                body,
-                content_type,
-            }
-        }
-        Err(e) if e.is_connect() => ManifestOutcome::ConnectFailed,
-        Err(_) => ManifestOutcome::Failed,
     };
     ProbeOutcome {
         ms,
@@ -809,6 +925,7 @@ async fn probe_channel_stream(
 /// cannot load.
 #[tauri::command]
 pub async fn channel_latency(
+    app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
     channel_ids: Vec<String>,
 ) -> Result<Vec<ChannelLatency>, String> {
@@ -874,10 +991,33 @@ pub async fn channel_latency(
         }
     }
     // Streams past the probe cap stay unchecked for the next call.
-    let mut unchecked: Vec<(String, usize)> = Vec::new();
     if jobs.len() > HEALTH_MAX_STREAM_PROBES_PER_CALL {
         for (_, targets) in jobs.drain(HEALTH_MAX_STREAM_PROBES_PER_CALL..) {
-            unchecked.extend(targets);
+            for (id, index) in targets {
+                if let Some(channel_slots) = slots.get_mut(&id) {
+                    channel_slots[index] = Some(StreamHealth {
+                        index,
+                        ms: None,
+                        health: Health::Unknown.as_str().to_string(),
+                        checked: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // Stream what is already known (cache hits + tokenless streams)
+    // BEFORE any probe runs: revisiting the page, or a channel with
+    // one cached stream, paints instantly instead of waiting for
+    // the slowest probe in the batch.
+    for id in &capped {
+        if let Some(channel_slots) = slots.get(id) {
+            if channel_slots
+                .iter()
+                .any(|s| s.as_ref().is_some_and(|s| s.checked))
+            {
+                emit_latency_result(&app, "krira", "", channel_snapshot(id, channel_slots));
+            }
         }
     }
 
@@ -887,27 +1027,34 @@ pub async fn channel_latency(
         let mut snapshot = { state.resolver.lock().await.clone() };
         let client = state.api.client();
         crate::resolve::prepare_latency_snapshot(&client, &cfg, &mut snapshot).await;
-        for chunk in jobs.chunks(LATENCY_CONCURRENCY) {
-            let probes: Vec<_> = chunk
-                .iter()
-                .map(|(token, targets)| {
-                    let token = token.clone();
-                    let targets = targets.clone();
-                    let snapshot = snapshot.clone();
-                    let client = client.clone();
-                    let cfg = cfg.clone();
-                    async move {
-                        let outcome = tokio::time::timeout(
-                            LATENCY_PROBE_TIMEOUT,
-                            probe_channel_stream(&client, &cfg, snapshot, &token, proxy_enabled),
-                        )
-                        .await
-                        .unwrap_or_else(|_| ProbeOutcome::unknown());
-                        (targets, outcome)
-                    }
-                })
-                .collect();
-            for (targets, outcome) in join_probe_chunk(probes).await {
+        // Every job spawns now and queues on the shared probe
+        // budget (FIFO: caller order = visible cards first). No
+        // chunk barrier: a finished probe frees its slot at once
+        // and its channel snapshot streams to the UI immediately,
+        // however slow its neighbours are.
+        let mut tasks = tokio::task::JoinSet::new();
+        for (token, targets) in jobs {
+            let snapshot = snapshot.clone();
+            let client = client.clone();
+            let cfg = cfg.clone();
+            let budget = probe_budget().clone();
+            tasks.spawn(async move {
+                let _permit = budget.acquire_owned().await.ok();
+                let outcome = tokio::time::timeout(
+                    LATENCY_PROBE_TIMEOUT,
+                    probe_channel_stream(&client, &cfg, snapshot, &token, proxy_enabled),
+                )
+                .await
+                .unwrap_or_else(|_| ProbeOutcome::unknown());
+                (targets, outcome)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            let Ok((targets, outcome)) = joined else {
+                continue;
+            };
+            let mut touched: Vec<String> = Vec::new();
+            {
                 let mut cache = latency_cache().lock().unwrap();
                 for (id, index) in targets {
                     latency_cache_put(&mut cache, (id.clone(), index), outcome, Instant::now());
@@ -919,18 +1066,16 @@ pub async fn channel_latency(
                             checked: true,
                         });
                     }
+                    if !touched.contains(&id) {
+                        touched.push(id);
+                    }
                 }
             }
-        }
-    }
-    for (id, index) in unchecked {
-        if let Some(channel_slots) = slots.get_mut(&id) {
-            channel_slots[index] = Some(StreamHealth {
-                index,
-                ms: None,
-                health: Health::Unknown.as_str().to_string(),
-                checked: false,
-            });
+            for id in touched {
+                if let Some(channel_slots) = slots.get(&id) {
+                    emit_latency_result(&app, "krira", "", channel_snapshot(&id, channel_slots));
+                }
+            }
         }
     }
 
@@ -940,28 +1085,7 @@ pub async fn channel_latency(
             results.insert(id.clone(), ChannelLatency::unknown(id.clone()));
             continue;
         };
-        let streams: Vec<StreamHealth> = channel_slots
-            .into_iter()
-            .enumerate()
-            .map(|(index, slot)| {
-                slot.unwrap_or(StreamHealth {
-                    index,
-                    ms: None,
-                    health: Health::Unknown.as_str().to_string(),
-                    checked: false,
-                })
-            })
-            .collect();
-        let (health, ms) = aggregate_health(&streams);
-        results.insert(
-            id.clone(),
-            ChannelLatency {
-                id: id.clone(),
-                ms,
-                health: health.as_str().to_string(),
-                streams,
-            },
-        );
+        results.insert(id.clone(), channel_snapshot(id, &channel_slots));
     }
     Ok(channel_ids
         .into_iter()
@@ -972,38 +1096,6 @@ pub async fn channel_latency(
                 .unwrap_or_else(|| ChannelLatency::unknown(id))
         })
         .collect())
-}
-
-/// Join a small vec of futures concurrently without the `futures`
-/// crate: poll them round-robin via `tokio::join!` on boxed futures.
-/// The chunk size is the concurrency cap (4), so this stays simple —
-/// each future is polled whenever any of them wakes.
-async fn join_probe_chunk<F, T>(futures: Vec<F>) -> Vec<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    // Pin and poll manually: a tiny join-all for a bounded chunk.
-    let mut pinned: Vec<std::pin::Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
-    let mut outputs: Vec<Option<T>> = Vec::new();
-    outputs.resize_with(pinned.len(), || None);
-    let mut remaining = pinned.len();
-    std::future::poll_fn(|cx| {
-        for (i, fut) in pinned.iter_mut().enumerate() {
-            if outputs[i].is_none() {
-                if let std::task::Poll::Ready(v) = fut.as_mut().poll(cx) {
-                    outputs[i] = Some(v);
-                    remaining -= 1;
-                }
-            }
-        }
-        if remaining == 0 {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await;
-    outputs.into_iter().map(|o| o.expect("joined")).collect()
 }
 
 #[cfg(test)]
@@ -1409,6 +1501,74 @@ mod tests {
             Some(ProbeOutcome::unknown())
         );
         assert_eq!(latency_cache_get(&mut cache, &key, later), None);
+    }
+
+    #[test]
+    fn channel_snapshot_partial_never_false_offline() {
+        let slot = |index: usize, ms: Option<u32>, health: Health| {
+            Some(StreamHealth {
+                index,
+                ms,
+                health: health.as_str().to_string(),
+                checked: true,
+            })
+        };
+        // One stream landed online, one still probing: partial,
+        // ms already shown.
+        let snap = channel_snapshot("c1", &[slot(0, Some(90), Health::Online), None]);
+        assert!(snap.partial);
+        assert_eq!(snap.health, "online");
+        assert_eq!(snap.ms, Some(90));
+        assert!(!snap.streams[1].checked);
+        // One offline + one pending: NOT offline (pending may play).
+        let snap = channel_snapshot("c1", &[slot(0, None, Health::Offline), None]);
+        assert!(snap.partial);
+        assert_eq!(snap.health, "unknown");
+        // All landed: final, offline only when every stream is.
+        let snap = channel_snapshot(
+            "c1",
+            &[
+                slot(0, None, Health::Offline),
+                slot(1, None, Health::Offline),
+            ],
+        );
+        assert!(!snap.partial);
+        assert_eq!(snap.health, "offline");
+        assert_eq!(snap.ms, None);
+    }
+
+    #[test]
+    fn host_budget_is_shared_per_host_case_insensitively() {
+        let a = host_budget("CDN.Example.test");
+        let b = host_budget("cdn.example.test");
+        let c = host_budget("other.example.test");
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "same host, same budget");
+        assert!(
+            !std::sync::Arc::ptr_eq(&a, &c),
+            "different host, own budget"
+        );
+        assert_eq!(a.available_permits(), LATENCY_PER_HOST_CONCURRENCY);
+        assert_eq!(
+            probe_budget().available_permits(),
+            LATENCY_CONCURRENCY,
+            "shared budget starts full"
+        );
+    }
+
+    #[test]
+    fn latency_result_event_serializes_camel_case() {
+        let ev = LatencyResultEvent {
+            kind: "iptv".to_string(),
+            playlist_id: "pl1".to_string(),
+            result: ChannelLatency::host("ch-1".to_string(), Some(42), Health::Online),
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["kind"], "iptv");
+        assert_eq!(v["playlistId"], "pl1");
+        assert_eq!(v["result"]["id"], "ch-1");
+        assert_eq!(v["result"]["ms"], 42);
+        assert_eq!(v["result"]["health"], "online");
+        assert_eq!(v["result"]["partial"], false);
     }
 
     /// Local HTTP fixture for probe_resolved_stream: routes by

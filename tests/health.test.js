@@ -294,6 +294,73 @@ test('ingest + noteStreamHealth: cache drives card verdicts', () => {
     'health is per-playlist');
 });
 
+test('streamed partial ingest: merges, never downgrades, late partial ignored', () => {
+  const { F } = loadApp();
+  // First stream lands while the second is still probing: chip can
+  // already show the ms; entry stays incomplete (short retry).
+  F.ingestLatResult('krira', '', {
+    id: 'cP', ms: 90, health: 'online', partial: true,
+    streams: [
+      { index: 0, ms: 90, health: 'online', checked: true },
+      { index: 1, ms: null, health: 'unknown', checked: false },
+    ],
+  });
+  let entry = F.healthEntryFor('krira', '', 'cP');
+  assert.equal(entry.ms, 90);
+  assert.equal(entry.health, 'online');
+  assert.equal(entry.complete, false);
+  assert.equal(F.healthChipState(entry).text, '90ms');
+  // A partial snapshot must not downgrade the checked stream back
+  // to unchecked (out-of-order snapshots / race verdicts survive).
+  F.ingestLatResult('krira', '', {
+    id: 'cP', ms: null, health: 'unknown', partial: true,
+    streams: [
+      { index: 0, ms: null, health: 'unknown', checked: false },
+      { index: 1, ms: null, health: 'offline', checked: true },
+    ],
+  });
+  entry = F.healthEntryFor('krira', '', 'cP');
+  assert.equal(entry.streams[0].health, 'online', 'checked verdict kept');
+  assert.equal(entry.ms, 90);
+  // Final result completes it; a late partial after the final is
+  // ignored instead of overwriting the fresh verdict.
+  F.ingestLatResult('krira', '', {
+    id: 'cP', ms: 90, health: 'online', partial: false,
+    streams: [
+      { index: 0, ms: 90, health: 'online', checked: true },
+      { index: 1, ms: null, health: 'offline', checked: true },
+    ],
+  });
+  assert.equal(F.healthEntryFor('krira', '', 'cP').complete, true);
+  F.ingestLatResult('krira', '', {
+    id: 'cP', ms: null, health: 'unknown', partial: true,
+    streams: [{ index: 0, ms: null, health: 'unknown', checked: false }],
+  });
+  entry = F.healthEntryFor('krira', '', 'cP');
+  assert.equal(entry.complete, true, 'late partial ignored');
+  assert.equal(entry.ms, 90);
+  // Partial with one offline + one pending is NOT card-offline:
+  // the pending stream may still play (no false offline).
+  F.ingestLatResult('krira', '', {
+    id: 'cQ', ms: null, health: 'unknown', partial: true,
+    streams: [
+      { index: 0, ms: null, health: 'offline', checked: true },
+      { index: 1, ms: null, health: 'unknown', checked: false },
+    ],
+  });
+  assert.equal(F.cardOfflineFor('krira', '', 'cQ'), false);
+  assert.equal(F.healthChipState(F.healthEntryFor('krira', '', 'cQ')).text, '1 offline');
+});
+
+test('latencyProbeOrder: visible first, prefetch behind, deduped + capped', () => {
+  const { F } = loadApp();
+  eq(F.latencyProbeOrder(['a', 'b'], ['b', 'c', 'd'], 160), ['a', 'b', 'c', 'd']);
+  eq(F.latencyProbeOrder(['a', 'b', 'c'], ['d', 'e'], 3), ['a', 'b', 'c'],
+    'cap keeps visible, drops prefetch first');
+  eq(F.latencyProbeOrder([], ['x', 'x', 'y'], 160), ['x', 'y']);
+  eq(F.latencyProbeOrder([], [], 160), []);
+});
+
 test('sortOptionsByLatency + pickPlayableIndex: offline deprioritised, not removed', () => {
   const { F } = loadApp();
   const opts = [

@@ -15,13 +15,15 @@
 //! Before the v0.4.0 rename the file was `krira_iptv.json` under the
 //! old app identifier; `main.rs` copies it across on first launch and
 //! `load_playlists` still reads the legacy name as a fallback.
-//! On first launch a free public playlist ("Free IPTV", the iptv-org
-//! sports playlist) is seeded once so the IPTV section is not empty
-//! for new users — see `ensure_free_iptv_seed`. It is an ordinary M3U
-//! playlist afterwards (refresh / on-off / delete / browse / play).
-//! Deleting it never auto-reseeds; the IPTV page offers a manual
-//! "Restore Free IPTV" row while it is absent
-//! (`iptv_restore_free_iptv`, matched by URL, not name).
+//! Three free public sports playlists ship as presets ("Free IPTV",
+//! "Streamline Sports", "FreeSports" — see `SPORTS_PRESETS`): a
+//! fresh install seeds all three once, and existing users get the
+//! two newer ones appended exactly once on upgrade
+//! (`ensure_preset_seeds`). Presets are ordinary M3U playlists
+//! afterwards (refresh / on-off / edit / delete / browse / play).
+//! Deleting one never auto-reseeds; the IPTV page offers a manual
+//! restore row for each missing preset (`iptv_missing_presets` /
+//! `iptv_restore_preset`, matched by URL, not name).
 //!
 //! Playlists are editable (`iptv_update_m3u` / `iptv_update_xtream`):
 //! the same forms as add, prefilled from the public view, re-validated
@@ -176,13 +178,12 @@ pub struct IptvPlaylistView {
     pub epg_urls: Vec<String>,
     pub server_timezone: Option<String>,
     pub allowed_formats: Vec<String>,
-    /// True when this playlist is the seeded Free IPTV one, matched
-    /// by URL (see `is_free_iptv_playlist`) so a user-renamed copy
-    /// still counts. The frontend uses it only to decide whether the
-    /// "Restore Free IPTV" row shows; computed here so the URL and
-    /// its normalisation live in one place.
+    /// The sports-preset key (`SPORTS_PRESETS`) this playlist is, if
+    /// any — matched by URL (see `playlist_preset_key`) so a
+    /// user-renamed copy still counts. Computed here so the preset
+    /// list and its URL normalisation live in one place.
     #[serde(default)]
-    pub is_free_iptv: bool,
+    pub preset_key: Option<String>,
 }
 
 impl IptvPlaylist {
@@ -214,7 +215,7 @@ impl IptvPlaylist {
             epg_urls: self.epg_urls.clone(),
             server_timezone: self.server_timezone.clone(),
             allowed_formats: self.allowed_formats.clone(),
-            is_free_iptv: is_free_iptv_playlist(self),
+            preset_key: playlist_preset_key(self).map(str::to_string),
         }
     }
 }
@@ -316,22 +317,73 @@ pub fn load_playlists(cache_dir: &Path) -> Vec<IptvPlaylist> {
 }
 
 pub fn save_playlists(cache_dir: &Path, playlists: &[IptvPlaylist]) {
+    let _ = save_playlists_checked(cache_dir, playlists);
+}
+
+/// `save_playlists` that reports whether the file was actually
+/// written. Seed/restore paths use it so an unwritable app-data dir
+/// never leaves a "done" flag behind for work that did not happen.
+pub(crate) fn save_playlists_checked(cache_dir: &Path, playlists: &[IptvPlaylist]) -> bool {
     if std::fs::create_dir_all(cache_dir).is_err() {
-        return;
+        return false;
     }
-    let _ = std::fs::write(
-        iptv_file(cache_dir),
-        serde_json::to_string(playlists).unwrap_or_default(),
-    );
+    match serde_json::to_string(playlists) {
+        Ok(text) => std::fs::write(iptv_file(cache_dir), text).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Strict playlist load for seed/restore: distinguishes "no state
+/// file yet" from "state file exists but cannot be read or parsed".
+/// `load_playlists` collapses both to an empty list, which is fine
+/// for display but must never be written back over a corrupt file —
+/// the user's stored playlists (credentials included) would be lost.
+pub(crate) enum PlaylistLoad {
+    Missing,
+    Corrupt,
+    Ok(Vec<IptvPlaylist>),
+}
+
+pub(crate) fn load_playlists_strict(cache_dir: &Path) -> PlaylistLoad {
+    for name in [IPTV_FILE, LEGACY_IPTV_FILE] {
+        match std::fs::read_to_string(cache_dir.join(name)) {
+            Ok(text) => {
+                return match serde_json::from_str::<Vec<IptvPlaylist>>(&text) {
+                    Ok(list) => PlaylistLoad::Ok(list),
+                    Err(_) => PlaylistLoad::Corrupt,
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Exists but unreadable (permissions, IO): treat like
+            // corrupt — never overwrite what we could not read.
+            Err(_) => return PlaylistLoad::Corrupt,
+        }
+    }
+    PlaylistLoad::Missing
 }
 
 // ---------------------------------------------------------------------------
-// Free IPTV seed (first launch only)
+// Sports playlist presets (seeded once, restorable)
 // ---------------------------------------------------------------------------
 
-/// The seeded playlist's name. No UI special-casing anywhere: it is
-/// listed, refreshed, browsed, played and deleted like any other M3U
-/// playlist.
+/// One built-in free sports playlist preset. This table is the
+/// single source of truth: seeding, the one-time upgrade append,
+/// the IPTV page's restore rows (`iptv_missing_presets`) and
+/// `iptv_restore_preset` all read it, so the frontend never
+/// hard-codes a preset name or URL. A preset is an ordinary M3U
+/// playlist once added — no UI special-casing anywhere: it is
+/// listed, refreshed, browsed, played, edited and deleted like any
+/// other M3U playlist.
+pub(crate) struct SportsPreset {
+    /// Stable id the frontend passes back to `iptv_restore_preset`.
+    pub key: &'static str,
+    pub title: &'static str,
+    pub url: &'static str,
+    /// Restore-row explanation shown while the preset is missing.
+    pub description: &'static str,
+}
+
+/// The original seeded playlist's name (v0.4.0).
 pub const FREE_IPTV_TITLE: &str = "Free IPTV";
 /// iptv-org's public sports playlist (github.com/iptv-org/iptv,
 /// published in its PLAYLISTS.md). Chosen over the full index.m3u
@@ -342,65 +394,80 @@ pub const FREE_IPTV_TITLE: &str = "Free IPTV";
 /// renders ~2,700 cards). The `#EXTM3U` header's XMLTV URL is stored
 /// in `epg_urls` on first fetch, like any M3U playlist.
 const FREE_IPTV_URL: &str = "https://iptv-org.github.io/iptv/categories/sports.m3u";
-/// Seed-once flag, a sidecar next to `vertex_iptv.json` rather than a
-/// wrapper around it: the playlist file keeps its bare-array format,
-/// so existing files (and older app versions) read it unchanged, and
-/// the flag survives the user deleting every playlist. Existence is
-/// what counts — a corrupt flag file still means "already seeded",
+
+pub(crate) const SPORTS_PRESETS: &[SportsPreset] = &[
+    SportsPreset {
+        key: "free-iptv",
+        title: FREE_IPTV_TITLE,
+        url: FREE_IPTV_URL,
+        description: "The free public sports playlist that came with VertexTV is not in your playlists. Restore it to browse its channels again.",
+    },
+    SportsPreset {
+        key: "streamline-sports",
+        title: "Streamline Sports",
+        // Streamline IPTV's sports category (jsDelivr mirror of the
+        // GitHub dist branch). The #EXTM3U header carries an XMLTV
+        // EPG URL, stored in `epg_urls` on first fetch.
+        url: "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/categories/sports.m3u",
+        description: "A free public sports playlist that came with VertexTV is not in your playlists. Restore it to browse its channels again.",
+    },
+    SportsPreset {
+        key: "freesports",
+        title: "FreeSports",
+        // FreeSports-IPTV's curated free/FAST sports list.
+        url: "https://raw.githubusercontent.com/ayaannm2007/FreeSports-IPTV/main/FreeSports.m3u",
+        description: "A free public sports playlist that came with VertexTV is not in your playlists. Restore it to browse its channels again.",
+    },
+];
+
+/// Seed-once flag for the original Free IPTV seed (v0.4.0), a
+/// sidecar next to `vertex_iptv.json` rather than a wrapper around
+/// it: the playlist file keeps its bare-array format, so existing
+/// files (and older app versions) read it unchanged, and the flag
+/// survives the user deleting every playlist. Existence is what
+/// counts — a corrupt flag file still means "already seeded",
 /// never a surprise re-seed.
 const SEED_FILE: &str = "vertex_iptv_seed.json";
+/// Seed-once flag for the one-time append of the newer sports
+/// presets (Streamline Sports + FreeSports) to existing installs.
+/// Separate from `SEED_FILE` so an existing user who deleted Free
+/// IPTV gets the two new presets once, without Free IPTV coming
+/// back; deleting any preset afterwards is permanent.
+const SPORTS_PRESETS_SEED_FILE: &str = "vertex_sports_presets_seed.json";
 
-/// What `ensure_free_iptv_seed` decided to do.
+/// What `ensure_preset_seeds` decided to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeedAction {
-    /// Fresh install: the Free IPTV playlist was added.
+    /// Fresh install: all presets were seeded.
     Seed,
-    /// Not a fresh install: only the seeded flag was recorded.
+    /// Existing install: this many newer presets were appended.
+    AppendPresets(usize),
+    /// Nothing to add: only the seeded flag(s) were recorded.
     MarkOnly,
-    /// Flag already present: nothing to do, ever again.
+    /// Flags already present (or state unreadable/unwritable):
+    /// nothing was changed.
     Nothing,
 }
 
-/// Pure seed decision. Seeding happens only for a genuinely fresh
-/// install: no flag, no playlists, and no prior playlist state file.
-/// Every other no-flag state just records the flag — an upgraded user
-/// with playlists must not get a surprise extra one, and a user who
-/// deleted all their playlists before this feature existed (state
-/// file present, list empty) must not be re-seeded either; both are
-/// distinguishable from fresh because a state file exists. A user
-/// who never touched IPTV before upgrading has no state file and is
-/// seeded, which is the point of the feature.
-fn seed_decision(flag_set: bool, playlist_count: usize, had_prior_state: bool) -> SeedAction {
-    if flag_set {
-        SeedAction::Nothing
-    } else if playlist_count == 0 && !had_prior_state {
-        SeedAction::Seed
-    } else {
-        SeedAction::MarkOnly
-    }
-}
-
-/// The seeded playlist, field-for-field like `iptv_add_m3u` creates
-/// (weekly update instead of the M3U daily default: the list is
-/// small and upstream churn is low, so opening IPTV usually does not
-/// wait on a re-fetch; manual Refresh is always there).
-/// `updated_at: 0` + `count: 0` means "never fetched": the first
-/// playlist-list open auto-refreshes it (`refresh_due`), which fills
-/// the channel count and the header EPG URLs. If that fetch fails
-/// (offline first launch) the entry simply stays at 0 channels until
-/// a later open/refresh succeeds — no retry loop, no crash.
-fn free_iptv_playlist(now: u64) -> IptvPlaylist {
+/// The preset playlist, field-for-field like `iptv_add_m3u` creates:
+/// enabled, channels on, movies/series off, EPG loading on, daily
+/// update. `updated_at: 0` + `count: 0` means "never fetched": the
+/// first playlist-list open auto-refreshes it (`refresh_due`), which
+/// fills the channel count and the header EPG URLs. If that fetch
+/// fails (offline first launch) the entry simply stays at 0 channels
+/// until a later open/refresh succeeds — no retry loop, no crash.
+fn preset_playlist(preset: &SportsPreset, now: u64) -> IptvPlaylist {
     IptvPlaylist {
         id: new_uuid(),
         kind: "m3u".to_string(),
-        title: FREE_IPTV_TITLE.to_string(),
-        url: FREE_IPTV_URL.to_string(),
+        title: preset.title.to_string(),
+        url: preset.url.to_string(),
         username: String::new(),
         password: String::new(),
         enabled: true,
         use_default_ua: true,
         user_agent: String::new(),
-        update_interval: "weekly".to_string(),
+        update_interval: "daily".to_string(),
         enable_channels: true,
         enable_movies: false,
         enable_series: false,
@@ -421,54 +488,127 @@ fn free_iptv_playlist(now: u64) -> IptvPlaylist {
     }
 }
 
-fn write_seed_flag(cache_dir: &Path, now: u64) {
+/// Record a seed-once flag; reports whether it was written. A
+/// failed flag write is safe: the next launch re-runs the seed
+/// decision and URL de-duplication prevents duplicates.
+fn write_seed_flag(cache_dir: &Path, file: &str, body: String) -> bool {
     if std::fs::create_dir_all(cache_dir).is_err() {
-        return;
+        return false;
     }
-    let _ = std::fs::write(
-        cache_dir.join(SEED_FILE),
-        format!("{{\"free_iptv_seeded\":true,\"seeded_at\":{now}}}"),
-    );
+    std::fs::write(cache_dir.join(file), body).is_ok()
 }
 
-/// Seed the Free IPTV playlist exactly once, at startup (called from
+/// Seed the sports presets exactly once, at startup (called from
 /// `main` after the legacy-state migration). `had_prior_state` is
 /// main's pre-migration check (a current or legacy-sibling playlist
-/// file existed); a playlist file in this dir — current or legacy
-/// name, even empty or corrupt — also counts as prior state, so an
-/// existing user's file is never overwritten by a seed. The playlist
-/// is saved before the flag: a crash in between leaves a state file
-/// behind, which the next launch reads as prior state and only marks
-/// the flag — no duplicate either way.
-pub(crate) fn ensure_free_iptv_seed(cache_dir: &Path, had_prior_state: bool) -> SeedAction {
-    if cache_dir.join(SEED_FILE).exists() {
+/// file existed).
+///
+/// - Fresh install (no flags, no playlists, no prior state): all
+///   three presets are seeded.
+/// - Existing install (prior state or playlists, newer-presets flag
+///   unset): Streamline Sports + FreeSports are appended once, in
+///   preset order, skipping any already present by normalised URL
+///   (any name counts). Existing entries and their order are
+///   untouched. Free IPTV is NOT re-added here — an existing user
+///   who deleted it keeps it deleted (manual restore only).
+/// - Afterwards both flags are set and deleting a preset is
+///   permanent.
+///
+/// A corrupt/unparseable playlist file is never overwritten and no
+/// flag is recorded, so a later launch (after the user repairs the
+/// file) can still seed. An unwritable app-data dir likewise leaves
+/// flags unset rather than claiming work that did not happen. The
+/// playlists are saved before the flags: a crash in between is
+/// healed by URL de-duplication on the next launch.
+pub(crate) fn ensure_preset_seeds(cache_dir: &Path, had_prior_state: bool) -> SeedAction {
+    let free_flag = cache_dir.join(SEED_FILE).exists();
+    let sports_flag = cache_dir.join(SPORTS_PRESETS_SEED_FILE).exists();
+    if free_flag && sports_flag {
         return SeedAction::Nothing;
     }
+    let mut playlists = match load_playlists_strict(cache_dir) {
+        PlaylistLoad::Ok(list) => list,
+        PlaylistLoad::Missing => Vec::new(),
+        PlaylistLoad::Corrupt => return SeedAction::Nothing,
+    };
     let prior = had_prior_state
         || iptv_file(cache_dir).exists()
-        || cache_dir.join(LEGACY_IPTV_FILE).exists();
-    let playlists = load_playlists(cache_dir);
-    match seed_decision(false, playlists.len(), prior) {
-        SeedAction::Seed => {
-            save_playlists(cache_dir, &[free_iptv_playlist(now_secs())]);
-            if !iptv_file(cache_dir).exists() {
-                // Save failed (unwritable app-data): leave the flag
-                // unset so a later launch can try again.
-                return SeedAction::Nothing;
+        || cache_dir.join(LEGACY_IPTV_FILE).exists()
+        || !playlists.is_empty();
+    let now = now_secs();
+    if !free_flag && !sports_flag && playlists.is_empty() && !prior {
+        // Genuinely fresh install: seed every preset.
+        let seeded: Vec<IptvPlaylist> = SPORTS_PRESETS
+            .iter()
+            .map(|p| preset_playlist(p, now))
+            .collect();
+        if !save_playlists_checked(cache_dir, &seeded) {
+            return SeedAction::Nothing;
+        }
+        write_seed_flag(
+            cache_dir,
+            SEED_FILE,
+            format!("{{\"free_iptv_seeded\":true,\"seeded_at\":{now}}}"),
+        );
+        write_seed_flag(
+            cache_dir,
+            SPORTS_PRESETS_SEED_FILE,
+            format!("{{\"sports_presets_seeded\":true,\"seeded_at\":{now}}}"),
+        );
+        return SeedAction::Seed;
+    }
+    if playlists.is_empty()
+        && prior
+        && !iptv_file(cache_dir).exists()
+        && !cache_dir.join(LEGACY_IPTV_FILE).exists()
+    {
+        // Prior state exists somewhere else (legacy sibling dir) but
+        // migration has not copied it into this dir yet. Creating a
+        // playlist file here would block that migration and hide the
+        // user's playlists, so do nothing — no flags either, so the
+        // append still happens on the first launch after migration.
+        return SeedAction::Nothing;
+    }
+    // Existing install: append the newer presets once. (A user who
+    // never touched IPTV before the Free IPTV seed existed and has
+    // no state file at all takes the fresh path above instead.)
+    let mut added = 0usize;
+    if !sports_flag {
+        for preset in &SPORTS_PRESETS[1..] {
+            if find_preset(&playlists, preset).is_none() {
+                playlists.push(preset_playlist(preset, now));
+                added += 1;
             }
-            write_seed_flag(cache_dir, now_secs());
-            SeedAction::Seed
         }
-        SeedAction::MarkOnly => {
-            write_seed_flag(cache_dir, now_secs());
-            SeedAction::MarkOnly
-        }
-        SeedAction::Nothing => SeedAction::Nothing,
+    }
+    if added > 0 && !save_playlists_checked(cache_dir, &playlists) {
+        // Unwritable app-data: leave flags unset so a later launch
+        // can try again; nothing was changed on disk.
+        return SeedAction::Nothing;
+    }
+    if !free_flag {
+        write_seed_flag(
+            cache_dir,
+            SEED_FILE,
+            format!("{{\"free_iptv_seeded\":true,\"seeded_at\":{now}}}"),
+        );
+    }
+    if !sports_flag {
+        write_seed_flag(
+            cache_dir,
+            SPORTS_PRESETS_SEED_FILE,
+            format!("{{\"sports_presets_seeded\":true,\"seeded_at\":{now}}}"),
+        );
+    }
+    if added > 0 {
+        SeedAction::AppendPresets(added)
+    } else {
+        SeedAction::MarkOnly
     }
 }
 
 /// Normalise a playlist URL for identity comparison (only used to
-/// recognise the seeded Free IPTV playlist, never for fetching).
+/// recognise preset playlists, never for fetching).
 /// Trimmed; scheme and host lowercased (both case-insensitive); a
 /// default port (`:443` https, `:80` http) dropped; trailing `/`s
 /// on the path stripped; any `#fragment` dropped. The path and
@@ -506,18 +646,52 @@ fn normalize_playlist_url(raw: &str) -> String {
     }
 }
 
-/// Is this playlist the seeded Free IPTV one? Matched by normalised
-/// URL on an M3U playlist — never by name, so renaming it (or
+/// The preset this playlist is, if any. Matched by normalised URL
+/// on an M3U playlist — never by name, so renaming a preset (or
 /// re-adding the same URL under another name) still counts as
-/// present and restore never duplicates it, while a playlist merely
-/// *named* "Free IPTV" with a different URL does not block restore.
-fn is_free_iptv_playlist(pl: &IptvPlaylist) -> bool {
-    pl.kind == "m3u" && normalize_playlist_url(&pl.url) == normalize_playlist_url(FREE_IPTV_URL)
+/// present and seeding/restore never duplicate it, while a playlist
+/// merely *named* like a preset with a different URL does not
+/// block restore.
+fn playlist_preset_key(pl: &IptvPlaylist) -> Option<&'static str> {
+    if pl.kind != "m3u" {
+        return None;
+    }
+    let url = normalize_playlist_url(&pl.url);
+    SPORTS_PRESETS
+        .iter()
+        .find(|preset| normalize_playlist_url(preset.url) == url)
+        .map(|preset| preset.key)
 }
 
-/// The existing Free IPTV playlist, if any (see above).
-fn find_free_iptv(playlists: &[IptvPlaylist]) -> Option<&IptvPlaylist> {
-    playlists.iter().find(|pl| is_free_iptv_playlist(pl))
+fn preset_by_key(key: &str) -> Option<&'static SportsPreset> {
+    SPORTS_PRESETS.iter().find(|preset| preset.key == key)
+}
+
+/// The existing copy of a preset, if any (see above).
+fn find_preset<'a>(
+    playlists: &'a [IptvPlaylist],
+    preset: &SportsPreset,
+) -> Option<&'a IptvPlaylist> {
+    playlists
+        .iter()
+        .find(|pl| playlist_preset_key(pl) == Some(preset.key))
+}
+
+/// Presets with no playlist present, in preset order — what the
+/// IPTV page offers restore rows for.
+fn missing_presets(playlists: &[IptvPlaylist]) -> Vec<&'static SportsPreset> {
+    SPORTS_PRESETS
+        .iter()
+        .filter(|preset| find_preset(playlists, preset).is_none())
+        .collect()
+}
+
+/// A missing preset as the frontend sees it (restore row content).
+#[derive(Debug, Clone, Serialize)]
+pub struct PresetView {
+    pub key: String,
+    pub title: String,
+    pub description: String,
 }
 
 /// Seconds for an update-interval value; `None` = never auto-refresh.
@@ -1676,12 +1850,11 @@ async fn refresh_playlist_catalog(
 }
 
 /// Is a playlist due an auto-refresh? Enabled, has an update
-/// interval, and either never fetched (`updated_at == 0` — the seeded
-/// Free IPTV playlist before its first fetch, or after an offline
-/// first launch) or the interval has elapsed since the last fetch.
-/// User-added playlists always carry a real `updated_at` from their
-/// add-time fetch, so the never-fetched case only ever fires for the
-/// seed. A failed fetch leaves `updated_at` at 0, so the next
+/// interval, and either never fetched (`updated_at == 0` — a seeded
+/// preset before its first fetch, or after an offline first launch)
+/// or the interval has elapsed since the last fetch. User-added
+/// playlists always carry a real `updated_at` from their add-time
+/// fetch, so the never-fetched case only ever fires for presets. A failed fetch leaves `updated_at` at 0, so the next
 /// list/browse open tries once more — user-driven, never a loop.
 pub fn refresh_due(pl: &IptvPlaylist, now: u64) -> bool {
     pl.enabled
@@ -1757,10 +1930,10 @@ pub struct XtreamForm {
 /// playlist; name / URL / User-Agent / on-off ("Turn on playlist",
 /// the row checkbox's replacement) come from the form. Pure — the caller
 /// re-validates the copy (fetch + parse) before persisting it, so a
-/// failed edit never touches the stored playlist. Editing the seeded
-/// Free IPTV playlist's URL away from the iptv-org sports URL makes
-/// `is_free_iptv_playlist` stop matching it, so the Restore Free IPTV
-/// row may reappear — intended, same as deleting it.
+/// failed edit never touches the stored playlist. Editing a preset's
+/// URL away from the preset URL makes `playlist_preset_key` stop
+/// matching it, so its restore row may reappear — intended, same as
+/// deleting it.
 fn apply_m3u_edit(
     existing: &IptvPlaylist,
     title: &str,
@@ -2052,36 +2225,77 @@ pub async fn iptv_add_m3u_text(
     Ok(pl.to_public())
 }
 
-/// Restore the seeded Free IPTV playlist on the user's explicit
-/// click (the IPTV page shows the row only while it is absent).
-/// Re-adds exactly what the seed created — ordinary M3U playlist,
-/// "Free IPTV", weekly update, turned on — and refreshes it right
-/// away so the channel count populates. The refresh is best-effort:
-/// offline, the entry is still restored with `updated_at: 0`, so the
-/// next playlist-list open auto-refreshes it (`refresh_due`), same
-/// as an offline first launch. Idempotent: if a playlist with the
-/// Free IPTV URL already exists (renamed copy included) it is
-/// returned unchanged and nothing is duplicated. The seed flag is
-/// deliberately untouched — seed-once stays seed-once, deleting a
-/// restored copy never auto-reseeds, and restore is never automatic.
+/// Presets missing from the user's playlists, in preset order.
+/// The IPTV page renders one restore row per entry; Rust owns the
+/// preset list, so names/descriptions never live in the frontend.
+/// A corrupt playlist file reports every preset missing for display
+/// only — `iptv_restore_preset` still refuses to write over it.
 #[tauri::command]
-pub async fn iptv_restore_free_iptv(
+pub async fn iptv_missing_presets(
     state: State<'_, crate::AppState>,
-) -> Result<IptvPlaylistView, String> {
+) -> Result<Vec<PresetView>, String> {
     let playlists = load_playlists(&state.cache_dir);
-    if let Some(existing) = find_free_iptv(&playlists) {
+    Ok(missing_presets(&playlists)
+        .into_iter()
+        .map(|preset| PresetView {
+            key: preset.key.to_string(),
+            title: preset.title.to_string(),
+            description: preset.description.to_string(),
+        })
+        .collect())
+}
+
+/// Restore one sports preset on the user's explicit click (the IPTV
+/// page shows a row only while that preset is absent). Re-adds
+/// exactly what the seed created — ordinary M3U playlist, daily
+/// update, turned on — and refreshes it right away so the channel
+/// count populates. The refresh is best-effort: offline, the entry
+/// is still restored with `updated_at: 0`, so the next playlist-list
+/// open auto-refreshes it (`refresh_due`), same as an offline first
+/// launch. Idempotent: if a playlist with the preset URL already
+/// exists (renamed copy included) it is returned unchanged and
+/// nothing is duplicated. The seed flags are deliberately untouched
+/// — seed-once stays seed-once, deleting a restored copy never
+/// auto-reseeds, and restore is never automatic. A corrupt playlist
+/// file is never overwritten: the restore is refused instead.
+#[tauri::command]
+pub async fn iptv_restore_preset(
+    state: State<'_, crate::AppState>,
+    key: String,
+) -> Result<IptvPlaylistView, String> {
+    let preset = preset_by_key(&key).ok_or_else(|| "unknown preset".to_string())?;
+    let playlists = match load_playlists_strict(&state.cache_dir) {
+        PlaylistLoad::Ok(list) => list,
+        PlaylistLoad::Missing => Vec::new(),
+        PlaylistLoad::Corrupt => {
+            return Err(
+                "your saved playlists could not be read, so nothing was changed".to_string(),
+            )
+        }
+    };
+    if let Some(existing) = find_preset(&playlists, preset) {
         return Ok(existing.to_public());
     }
-    let mut pl = free_iptv_playlist(now_secs());
+    let mut pl = preset_playlist(preset, now_secs());
     let _ = refresh_playlist_catalog(&state, &mut pl).await;
     // Reload before saving: the refresh awaited, so re-check for a
     // copy added in the meantime rather than duplicating it.
-    let mut playlists = load_playlists(&state.cache_dir);
-    if let Some(existing) = find_free_iptv(&playlists) {
+    let mut playlists = match load_playlists_strict(&state.cache_dir) {
+        PlaylistLoad::Ok(list) => list,
+        PlaylistLoad::Missing => Vec::new(),
+        PlaylistLoad::Corrupt => {
+            return Err(
+                "your saved playlists could not be read, so nothing was changed".to_string(),
+            )
+        }
+    };
+    if let Some(existing) = find_preset(&playlists, preset) {
         return Ok(existing.to_public());
     }
     playlists.push(pl.clone());
-    save_playlists(&state.cache_dir, &playlists);
+    if !save_playlists_checked(&state.cache_dir, &playlists) {
+        return Err("could not save the restored playlist".to_string());
+    }
     Ok(pl.to_public())
 }
 
@@ -2917,7 +3131,7 @@ mod tests {
     }
 
     fn user_playlist() -> IptvPlaylist {
-        let mut pl = free_iptv_playlist(1_764_600_000);
+        let mut pl = preset_playlist(&SPORTS_PRESETS[0], 1_764_600_000);
         pl.id = "pl-user".to_string();
         pl.title = "My Playlist".to_string();
         pl.url = "https://example.invalid/mine.m3u".to_string();
@@ -2927,86 +3141,173 @@ mod tests {
     }
 
     #[test]
-    fn seed_decision_matrix() {
-        // Flag set: never again, whatever the list looks like.
-        assert_eq!(seed_decision(true, 0, false), SeedAction::Nothing);
-        assert_eq!(seed_decision(true, 3, true), SeedAction::Nothing);
-        // Fresh install: seed.
-        assert_eq!(seed_decision(false, 0, false), SeedAction::Seed);
-        // Existing playlists, no flag: mark only, no surprise extra.
-        assert_eq!(seed_decision(false, 1, true), SeedAction::MarkOnly);
-        assert_eq!(seed_decision(false, 5, false), SeedAction::MarkOnly);
-        // Prior state but empty list (deleted everything before this
-        // feature, or a migrated empty file): mark only.
-        assert_eq!(seed_decision(false, 0, true), SeedAction::MarkOnly);
-    }
-
-    #[test]
-    fn fresh_install_seeds_once_and_deletion_is_permanent() {
+    fn fresh_install_seeds_all_presets_once_and_deletion_is_permanent() {
         let dir = seed_test_dir("fresh");
-        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Seed);
+        assert_eq!(ensure_preset_seeds(&dir, false), SeedAction::Seed);
         let playlists = load_playlists(&dir);
-        assert_eq!(playlists.len(), 1);
-        let pl = &playlists[0];
-        assert_eq!(pl.title, FREE_IPTV_TITLE);
-        assert_eq!(pl.kind, "m3u");
-        assert_eq!(pl.url, FREE_IPTV_URL);
-        assert!(pl.enabled);
-        assert_eq!(pl.update_interval, "weekly");
-        // Never fetched yet: count fills on first list open.
-        assert_eq!(pl.count, 0);
-        assert_eq!(pl.updated_at, 0);
+        assert_eq!(playlists.len(), 3);
+        // Preset order, ordinary M3U fields, never fetched yet
+        // (count fills on first list open via refresh_due).
+        for (pl, preset) in playlists.iter().zip(SPORTS_PRESETS.iter()) {
+            assert_eq!(pl.title, preset.title);
+            assert_eq!(pl.kind, "m3u");
+            assert_eq!(pl.url, preset.url);
+            assert!(pl.enabled);
+            assert!(pl.enable_channels);
+            assert!(!pl.enable_movies);
+            assert!(!pl.enable_series);
+            assert!(pl.load_epg);
+            assert_eq!(pl.stream_type, "m3u8");
+            assert_eq!(pl.update_interval, "daily");
+            assert_eq!(pl.count, 0);
+            assert_eq!(pl.updated_at, 0);
+            assert_eq!(pl.to_public().preset_key.as_deref(), Some(preset.key));
+        }
         assert!(dir.join(SEED_FILE).exists());
-        // Relaunch: no duplicate.
-        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
-        assert_eq!(load_playlists(&dir).len(), 1);
-        // User deletes Free IPTV (and with it, all playlists):
-        // relaunch must not bring it back.
+        assert!(dir.join(SPORTS_PRESETS_SEED_FILE).exists());
+        assert!(missing_presets(&playlists).is_empty());
+        // Relaunch: no duplicates.
+        assert_eq!(ensure_preset_seeds(&dir, false), SeedAction::Nothing);
+        assert_eq!(load_playlists(&dir).len(), 3);
+        // User deletes every preset: relaunch must not bring any back.
         save_playlists(&dir, &[]);
-        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
+        assert_eq!(ensure_preset_seeds(&dir, false), SeedAction::Nothing);
         assert!(load_playlists(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn existing_playlists_are_marked_without_seeding() {
-        let dir = seed_test_dir("existing");
+    fn existing_user_gets_new_presets_appended_once_order_preserved() {
+        // v0.4.3 user: Free IPTV seed flag set, own playlist first,
+        // Free IPTV second. Upgrade appends the two new presets
+        // after them, existing entries and order untouched.
+        let dir = seed_test_dir("existing-append");
+        let free = preset_playlist(&SPORTS_PRESETS[0], 1_764_600_000);
+        save_playlists(&dir, &[user_playlist(), free]);
+        std::fs::write(dir.join(SEED_FILE), "{}").unwrap();
+        assert_eq!(
+            ensure_preset_seeds(&dir, true),
+            SeedAction::AppendPresets(2)
+        );
+        let playlists = load_playlists(&dir);
+        let titles: Vec<&str> = playlists.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "My Playlist",
+                "Free IPTV",
+                "Streamline Sports",
+                "FreeSports"
+            ]
+        );
+        assert_eq!(playlists[0].count, 42);
+        assert!(dir.join(SPORTS_PRESETS_SEED_FILE).exists());
+        // Second launch adds nothing.
+        assert_eq!(ensure_preset_seeds(&dir, true), SeedAction::Nothing);
+        assert_eq!(load_playlists(&dir).len(), 4);
+        // Deleting the new presets afterwards is permanent.
         save_playlists(&dir, &[user_playlist()]);
-        assert_eq!(ensure_free_iptv_seed(&dir, true), SeedAction::MarkOnly);
-        let playlists = load_playlists(&dir);
-        assert_eq!(playlists.len(), 1);
-        assert_eq!(playlists[0].title, "My Playlist");
-        assert!(dir.join(SEED_FILE).exists());
-        // Even if they later delete everything, no seed appears.
-        save_playlists(&dir, &[]);
-        assert_eq!(ensure_free_iptv_seed(&dir, true), SeedAction::Nothing);
-        assert!(load_playlists(&dir).is_empty());
+        assert_eq!(ensure_preset_seeds(&dir, true), SeedAction::Nothing);
+        assert_eq!(load_playlists(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn prior_empty_or_corrupt_state_does_not_seed() {
-        // Migrated / pre-existing empty list: the user had IPTV state
-        // and chose to have no playlists. Mark only.
+    fn existing_user_who_deleted_free_iptv_does_not_get_it_back() {
+        // Deleted Free IPTV before the upgrade: only the two new
+        // presets are appended, Free IPTV stays deleted (manual
+        // restore only).
+        let dir = seed_test_dir("existing-deleted-free");
+        save_playlists(&dir, &[user_playlist()]);
+        std::fs::write(dir.join(SEED_FILE), "{}").unwrap();
+        assert_eq!(
+            ensure_preset_seeds(&dir, true),
+            SeedAction::AppendPresets(2)
+        );
+        let playlists = load_playlists(&dir);
+        assert!(find_preset(&playlists, &SPORTS_PRESETS[0]).is_none());
+        assert_eq!(missing_presets(&playlists).len(), 1);
+        assert_eq!(missing_presets(&playlists)[0].key, "free-iptv");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_seed_existing_user_appends_new_presets_without_free_iptv() {
+        // Playlists exist but no seed flags at all (pre-v0.4.0 user):
+        // no surprise Free IPTV, the two new presets append once,
+        // both flags are recorded.
+        let dir = seed_test_dir("pre-seed-existing");
+        save_playlists(&dir, &[user_playlist()]);
+        assert_eq!(
+            ensure_preset_seeds(&dir, true),
+            SeedAction::AppendPresets(2)
+        );
+        let playlists = load_playlists(&dir);
+        assert_eq!(playlists.len(), 3);
+        assert!(find_preset(&playlists, &SPORTS_PRESETS[0]).is_none());
+        assert!(dir.join(SEED_FILE).exists());
+        assert!(dir.join(SPORTS_PRESETS_SEED_FILE).exists());
+        assert_eq!(ensure_preset_seeds(&dir, true), SeedAction::Nothing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renamed_same_url_preset_is_not_duplicated_on_upgrade() {
+        // User already added Streamline by hand under another name:
+        // only FreeSports is appended.
+        let dir = seed_test_dir("renamed-preset");
+        let mut mine = preset_playlist(&SPORTS_PRESETS[1], 1_764_600_000);
+        mine.title = "My Sports".to_string();
+        mine.url = "HTTPS://CDN.JSDELIVR.NET/gh/streamline-iptv/iptv-playlists@dist/categories/sports.m3u/".to_string();
+        save_playlists(&dir, &[user_playlist(), mine]);
+        std::fs::write(dir.join(SEED_FILE), "{}").unwrap();
+        assert_eq!(
+            ensure_preset_seeds(&dir, true),
+            SeedAction::AppendPresets(1)
+        );
+        let playlists = load_playlists(&dir);
+        assert_eq!(playlists.len(), 3);
+        assert_eq!(playlists[1].title, "My Sports");
+        assert_eq!(playlists[2].title, "FreeSports");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prior_empty_state_still_gets_new_presets_once() {
+        // State file present, list empty (deleted everything before
+        // this feature): the new presets still append once — that is
+        // the upgrade offer — then deletion is permanent.
         let dir = seed_test_dir("prior-empty");
         std::fs::write(dir.join(IPTV_FILE), "[]").unwrap();
-        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::MarkOnly);
+        std::fs::write(dir.join(SEED_FILE), "{}").unwrap();
+        assert_eq!(
+            ensure_preset_seeds(&dir, false),
+            SeedAction::AppendPresets(2)
+        );
+        assert_eq!(load_playlists(&dir).len(), 2);
+        save_playlists(&dir, &[]);
+        assert_eq!(ensure_preset_seeds(&dir, false), SeedAction::Nothing);
         assert!(load_playlists(&dir).is_empty());
-        assert!(dir.join(SEED_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
-        // Corrupt state file: never overwritten by a seed.
+    }
+
+    #[test]
+    fn corrupt_state_is_never_overwritten_and_no_flag_recorded() {
         let dir = seed_test_dir("prior-corrupt");
         std::fs::write(dir.join(IPTV_FILE), "{not json").unwrap();
-        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::MarkOnly);
+        assert_eq!(ensure_preset_seeds(&dir, true), SeedAction::Nothing);
         assert_eq!(
             std::fs::read_to_string(dir.join(IPTV_FILE)).unwrap(),
             "{not json"
         );
+        // No flags: once the user repairs the file, seeding can run.
+        assert!(!dir.join(SEED_FILE).exists());
+        assert!(!dir.join(SPORTS_PRESETS_SEED_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn legacy_state_does_not_trigger_duplicate_seed() {
+    fn legacy_state_appends_presets_preserving_legacy_entries() {
         // Pre-rename file in the app-data dir (migration normally
         // copies it across first; the read fallback covers the rest).
         let dir = seed_test_dir("legacy");
@@ -3015,43 +3316,73 @@ mod tests {
             serde_json::to_string(&[user_playlist()]).unwrap(),
         )
         .unwrap();
-        assert_eq!(ensure_free_iptv_seed(&dir, true), SeedAction::MarkOnly);
+        assert_eq!(
+            ensure_preset_seeds(&dir, true),
+            SeedAction::AppendPresets(2)
+        );
         let playlists = load_playlists(&dir);
-        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists.len(), 3);
         assert_eq!(playlists[0].title, "My Playlist");
-        assert!(dir.join(SEED_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
-        // Legacy file present but migration could not copy it (main
-        // reports prior state, this dir is still empty): mark only,
-        // so a later successful migration is not blocked by a seed.
+        // Legacy state exists elsewhere but migration has not copied
+        // it into this dir (main reports prior state, dir is empty):
+        // create nothing and record no flag, so a later successful
+        // migration is not blocked and the append still happens then.
         let dir = seed_test_dir("legacy-blocked");
-        assert_eq!(ensure_free_iptv_seed(&dir, true), SeedAction::MarkOnly);
+        assert_eq!(ensure_preset_seeds(&dir, true), SeedAction::Nothing);
         assert!(!dir.join(IPTV_FILE).exists());
+        assert!(!dir.join(SEED_FILE).exists());
+        assert!(!dir.join(SPORTS_PRESETS_SEED_FILE).exists());
         assert!(load_playlists(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn corrupt_seed_flag_counts_as_seeded() {
+    fn corrupt_seed_flags_count_as_seeded() {
         let dir = seed_test_dir("corrupt-flag");
         std::fs::write(dir.join(SEED_FILE), "garbage").unwrap();
-        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
+        std::fs::write(dir.join(SPORTS_PRESETS_SEED_FILE), "garbage").unwrap();
+        assert_eq!(ensure_preset_seeds(&dir, false), SeedAction::Nothing);
         assert!(load_playlists(&dir).is_empty());
         assert!(!dir.join(IPTV_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn free_iptv_identification_matches_url_not_name() {
-        let seeded = free_iptv_playlist(1_764_600_000);
-        assert!(is_free_iptv_playlist(&seeded));
-        assert!(seeded.to_public().is_free_iptv);
-        // Renamed copy: still present, restore must not duplicate it.
-        let mut renamed = seeded.clone();
-        renamed.title = "Sports (mine)".to_string();
-        assert!(is_free_iptv_playlist(&renamed));
+    fn unwritable_app_data_neither_crashes_nor_sets_flags() {
+        // cache_dir is a regular file: every write under it fails.
+        let dir = seed_test_dir("unwritable");
+        let file_dir = dir.join("not-a-dir");
+        std::fs::write(&file_dir, "x").unwrap();
+        assert_eq!(ensure_preset_seeds(&file_dir, false), SeedAction::Nothing);
+        assert!(!file_dir.join(SEED_FILE).exists());
+        assert!(!file_dir.join(SPORTS_PRESETS_SEED_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_identification_matches_url_not_name() {
+        for preset in SPORTS_PRESETS {
+            let seeded = preset_playlist(preset, 1_764_600_000);
+            assert_eq!(playlist_preset_key(&seeded), Some(preset.key));
+            assert_eq!(seeded.to_public().preset_key.as_deref(), Some(preset.key));
+            // Renamed copy: still present, restore must not duplicate.
+            let mut renamed = seeded.clone();
+            renamed.title = "Sports (mine)".to_string();
+            assert_eq!(playlist_preset_key(&renamed), Some(preset.key));
+            // Name alone is not identity.
+            let mut named_only = user_playlist();
+            named_only.title = preset.title.to_string();
+            assert_eq!(playlist_preset_key(&named_only), None);
+            assert_eq!(named_only.to_public().preset_key, None);
+            // An Xtream entry never counts, whatever its server URL.
+            let mut xtream = seeded.clone();
+            xtream.kind = "xtream".to_string();
+            assert_eq!(playlist_preset_key(&xtream), None);
+        }
         // URL variants a user might paste by hand still count:
         // trailing slash, scheme/host case, default port, padding.
+        let seeded = preset_playlist(&SPORTS_PRESETS[0], 1_764_600_000);
         for url in [
             "https://iptv-org.github.io/iptv/categories/sports.m3u/",
             "HTTPS://IPTV-ORG.GITHUB.IO/iptv/categories/sports.m3u",
@@ -3060,14 +3391,12 @@ mod tests {
         ] {
             let mut pl = seeded.clone();
             pl.url = url.to_string();
-            assert!(is_free_iptv_playlist(&pl), "variant should match: {url}");
+            assert_eq!(
+                playlist_preset_key(&pl),
+                Some("free-iptv"),
+                "variant should match: {url}"
+            );
         }
-        // Name alone is not identity: a "Free IPTV" pointing
-        // elsewhere does not block restore.
-        let mut named_only = user_playlist();
-        named_only.title = FREE_IPTV_TITLE.to_string();
-        assert!(!is_free_iptv_playlist(&named_only));
-        assert!(!named_only.to_public().is_free_iptv);
         // Different path case / scheme / query: different entry.
         for url in [
             "https://iptv-org.github.io/iptv/categories/Sports.m3u",
@@ -3078,45 +3407,50 @@ mod tests {
         ] {
             let mut pl = seeded.clone();
             pl.url = url.to_string();
-            assert!(!is_free_iptv_playlist(&pl), "should not match: {url}");
+            assert_eq!(playlist_preset_key(&pl), None, "should not match: {url}");
         }
-        // An Xtream entry never counts, whatever its server URL.
-        let mut xtream = seeded.clone();
-        xtream.kind = "xtream".to_string();
-        assert!(!is_free_iptv_playlist(&xtream));
-        // find_free_iptv over a mixed list.
-        assert!(find_free_iptv(&[user_playlist()]).is_none());
-        assert!(find_free_iptv(&[]).is_none());
-        let mixed = [user_playlist(), renamed];
-        let found = find_free_iptv(&mixed).expect("renamed copy found");
-        assert_eq!(found.title, "Sports (mine)");
+        // missing_presets over mixed lists, in preset order.
+        assert_eq!(missing_presets(&[]).len(), 3);
+        assert_eq!(missing_presets(&[user_playlist()]).len(), 3);
+        let mut renamed = preset_playlist(&SPORTS_PRESETS[2], 1_764_600_000);
+        renamed.title = "Mine".to_string();
+        let missing = missing_presets(&[user_playlist(), renamed]);
+        let keys: Vec<&str> = missing.iter().map(|p| p.key).collect();
+        assert_eq!(keys, ["free-iptv", "streamline-sports"]);
+        assert!(preset_by_key("freesports").is_some());
+        assert!(preset_by_key("nope").is_none());
     }
 
     #[test]
-    fn restore_recreates_seed_fields_and_stays_seed_once() {
+    fn restore_recreates_preset_fields_and_stays_seed_once() {
         // The restored entry is field-for-field the seed (the command
-        // builds it with free_iptv_playlist), and restoring does not
-        // touch the seed flag: after delete + restore + delete, a
-        // relaunch still does not reseed.
+        // builds it with preset_playlist), for every preset, and
+        // restoring does not touch the seed flags: after delete +
+        // restore + delete, a relaunch still does not reseed.
         let dir = seed_test_dir("restore");
-        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Seed);
-        save_playlists(&dir, &[]); // user deletes Free IPTV
-        let restored = free_iptv_playlist(now_secs());
-        assert_eq!(restored.title, FREE_IPTV_TITLE);
-        assert_eq!(restored.kind, "m3u");
-        assert_eq!(restored.url, FREE_IPTV_URL);
-        assert!(restored.enabled);
-        assert_eq!(restored.update_interval, "weekly");
-        save_playlists(&dir, &[restored]);
-        assert!(find_free_iptv(&load_playlists(&dir)).is_some());
+        assert_eq!(ensure_preset_seeds(&dir, false), SeedAction::Seed);
+        save_playlists(&dir, &[]); // user deletes every preset
+        for preset in SPORTS_PRESETS {
+            let restored = preset_playlist(preset, now_secs());
+            assert_eq!(restored.title, preset.title);
+            assert_eq!(restored.kind, "m3u");
+            assert_eq!(restored.url, preset.url);
+            assert!(restored.enabled);
+            assert_eq!(restored.update_interval, "daily");
+            assert_eq!(restored.count, 0);
+            assert_eq!(restored.updated_at, 0);
+            save_playlists(&dir, std::slice::from_ref(&restored));
+            assert!(find_preset(&load_playlists(&dir), preset).is_some());
+            assert_eq!(missing_presets(&load_playlists(&dir)).len(), 2);
+        }
         save_playlists(&dir, &[]); // deleted again
-        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
+        assert_eq!(ensure_preset_seeds(&dir, false), SeedAction::Nothing);
         assert!(load_playlists(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn xtream_playlist() -> IptvPlaylist {
-        let mut pl = free_iptv_playlist(1_764_600_000);
+        let mut pl = preset_playlist(&SPORTS_PRESETS[0], 1_764_600_000);
         pl.id = "pl-xt".to_string();
         pl.kind = "xtream".to_string();
         pl.title = "My Xtream".to_string();
@@ -3215,17 +3549,17 @@ mod tests {
 
     #[test]
     fn m3u_edit_applies_form_and_preserves_the_rest() {
-        // Free IPTV renamed only: still the Free IPTV playlist
-        // (matched by URL), weekly interval and identity preserved.
-        let seeded = free_iptv_playlist(1_764_600_000);
+        // Free IPTV renamed only: still the Free IPTV preset
+        // (matched by URL), daily interval and identity preserved.
+        let seeded = preset_playlist(&SPORTS_PRESETS[0], 1_764_600_000);
         let renamed = apply_m3u_edit(&seeded, "Sports (mine)", FREE_IPTV_URL, None, true)
             .expect("rename edits");
         assert_eq!(renamed.title, "Sports (mine)");
         assert_eq!(renamed.id, seeded.id);
         assert_eq!(renamed.created_at, seeded.created_at);
-        assert_eq!(renamed.update_interval, "weekly");
+        assert_eq!(renamed.update_interval, "daily");
         assert!(renamed.enabled);
-        assert!(is_free_iptv_playlist(&renamed));
+        assert_eq!(playlist_preset_key(&renamed), Some("free-iptv"));
         // URL edited away: no longer Free IPTV, so Restore may
         // reappear (acceptable, by design) — and a custom User-Agent
         // turns the default-UA flag off, clearing it turns it back on.
@@ -3240,7 +3574,7 @@ mod tests {
         assert_eq!(moved.url, "https://example.invalid/other.m3u");
         assert_eq!(moved.user_agent, "MyPlayer/1.0");
         assert!(!moved.use_default_ua);
-        assert!(!is_free_iptv_playlist(&moved));
+        assert_eq!(playlist_preset_key(&moved), None);
         let cleared = apply_m3u_edit(&moved, "Other sports", &moved.url.clone(), Some(""), false)
             .expect("ua clears");
         assert!(cleared.user_agent.is_empty());
@@ -3257,10 +3591,11 @@ mod tests {
     #[test]
     fn refresh_due_rules() {
         let now = 1_800_000_000;
-        let mut pl = free_iptv_playlist(now);
+        let mut pl = preset_playlist(&SPORTS_PRESETS[0], now);
         // Never fetched (seeded, possibly offline first launch): due.
         assert!(refresh_due(&pl, now));
         // Fetched just now, weekly interval: not due.
+        pl.update_interval = "weekly".to_string();
         pl.updated_at = now;
         assert!(!refresh_due(&pl, now));
         assert!(!refresh_due(&pl, now + 6 * 86_400));
@@ -4067,7 +4402,19 @@ type PingEndpoint = (String, u16);
 
 const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const PING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-const PING_CONCURRENCY: usize = 8;
+/// Max endpoint connects at once across ALL calls. Endpoints are
+/// deduped by host:port, so this is 16 DISTINCT hosts — no single
+/// host ever sees more than one bare connect from a batch.
+const PING_CONCURRENCY: usize = 16;
+
+/// The shared ping budget (see [`PING_CONCURRENCY`]): visible rows
+/// and background prefetch queue on the same FIFO budget instead
+/// of each call spawning its own 16.
+fn ping_budget() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static BUDGET: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(PING_CONCURRENCY)))
+}
 /// Upper bound on ids measured per call; ids past it come back
 /// unknown. The UI asks for visible rows, so this only guards a
 /// pathological caller.
@@ -4195,6 +4542,7 @@ async fn measure_endpoint(ep: PingEndpoint) -> (Option<u32>, crate::net::Health)
 /// catalog yields unknown, never a surprise re-fetch).
 #[tauri::command]
 pub async fn iptv_ping(
+    app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
     playlist_id: String,
     item_ids: Vec<String>,
@@ -4265,11 +4613,29 @@ pub async fn iptv_ping(
             misses = endpoints.clone();
         }
     }
+    // Stream every verdict the moment it lands (cache hits first,
+    // then each endpoint as its connect finishes) so a row's chip
+    // never waits for the slowest host in the batch. All items
+    // sharing the endpoint get the same event payload id-by-id.
+    let emit_endpoint = |ep: &PingEndpoint, ms: Option<u32>, health: crate::net::Health| {
+        for (id, item_ep) in &items {
+            if item_ep.as_ref() == Some(ep) {
+                crate::net::emit_latency_result(
+                    &app,
+                    "iptv",
+                    &playlist_id,
+                    crate::net::ChannelLatency::host(id.clone(), ms, health),
+                );
+            }
+        }
+    };
+    for (ep, (ms, health)) in &results {
+        emit_endpoint(ep, *ms, *health);
+    }
     if !misses.is_empty() {
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(PING_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
         for ep in misses {
-            let semaphore = std::sync::Arc::clone(&semaphore);
+            let semaphore = ping_budget().clone();
             tasks.spawn(async move {
                 // A closed semaphore cannot happen (never closed);
                 // if it did, measuring anyway beats no badge.
@@ -4278,12 +4644,18 @@ pub async fn iptv_ping(
                 (ep, outcome)
             });
         }
-        let now = std::time::Instant::now();
         while let Some(joined) = tasks.join_next().await {
             if let Ok((ep, (ms, health))) = joined {
                 if let Ok(mut cache) = ping_cache().lock() {
-                    ping_cache_store(&mut cache, ep.clone(), ms, health, now);
+                    ping_cache_store(
+                        &mut cache,
+                        ep.clone(),
+                        ms,
+                        health,
+                        std::time::Instant::now(),
+                    );
                 }
+                emit_endpoint(&ep, ms, health);
                 results.insert(ep, (ms, health));
             }
         }
@@ -4502,7 +4874,7 @@ mod catchup_ping_search_tests {
 
     #[test]
     fn archive_window_takes_the_smaller_known_bound() {
-        let mut pl = free_iptv_playlist(0);
+        let mut pl = preset_playlist(&SPORTS_PRESETS[0], 0);
         pl.kind = "xtream".to_string();
         let mut ch = item("live-1", "A", "live", "Sports");
         ch.has_archive = true;
@@ -4755,7 +5127,7 @@ mod catchup_ping_search_tests {
     }
 
     fn fake_xtream_playlist(server: &str) -> IptvPlaylist {
-        let mut pl = free_iptv_playlist(0);
+        let mut pl = preset_playlist(&SPORTS_PRESETS[0], 0);
         pl.kind = "xtream".to_string();
         pl.url = server.to_string();
         pl.username = "fake-user".to_string();

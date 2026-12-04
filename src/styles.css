@@ -360,8 +360,9 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .score-meta { display: flex; align-items: center; gap: 10px; }
 .score-status { color: var(--green); font-size: 13px; font-weight: 700; }
 
-/* settings */
-.settings-wrap { display: flex; flex-direction: column; gap: 16px; max-width: 720px; }
+/* settings — narrow form/settings card columns are centred in the
+   content area (standing rule, 2026-12-04), never left-aligned. */
+.settings-wrap { display: flex; flex-direction: column; gap: 16px; max-width: 720px; margin-inline: auto; }
 .settings-card {
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
   padding: 20px 22px; box-shadow: var(--card-shadow);
@@ -490,8 +491,8 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
    small pencil glyph (inline SVG in app.js, no emoji). */
 .iptv-edit-btn { display: inline-flex; align-items: center; gap: 6px; }
 .iptv-edit-btn svg { flex: none; }
-/* Restore Free IPTV row: same card surface as a playlist row, shown
-   only while the seeded playlist is absent (app.js renderIptvList). */
+/* Restore rows for missing sports presets: same card surface as a
+   playlist row, one per missing preset (app.js renderPresetRestore). */
 .iptv-restore {
   display: flex; align-items: center; gap: 14px;
   background: var(--card); border: 1px solid var(--line);
@@ -503,7 +504,13 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   background: var(--card2); color: var(--muted);
   display: inline-flex; align-items: center; justify-content: center;
 }
-.iptv-form { max-width: 720px; }
+.iptv-form { max-width: 720px; margin-inline: auto; }
+/* Form sub-views only: the title/Back header aligns with the centred
+   form card column (title at the card's left edge, Back at its right
+   edge). List/browser headers stay full-width. */
+#iptvFormM3u .iptv-head, #iptvFormXtream .iptv-head {
+  max-width: 720px; margin-inline: auto; justify-content: space-between;
+}
 .iptv-input {
   grid-row: 1 / span 2; grid-column: 2;
   padding: 9px 12px; border-radius: 10px; min-width: 260px; font-size: 14px;

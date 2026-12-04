@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.3');
+      return Promise.resolve('0.4.4');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -206,18 +206,28 @@ function mockInvoke(cmd, args) {
         status: 'active', epg_urls: [], server_timezone: null, allowed_formats: ['m3u8', 'ts'],
       });
     }
-    case 'iptv_restore_free_iptv':
+    case 'iptv_missing_presets':
+      // Mock list has no preset, so all three restore rows show.
+      return Promise.resolve([
+        { key: 'free-iptv', title: 'Free IPTV', description: 'The free public sports playlist that came with VertexTV is not in your playlists. Restore it to browse its channels again.' },
+        { key: 'streamline-sports', title: 'Streamline Sports', description: 'A free public sports playlist that came with VertexTV is not in your playlists. Restore it to browse its channels again.' },
+        { key: 'freesports', title: 'FreeSports', description: 'A free public sports playlist that came with VertexTV is not in your playlists. Restore it to browse its channels again.' },
+      ]);
+    case 'iptv_restore_preset': {
+      const titles = { 'free-iptv': 'Free IPTV', 'streamline-sports': 'Streamline Sports', freesports: 'FreeSports' };
+      const key = (args && args.key) || 'free-iptv';
       return Promise.resolve({
-        id: 'mock-free', kind: 'm3u', title: 'Free IPTV',
-        url: 'https://example.invalid/free.m3u', username: '', enabled: true,
-        use_default_ua: true, user_agent: '', update_interval: 'weekly',
+        id: 'mock-' + key, kind: 'm3u', title: titles[key] || 'Preset',
+        url: 'https://example.invalid/' + key + '.m3u', username: '', enabled: true,
+        use_default_ua: true, user_agent: '', update_interval: 'daily',
         enable_channels: true, enable_movies: false, enable_series: false,
         stream_type: 'm3u8', archive_duration: 'auto', load_epg: true,
         use_all_guides: true, count: 3, movie_count: 0, series_count: 0,
         updated_at: now, created_at: now, expires_at: null, status: null,
         epg_urls: [], server_timezone: null, allowed_formats: ['m3u8'],
-        is_free_iptv: true,
+        preset_key: key,
       });
+    }
     case 'iptv_delete_playlist':
       return Promise.resolve(null);
     case 'iptv_set_playlist_enabled':
@@ -280,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.3', latest: null, available: false, url: null });
+      return Promise.resolve({ current: '0.4.4', latest: null, available: false, url: null });
     case 'send_notification':
     case 'open_external':
       return Promise.resolve(null);
@@ -452,7 +462,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.3',
+  version: '0.4.4',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // IPTV (v0.3.3): saved playlists, the open browser playlist, the
@@ -2128,7 +2138,7 @@ window.VertexFeatures = {
   blurActiveForPlayer,
   normalizeHealth, aggregateHealth, healthChipState, cardOfflineFor,
   healthEntryFor, latEntryStale, noteStreamHealth, ingestLatResult,
-  measureLatency, latBadgeHtml, sortOptionsByLatency, pickPlayableIndex,
+  measureLatency, latencyProbeOrder, latBadgeHtml, sortOptionsByLatency, pickPlayableIndex,
   channelOptions, buildEventOptions, raceStreams,
 };
 
@@ -3230,15 +3240,67 @@ async function loadIptvPlaylists() {
   }
 }
 
+// Restore rows for missing sports presets. Rust owns the preset
+// list (iptv_missing_presets, matched by normalised URL), so this
+// only renders what Rust reports missing — one row per preset, same
+// card surface as a playlist row. Deleting a preset is never
+// auto-undone; these rows are the manual way back. The token guards
+// against a stale async render overwriting a newer list.
+let presetRestoreToken = 0;
+async function renderPresetRestore() {
+  const token = ++presetRestoreToken;
+  let missing = [];
+  try {
+    missing = await invoke('iptv_missing_presets');
+  } catch (_) {
+    missing = [];
+  }
+  if (token !== presetRestoreToken) return;
+  els.iptvRestore.innerHTML = '';
+  (Array.isArray(missing) ? missing : []).forEach((preset) => {
+    const row = document.createElement('div');
+    row.className = 'iptv-restore';
+    row.innerHTML = `
+      <span class="iptv-restore-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 2.64-6.36L3 8"/><path d="M3 3v5h5"/></svg></span>
+      <span class="iptv-row-main">
+        <span class="iptv-row-name">${esc(preset.title)}</span>
+        <span class="iptv-row-sub">${esc(preset.description)}</span>
+      </span>
+      <button class="btn primary iptv-row-btn" type="button">Restore ${esc(preset.title)}</button>`;
+    const btn = row.querySelector('button');
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = 'Restoring…';
+      try {
+        // Rust re-adds the preset (daily, on) and refreshes it
+        // before returning, so the channel count is already filled.
+        // Idempotent — an existing copy is returned, not duplicated.
+        const restored = await invoke('iptv_restore_preset', { key: preset.key });
+        if (!state.iptv.playlists.some((pl) => pl.id === restored.id)) {
+          state.iptv.playlists.unshift(restored);
+        }
+        renderIptvList();
+        els.iptvStatus.textContent = iptvStatusLine();
+        toast(restored.count
+          ? `${preset.title} restored — ${restored.count} channels.`
+          : `${preset.title} restored. Its channels load on the next refresh.`);
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = 'Restore ' + preset.title;
+        toast(`Could not restore ${preset.title}: ` + (e && e.message ? e.message : e));
+      }
+    });
+    els.iptvRestore.appendChild(row);
+  });
+}
+
 function renderIptvList() {
   const list = state.iptv.playlists;
   els.iptvEmpty.classList.toggle('hidden', list.length > 0);
-  // Restore Free IPTV row: only while no playlist is the seeded one.
-  // Rust flags it (is_free_iptv, matched by normalised URL), so a
-  // renamed copy counts as present and is never duplicated. The row
-  // starts hidden in the HTML and render only runs after a load, so
-  // it never flashes before the playlists are known.
-  els.iptvRestore.classList.toggle('hidden', list.some((p) => p.is_free_iptv));
+  // Restore rows for missing sports presets (rendered from Rust's
+  // preset list; matched by normalised URL there, so a renamed copy
+  // counts as present and is never duplicated).
+  renderPresetRestore();
   els.iptvListBody.innerHTML = '';
   const frag = document.createDocumentFragment();
   list.forEach((pl) => {
@@ -3762,18 +3824,21 @@ function renderIptvBrowse() {
 // unknown. Online/unknown stay unobtrusive; only offline shouts,
 // and only in monochrome (no red/orange).
 //
-// Measurement discipline (unchanged from the latency badges, now
-// carrying health too): only rendered + viewport-visible chips,
-// one batch in flight per source, 5-minute JS cache (unknown
-// results cached too, so an inconclusive probe is not hammered;
-// a result the backend left partially unchecked retries after
-// 15 s instead), re-measure on page enter (stale only), on
-// scroll, when the tab becomes visible again, and every 5 minutes
-// while a badge page (or global search) is visible. Chips and
-// card muting update in place — never a re-render, never blocking
-// one. The backend mirrors the cache/TTL and does the actual
-// probing (per-stream manifest checks for Krira, host-level TCP
-// for IPTV — never a stream fetch, never an Xtream slot).
+// Measurement discipline: probing starts the instant a badge page
+// or playlist renders (no debounce/idle wait), visible chips first
+// then the rest of the rendered grid as background prefetch, one
+// pass in flight per source, 5-minute JS cache (unknown results
+// cached too, so an inconclusive probe is not hammered; a partial
+// or partially-unchecked result retries after 15 s instead),
+// re-measure on page enter (stale only — fresh cache paints
+// instantly), on scroll, when the tab becomes visible again, and
+// every 5 minutes while a badge page (or global search) is
+// visible. Results stream back per card (latency:result events)
+// and chips/card muting update in place the moment each lands —
+// never a re-render, never a batch wait. The backend mirrors the
+// cache/TTL and does the actual probing (per-stream manifest
+// checks for Krira, host-level TCP for IPTV — never a stream
+// fetch, never an Xtream slot).
 const LAT_TTL_MS = 5 * 60 * 1000;
 const LAT_RETRY_MS = 15 * 1000;
 const latCache = new Map(); // kind:playlistId:id -> { ms, health, streams, at, complete }
@@ -3931,20 +3996,42 @@ function updateLatBadges(kind, playlistId, id) {
   });
 }
 // Ingest one backend result into the cache + repaint its badges.
+// Results stream in per card (latency:result events) as each probe
+// lands; a `partial` snapshot still has streams in flight, so it
+// merges over the previous entry instead of replacing it — a
+// checked stream verdict is never downgraded back to unchecked,
+// and a late partial never overwrites a fresh final result (event
+// vs invoke-return ordering is not guaranteed).
 function ingestLatResult(kind, playlistId, r) {
   if (!r || r.id == null) return;
-  const streams = Array.isArray(r.streams) ? r.streams : [];
+  const key = latKey(kind, playlistId, r.id);
+  const prev = latCache.get(key);
+  const partial = r.partial === true;
+  if (partial && prev && prev.complete && Date.now() - prev.at < LAT_RETRY_MS) return;
+  let streams = Array.isArray(r.streams) ? r.streams : [];
+  if (partial && prev && Array.isArray(prev.streams) && prev.streams.length) {
+    streams = streams.map((st, i) => {
+      const old = prev.streams[i];
+      return st && st.checked === false && old && old.checked !== false ? old : st;
+    });
+    if (prev.streams.length > streams.length) {
+      streams = streams.concat(prev.streams.slice(streams.length));
+    }
+  }
+  const agg = streams.length ? aggregateHealth(streams) : null;
   const entry = {
-    ms: r.ms != null && isFinite(r.ms) ? r.ms : null,
-    health: normalizeHealth(r.health),
+    ms: agg ? agg.ms : (r.ms != null && isFinite(r.ms) ? r.ms : null),
+    health: agg ? agg.health : normalizeHealth(r.health),
     streams,
     at: Date.now(),
+    partial,
     // IPTV host results are always complete; a Krira result is
-    // complete only when every stream was actually checked.
-    complete: kind === 'iptv'
-      || (streams.length > 0 && streams.every((st) => st.checked !== false)),
+    // complete only when every stream was actually checked and
+    // the snapshot is not partial.
+    complete: !partial && (kind === 'iptv'
+      || (streams.length > 0 && streams.every((st) => st.checked !== false))),
   };
-  latCache.set(latKey(kind, playlistId, r.id), entry);
+  latCache.set(key, entry);
   updateLatBadges(kind, playlistId, r.id);
 }
 // A race/player verdict for one Krira stream updates the card
@@ -3994,43 +4081,66 @@ function chunks(list, n) {
   return out;
 }
 
+// Probe order for one measure pass: visible ids first (DOM order),
+// then the rest of the rendered grid as background prefetch, deduped
+// and capped. The backend queues probes FIFO on one shared budget,
+// so this order is the priority order — visible chips fill first,
+// scrolling then usually finds values already cached.
+function latencyProbeOrder(visibleIds, prefetchIds, cap) {
+  const seen = new Set();
+  const out = [];
+  for (const id of [...visibleIds, ...prefetchIds]) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
 async function measureLatency(force) {
   if (document.hidden || isFullOpen()) return;
   const now = Date.now();
-  const kriraIds = new Set();
-  const iptvByPlaylist = new Map();
+  const kriraVisible = [];
+  const kriraPrefetch = [];
+  const iptvByPlaylist = new Map(); // pid -> { visible: [], prefetch: [] }
   document.querySelectorAll('[data-lat-badge]').forEach((el) => {
     if (el.closest && el.closest('.hidden')) return;
     const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-    if (r && (r.bottom < -200 || r.top > (window.innerHeight || 800) + 200)) return;
+    const visible = !r || (r.bottom >= -200 && r.top <= (window.innerHeight || 800) + 200);
     const kind = el.dataset.latKind;
     const pid = el.dataset.latPlaylist || '';
     const id = el.dataset.latId;
     const hit = healthEntryFor(kind, pid, id);
     if (hit && !latEntryStale(hit, now, force)) {
+      // Fresh cache paints instantly (page revisit) — no probe.
       paintLatBadge(el, hit);
       return;
     }
-    if (kind === 'krira') kriraIds.add(id);
+    if (kind === 'krira') (visible ? kriraVisible : kriraPrefetch).push(id);
     else {
-      if (!iptvByPlaylist.has(pid)) iptvByPlaylist.set(pid, new Set());
-      iptvByPlaylist.get(pid).add(id);
+      if (!iptvByPlaylist.has(pid)) iptvByPlaylist.set(pid, { visible: [], prefetch: [] });
+      iptvByPlaylist.get(pid)[visible ? 'visible' : 'prefetch'].push(id);
     }
   });
   const jobs = [];
-  if (kriraIds.size) {
+  // Krira: visible + up to ~2 more screenfuls of prefetch per pass
+  // (the whole 142-channel grid fills over a couple of passes /
+  // scrolls, all cached for 5 minutes). Chunks go out CONCURRENTLY
+  // in priority order — results stream back per card via
+  // latency:result events, so no chip waits for a batch; the
+  // backend's shared budget + per-host cap bound the real load.
+  const kriraIds = latencyProbeOrder(kriraVisible, kriraPrefetch, 160);
+  if (kriraIds.length) {
     if (latInFlight.krira) latPending = true;
     else {
       latInFlight.krira = true;
       jobs.push((async () => {
         try {
-          // 24 channels per call: every stream is probed now, and
-          // the backend caps stream probes per call — smaller
-          // chunks keep one call from queueing a whole grid.
-          for (const chunk of chunks([...kriraIds], 24)) {
+          await Promise.all(chunks(kriraIds, 64).map(async (chunk) => {
             const res = await invoke('channel_latency', { channelIds: chunk });
             (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('krira', '', r));
-          }
+          }));
         } catch { /* chips keep their last verdict */ } finally {
           latInFlight.krira = false;
           if (latPending) { latPending = false; scheduleLatencyMeasure(); }
@@ -4038,18 +4148,20 @@ async function measureLatency(force) {
       })());
     }
   }
-  if (iptvByPlaylist.size) {
+  const iptvWork = [...iptvByPlaylist.entries()]
+    .map(([pid, g]) => [pid, latencyProbeOrder(g.visible, g.prefetch, 400)])
+    .filter(([, ids]) => ids.length);
+  if (iptvWork.length) {
     if (latInFlight.iptv) latPending = true;
     else {
       latInFlight.iptv = true;
       jobs.push((async () => {
         try {
-          for (const [pid, ids] of iptvByPlaylist) {
-            for (const chunk of chunks([...ids], 80)) {
+          await Promise.all(iptvWork.flatMap(([pid, ids]) =>
+            chunks(ids, 200).map(async (chunk) => {
               const res = await invoke('iptv_ping', { playlistId: pid, itemIds: chunk });
               (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('iptv', pid, r));
-            }
-          }
+            })));
         } catch { /* chips keep their last verdict */ } finally {
           latInFlight.iptv = false;
           if (latPending) { latPending = false; scheduleLatencyMeasure(); }
@@ -4059,7 +4171,33 @@ async function measureLatency(force) {
   }
   await Promise.all(jobs);
 }
-const scheduleLatencyMeasure = debounce(() => { measureLatency(false); }, 60);
+// Probing starts the instant a badge page renders: same-tick calls
+// coalesce into one microtask, no debounce delay. (Scroll keeps a
+// short debounce below so a fast fling does not re-scan per frame.)
+let latScheduleQueued = false;
+function scheduleLatencyMeasure() {
+  if (latScheduleQueued) return;
+  latScheduleQueued = true;
+  const run = () => {
+    latScheduleQueued = false;
+    measureLatency(false);
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(run);
+  else Promise.resolve().then(run);
+}
+// Streamed per-card results: each chip repaints the moment its
+// probe lands, long before the batch invoke returns.
+try {
+  const listen = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
+  if (typeof listen === 'function') {
+    const p = listen('latency:result', (e) => {
+      const payload = (e && e.payload) || e || {};
+      if (!payload.result) return;
+      ingestLatResult(payload.kind || 'krira', payload.playlistId || '', payload.result);
+    });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  }
+} catch { /* no event bridge — batch return still ingests */ }
 // Periodic refresh: every TTL while a badge surface is visible,
 // force re-probing the viewport (the backend cache expires on
 // the same TTL, so this is one probe per stream per 5 minutes).
@@ -4072,7 +4210,7 @@ setInterval(() => {
   }
 }, LAT_TTL_MS);
 if (els.mainScroll) {
-  els.mainScroll.addEventListener('scroll', debounce(() => scheduleLatencyMeasure(), 300), { passive: true });
+  els.mainScroll.addEventListener('scroll', debounce(() => scheduleLatencyMeasure(), 120), { passive: true });
 }
 // Coming back to the window re-checks stale chips (fresh ones
 // stay cached — no probe storm on every alt-tab).
@@ -4668,9 +4806,9 @@ function iptvShowForm(which) {
 }
 
 // Edit: the same form as New, prefilled from the playlist's public
-// view (which never carries a password). Free IPTV edits like any
-// other M3U playlist; if its URL is edited away from the seeded one,
-// the Restore Free IPTV row may reappear — by design.
+// view (which never carries a password). Presets edit like any
+// other M3U playlist; if a preset's URL is edited away from the
+// preset one, its restore row may reappear — by design.
 function openIptvEdit(pl) {
   iptvResetForms();
   state.iptv.editing = pl.id;
@@ -4722,30 +4860,6 @@ $('btnIptvEmptyXtream').addEventListener('click', () => iptvShowForm('xtream'));
 $('btnM3uCancel').addEventListener('click', () => { iptvResetForms(); iptvGoList(); loadIptvPlaylists(); });
 $('btnXtreamCancel').addEventListener('click', () => { iptvResetForms(); iptvGoList(); loadIptvPlaylists(); });
 $('btnIptvBack').addEventListener('click', () => { iptvGoList(); loadIptvPlaylists(); });
-$('btnIptvRestore').addEventListener('click', async () => {
-  const btn = $('btnIptvRestore');
-  btn.disabled = true;
-  btn.textContent = 'Restoring…';
-  try {
-    // Rust re-adds the seeded playlist (weekly, on) and refreshes it
-    // before returning, so the channel count is already filled. It
-    // is idempotent — an existing copy is returned, not duplicated.
-    const restored = await invoke('iptv_restore_free_iptv');
-    if (!state.iptv.playlists.some((p) => p.id === restored.id)) {
-      state.iptv.playlists.unshift(restored);
-    }
-    renderIptvList();
-    els.iptvStatus.textContent = iptvStatusLine();
-    toast(restored.count
-      ? `Free IPTV restored — ${restored.count} channels.`
-      : 'Free IPTV restored. Its channels load on the next refresh.');
-  } catch (e) {
-    toast('Could not restore Free IPTV: ' + (e && e.message ? e.message : e));
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Restore Free IPTV';
-  }
-});
 els.iptvSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
   state.iptv.kind = b.dataset.kind;
   state.iptv.openGroup = null;
