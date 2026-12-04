@@ -130,9 +130,26 @@ fn migrate_legacy_state(app_data_dir: &std::path::Path) {
 
 fn main() {
     let cache_dir = default_app_data_dir();
+    // Did any playlist state exist before this launch? Checked
+    // before migration (which creates the current file): a current
+    // file, or a legacy file in the pre-rename sibling dir, means
+    // this is not a fresh install and the Free IPTV seed must not
+    // add anything (see iptv::ensure_free_iptv_seed).
+    let had_prior_iptv_state = cache_dir.join("vertex_iptv.json").exists()
+        || cache_dir
+            .parent()
+            .map(|p| p.join(LEGACY_IDENTIFIER).join("krira_iptv.json").exists())
+            .unwrap_or(false);
     // Before any state is read: carry IPTV playlists + device state
     // across the v0.4.0 rename (no-op once migrated).
     migrate_legacy_state(&cache_dir);
+    // First launch only: pre-add the free public "Free IPTV"
+    // playlist so the IPTV section is not empty. Seed-once — the
+    // flag file makes a user deletion permanent, and existing users
+    // (playlists or any prior state) only get the flag recorded.
+    if iptv::ensure_free_iptv_seed(&cache_dir, had_prior_iptv_state) == iptv::SeedAction::Seed {
+        println!("[vertex] seeded the Free IPTV playlist");
+    }
     let proxy = Arc::new(ProxyState::new());
     let proxy_for_setup = Arc::clone(&proxy);
     let resolver_state = resolve::load_device_state(&cache_dir);
@@ -171,6 +188,7 @@ fn main() {
             iptv::iptv_list_playlists,
             iptv::iptv_add_m3u,
             iptv::iptv_add_m3u_text,
+            iptv::iptv_restore_free_iptv,
             iptv::iptv_add_xtream,
             iptv::iptv_delete_playlist,
             iptv::iptv_set_playlist_enabled,

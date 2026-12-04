@@ -15,6 +15,14 @@
 //! Before the v0.4.0 rename the file was `krira_iptv.json` under the
 //! old app identifier; `main.rs` copies it across on first launch and
 //! `load_playlists` still reads the legacy name as a fallback.
+//! On first launch a free public playlist ("Free IPTV", the iptv-org
+//! sports playlist) is seeded once so the IPTV section is not empty
+//! for new users — see `ensure_free_iptv_seed`. It is an ordinary M3U
+//! playlist afterwards (refresh / on-off / delete / browse / play).
+//! Deleting it never auto-reseeds; the IPTV page offers a manual
+//! "Restore Free IPTV" row while it is absent
+//! (`iptv_restore_free_iptv`, matched by URL, not name).
+//!
 //! Channel lists are NEVER written to disk: they are fetched fresh on
 //! open/refresh and kept only in the in-memory catalog cache in
 //! `AppState` (the same rule as the feed M3U cache in `resolve.rs` —
@@ -153,6 +161,13 @@ pub struct IptvPlaylistView {
     pub epg_urls: Vec<String>,
     pub server_timezone: Option<String>,
     pub allowed_formats: Vec<String>,
+    /// True when this playlist is the seeded Free IPTV one, matched
+    /// by URL (see `is_free_iptv_playlist`) so a user-renamed copy
+    /// still counts. The frontend uses it only to decide whether the
+    /// "Restore Free IPTV" row shows; computed here so the URL and
+    /// its normalisation live in one place.
+    #[serde(default)]
+    pub is_free_iptv: bool,
 }
 
 impl IptvPlaylist {
@@ -184,6 +199,7 @@ impl IptvPlaylist {
             epg_urls: self.epg_urls.clone(),
             server_timezone: self.server_timezone.clone(),
             allowed_formats: self.allowed_formats.clone(),
+            is_free_iptv: is_free_iptv_playlist(self),
         }
     }
 }
@@ -277,6 +293,201 @@ pub fn save_playlists(cache_dir: &Path, playlists: &[IptvPlaylist]) {
         iptv_file(cache_dir),
         serde_json::to_string(playlists).unwrap_or_default(),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Free IPTV seed (first launch only)
+// ---------------------------------------------------------------------------
+
+/// The seeded playlist's name. No UI special-casing anywhere: it is
+/// listed, refreshed, browsed, played and deleted like any other M3U
+/// playlist.
+pub const FREE_IPTV_TITLE: &str = "Free IPTV";
+/// iptv-org's public sports playlist (github.com/iptv-org/iptv,
+/// published in its PLAYLISTS.md). Chosen over the full index.m3u
+/// (measured 2026-12-04: ~11,466 channels / 2.64 MB / 192 groups vs
+/// ~523 channels / 134 KB here): this is a sports app, the small file
+/// seeds and refreshes fast even on a slow connection, and the
+/// channel browser stays browsable (the index's biggest group alone
+/// renders ~2,700 cards). The `#EXTM3U` header's XMLTV URL is stored
+/// in `epg_urls` on first fetch, like any M3U playlist.
+const FREE_IPTV_URL: &str = "https://iptv-org.github.io/iptv/categories/sports.m3u";
+/// Seed-once flag, a sidecar next to `vertex_iptv.json` rather than a
+/// wrapper around it: the playlist file keeps its bare-array format,
+/// so existing files (and older app versions) read it unchanged, and
+/// the flag survives the user deleting every playlist. Existence is
+/// what counts — a corrupt flag file still means "already seeded",
+/// never a surprise re-seed.
+const SEED_FILE: &str = "vertex_iptv_seed.json";
+
+/// What `ensure_free_iptv_seed` decided to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeedAction {
+    /// Fresh install: the Free IPTV playlist was added.
+    Seed,
+    /// Not a fresh install: only the seeded flag was recorded.
+    MarkOnly,
+    /// Flag already present: nothing to do, ever again.
+    Nothing,
+}
+
+/// Pure seed decision. Seeding happens only for a genuinely fresh
+/// install: no flag, no playlists, and no prior playlist state file.
+/// Every other no-flag state just records the flag — an upgraded user
+/// with playlists must not get a surprise extra one, and a user who
+/// deleted all their playlists before this feature existed (state
+/// file present, list empty) must not be re-seeded either; both are
+/// distinguishable from fresh because a state file exists. A user
+/// who never touched IPTV before upgrading has no state file and is
+/// seeded, which is the point of the feature.
+fn seed_decision(flag_set: bool, playlist_count: usize, had_prior_state: bool) -> SeedAction {
+    if flag_set {
+        SeedAction::Nothing
+    } else if playlist_count == 0 && !had_prior_state {
+        SeedAction::Seed
+    } else {
+        SeedAction::MarkOnly
+    }
+}
+
+/// The seeded playlist, field-for-field like `iptv_add_m3u` creates
+/// (weekly update instead of the M3U daily default: the list is
+/// small and upstream churn is low, so opening IPTV usually does not
+/// wait on a re-fetch; manual Refresh is always there).
+/// `updated_at: 0` + `count: 0` means "never fetched": the first
+/// playlist-list open auto-refreshes it (`refresh_due`), which fills
+/// the channel count and the header EPG URLs. If that fetch fails
+/// (offline first launch) the entry simply stays at 0 channels until
+/// a later open/refresh succeeds — no retry loop, no crash.
+fn free_iptv_playlist(now: u64) -> IptvPlaylist {
+    IptvPlaylist {
+        id: new_uuid(),
+        kind: "m3u".to_string(),
+        title: FREE_IPTV_TITLE.to_string(),
+        url: FREE_IPTV_URL.to_string(),
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        use_default_ua: true,
+        user_agent: String::new(),
+        update_interval: "weekly".to_string(),
+        enable_channels: true,
+        enable_movies: false,
+        enable_series: false,
+        stream_type: "m3u8".to_string(),
+        archive_duration: "auto".to_string(),
+        load_epg: true,
+        use_all_guides: true,
+        count: 0,
+        movie_count: 0,
+        series_count: 0,
+        updated_at: 0,
+        created_at: now,
+        expires_at: None,
+        status: None,
+        epg_urls: Vec::new(),
+        server_timezone: None,
+        allowed_formats: Vec::new(),
+    }
+}
+
+fn write_seed_flag(cache_dir: &Path, now: u64) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(
+        cache_dir.join(SEED_FILE),
+        format!("{{\"free_iptv_seeded\":true,\"seeded_at\":{now}}}"),
+    );
+}
+
+/// Seed the Free IPTV playlist exactly once, at startup (called from
+/// `main` after the legacy-state migration). `had_prior_state` is
+/// main's pre-migration check (a current or legacy-sibling playlist
+/// file existed); a playlist file in this dir — current or legacy
+/// name, even empty or corrupt — also counts as prior state, so an
+/// existing user's file is never overwritten by a seed. The playlist
+/// is saved before the flag: a crash in between leaves a state file
+/// behind, which the next launch reads as prior state and only marks
+/// the flag — no duplicate either way.
+pub(crate) fn ensure_free_iptv_seed(cache_dir: &Path, had_prior_state: bool) -> SeedAction {
+    if cache_dir.join(SEED_FILE).exists() {
+        return SeedAction::Nothing;
+    }
+    let prior = had_prior_state
+        || iptv_file(cache_dir).exists()
+        || cache_dir.join(LEGACY_IPTV_FILE).exists();
+    let playlists = load_playlists(cache_dir);
+    match seed_decision(false, playlists.len(), prior) {
+        SeedAction::Seed => {
+            save_playlists(cache_dir, &[free_iptv_playlist(now_secs())]);
+            if !iptv_file(cache_dir).exists() {
+                // Save failed (unwritable app-data): leave the flag
+                // unset so a later launch can try again.
+                return SeedAction::Nothing;
+            }
+            write_seed_flag(cache_dir, now_secs());
+            SeedAction::Seed
+        }
+        SeedAction::MarkOnly => {
+            write_seed_flag(cache_dir, now_secs());
+            SeedAction::MarkOnly
+        }
+        SeedAction::Nothing => SeedAction::Nothing,
+    }
+}
+
+/// Normalise a playlist URL for identity comparison (only used to
+/// recognise the seeded Free IPTV playlist, never for fetching).
+/// Trimmed; scheme and host lowercased (both case-insensitive); a
+/// default port (`:443` https, `:80` http) dropped; trailing `/`s
+/// on the path stripped; any `#fragment` dropped. The path and
+/// query keep their case (paths are case-sensitive), and http vs
+/// https stay distinct — a manually added http copy is a different
+/// entry the user chose, so restore still offers the https one.
+fn normalize_playlist_url(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s.split('#').next().unwrap_or(s);
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return s.trim_end_matches('/').to_string();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path_query) = rest.split_at(authority_end);
+    let mut authority = authority.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => Some(":443"),
+        "http" => Some(":80"),
+        _ => None,
+    };
+    if let Some(port) = default_port {
+        if let Some(stripped) = authority.strip_suffix(port) {
+            authority = stripped.to_string();
+        }
+    }
+    let (path, query) = match path_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_query, None),
+    };
+    let path = path.trim_end_matches('/');
+    match query {
+        Some(q) => format!("{scheme}://{authority}{path}?{q}"),
+        None => format!("{scheme}://{authority}{path}"),
+    }
+}
+
+/// Is this playlist the seeded Free IPTV one? Matched by normalised
+/// URL on an M3U playlist — never by name, so renaming it (or
+/// re-adding the same URL under another name) still counts as
+/// present and restore never duplicates it, while a playlist merely
+/// *named* "Free IPTV" with a different URL does not block restore.
+fn is_free_iptv_playlist(pl: &IptvPlaylist) -> bool {
+    pl.kind == "m3u" && normalize_playlist_url(&pl.url) == normalize_playlist_url(FREE_IPTV_URL)
+}
+
+/// The existing Free IPTV playlist, if any (see above).
+fn find_free_iptv(playlists: &[IptvPlaylist]) -> Option<&IptvPlaylist> {
+    playlists.iter().find(|pl| is_free_iptv_playlist(pl))
 }
 
 /// Seconds for an update-interval value; `None` = never auto-refresh.
@@ -1296,19 +1507,27 @@ async fn refresh_playlist_catalog(
     Ok(())
 }
 
+/// Is a playlist due an auto-refresh? Enabled, has an update
+/// interval, and either never fetched (`updated_at == 0` — the seeded
+/// Free IPTV playlist before its first fetch, or after an offline
+/// first launch) or the interval has elapsed since the last fetch.
+/// User-added playlists always carry a real `updated_at` from their
+/// add-time fetch, so the never-fetched case only ever fires for the
+/// seed. A failed fetch leaves `updated_at` at 0, so the next
+/// list/browse open tries once more — user-driven, never a loop.
+pub fn refresh_due(pl: &IptvPlaylist, now: u64) -> bool {
+    pl.enabled
+        && update_interval_secs(&pl.update_interval)
+            .is_some_and(|secs| pl.updated_at == 0 || now.saturating_sub(pl.updated_at) >= secs)
+}
+
 /// Auto-refresh a playlist when its update interval has elapsed
 /// (enabled playlists only). Best-effort: a failed refresh keeps the
 /// old data and never blocks the list/browse call.
 async fn maybe_auto_refresh(state: &crate::AppState, playlists: &mut [IptvPlaylist]) {
     let now = now_secs();
     for pl in playlists.iter_mut() {
-        if !pl.enabled {
-            continue;
-        }
-        let Some(secs) = update_interval_secs(&pl.update_interval) else {
-            continue;
-        };
-        if pl.updated_at == 0 || now.saturating_sub(pl.updated_at) < secs {
+        if !refresh_due(pl, now) {
             continue;
         }
         let mut trial = pl.clone();
@@ -1512,6 +1731,39 @@ pub async fn iptv_add_m3u_text(
         },
     );
     let mut playlists = load_playlists(&state.cache_dir);
+    playlists.push(pl.clone());
+    save_playlists(&state.cache_dir, &playlists);
+    Ok(pl.to_public())
+}
+
+/// Restore the seeded Free IPTV playlist on the user's explicit
+/// click (the IPTV page shows the row only while it is absent).
+/// Re-adds exactly what the seed created — ordinary M3U playlist,
+/// "Free IPTV", weekly update, turned on — and refreshes it right
+/// away so the channel count populates. The refresh is best-effort:
+/// offline, the entry is still restored with `updated_at: 0`, so the
+/// next playlist-list open auto-refreshes it (`refresh_due`), same
+/// as an offline first launch. Idempotent: if a playlist with the
+/// Free IPTV URL already exists (renamed copy included) it is
+/// returned unchanged and nothing is duplicated. The seed flag is
+/// deliberately untouched — seed-once stays seed-once, deleting a
+/// restored copy never auto-reseeds, and restore is never automatic.
+#[tauri::command]
+pub async fn iptv_restore_free_iptv(
+    state: State<'_, crate::AppState>,
+) -> Result<IptvPlaylistView, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    if let Some(existing) = find_free_iptv(&playlists) {
+        return Ok(existing.to_public());
+    }
+    let mut pl = free_iptv_playlist(now_secs());
+    let _ = refresh_playlist_catalog(&state, &mut pl).await;
+    // Reload before saving: the refresh awaited, so re-check for a
+    // copy added in the meantime rather than duplicating it.
+    let mut playlists = load_playlists(&state.cache_dir);
+    if let Some(existing) = find_free_iptv(&playlists) {
+        return Ok(existing.to_public());
+    }
     playlists.push(pl.clone());
     save_playlists(&state.cache_dir, &playlists);
     Ok(pl.to_public())
@@ -2277,5 +2529,233 @@ mod tests {
             "password must not leak into the view"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seed_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vertex-iptv-seed-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("seed test dir");
+        dir
+    }
+
+    fn user_playlist() -> IptvPlaylist {
+        let mut pl = free_iptv_playlist(1_764_600_000);
+        pl.id = "pl-user".to_string();
+        pl.title = "My Playlist".to_string();
+        pl.url = "https://example.invalid/mine.m3u".to_string();
+        pl.count = 42;
+        pl.updated_at = 1_764_600_000;
+        pl
+    }
+
+    #[test]
+    fn seed_decision_matrix() {
+        // Flag set: never again, whatever the list looks like.
+        assert_eq!(seed_decision(true, 0, false), SeedAction::Nothing);
+        assert_eq!(seed_decision(true, 3, true), SeedAction::Nothing);
+        // Fresh install: seed.
+        assert_eq!(seed_decision(false, 0, false), SeedAction::Seed);
+        // Existing playlists, no flag: mark only, no surprise extra.
+        assert_eq!(seed_decision(false, 1, true), SeedAction::MarkOnly);
+        assert_eq!(seed_decision(false, 5, false), SeedAction::MarkOnly);
+        // Prior state but empty list (deleted everything before this
+        // feature, or a migrated empty file): mark only.
+        assert_eq!(seed_decision(false, 0, true), SeedAction::MarkOnly);
+    }
+
+    #[test]
+    fn fresh_install_seeds_once_and_deletion_is_permanent() {
+        let dir = seed_test_dir("fresh");
+        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Seed);
+        let playlists = load_playlists(&dir);
+        assert_eq!(playlists.len(), 1);
+        let pl = &playlists[0];
+        assert_eq!(pl.title, FREE_IPTV_TITLE);
+        assert_eq!(pl.kind, "m3u");
+        assert_eq!(pl.url, FREE_IPTV_URL);
+        assert!(pl.enabled);
+        assert_eq!(pl.update_interval, "weekly");
+        // Never fetched yet: count fills on first list open.
+        assert_eq!(pl.count, 0);
+        assert_eq!(pl.updated_at, 0);
+        assert!(dir.join(SEED_FILE).exists());
+        // Relaunch: no duplicate.
+        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
+        assert_eq!(load_playlists(&dir).len(), 1);
+        // User deletes Free IPTV (and with it, all playlists):
+        // relaunch must not bring it back.
+        save_playlists(&dir, &[]);
+        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
+        assert!(load_playlists(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_playlists_are_marked_without_seeding() {
+        let dir = seed_test_dir("existing");
+        save_playlists(&dir, &[user_playlist()]);
+        assert_eq!(ensure_free_iptv_seed(&dir, true), SeedAction::MarkOnly);
+        let playlists = load_playlists(&dir);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].title, "My Playlist");
+        assert!(dir.join(SEED_FILE).exists());
+        // Even if they later delete everything, no seed appears.
+        save_playlists(&dir, &[]);
+        assert_eq!(ensure_free_iptv_seed(&dir, true), SeedAction::Nothing);
+        assert!(load_playlists(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prior_empty_or_corrupt_state_does_not_seed() {
+        // Migrated / pre-existing empty list: the user had IPTV state
+        // and chose to have no playlists. Mark only.
+        let dir = seed_test_dir("prior-empty");
+        std::fs::write(dir.join(IPTV_FILE), "[]").unwrap();
+        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::MarkOnly);
+        assert!(load_playlists(&dir).is_empty());
+        assert!(dir.join(SEED_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Corrupt state file: never overwritten by a seed.
+        let dir = seed_test_dir("prior-corrupt");
+        std::fs::write(dir.join(IPTV_FILE), "{not json").unwrap();
+        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::MarkOnly);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(IPTV_FILE)).unwrap(),
+            "{not json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_state_does_not_trigger_duplicate_seed() {
+        // Pre-rename file in the app-data dir (migration normally
+        // copies it across first; the read fallback covers the rest).
+        let dir = seed_test_dir("legacy");
+        std::fs::write(
+            dir.join(LEGACY_IPTV_FILE),
+            serde_json::to_string(&[user_playlist()]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ensure_free_iptv_seed(&dir, true), SeedAction::MarkOnly);
+        let playlists = load_playlists(&dir);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].title, "My Playlist");
+        assert!(dir.join(SEED_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Legacy file present but migration could not copy it (main
+        // reports prior state, this dir is still empty): mark only,
+        // so a later successful migration is not blocked by a seed.
+        let dir = seed_test_dir("legacy-blocked");
+        assert_eq!(ensure_free_iptv_seed(&dir, true), SeedAction::MarkOnly);
+        assert!(!dir.join(IPTV_FILE).exists());
+        assert!(load_playlists(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_seed_flag_counts_as_seeded() {
+        let dir = seed_test_dir("corrupt-flag");
+        std::fs::write(dir.join(SEED_FILE), "garbage").unwrap();
+        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
+        assert!(load_playlists(&dir).is_empty());
+        assert!(!dir.join(IPTV_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_iptv_identification_matches_url_not_name() {
+        let seeded = free_iptv_playlist(1_764_600_000);
+        assert!(is_free_iptv_playlist(&seeded));
+        assert!(seeded.to_public().is_free_iptv);
+        // Renamed copy: still present, restore must not duplicate it.
+        let mut renamed = seeded.clone();
+        renamed.title = "Sports (mine)".to_string();
+        assert!(is_free_iptv_playlist(&renamed));
+        // URL variants a user might paste by hand still count:
+        // trailing slash, scheme/host case, default port, padding.
+        for url in [
+            "https://iptv-org.github.io/iptv/categories/sports.m3u/",
+            "HTTPS://IPTV-ORG.GITHUB.IO/iptv/categories/sports.m3u",
+            "https://iptv-org.github.io:443/iptv/categories/sports.m3u",
+            "  https://iptv-org.github.io/iptv/categories/sports.m3u  ",
+        ] {
+            let mut pl = seeded.clone();
+            pl.url = url.to_string();
+            assert!(is_free_iptv_playlist(&pl), "variant should match: {url}");
+        }
+        // Name alone is not identity: a "Free IPTV" pointing
+        // elsewhere does not block restore.
+        let mut named_only = user_playlist();
+        named_only.title = FREE_IPTV_TITLE.to_string();
+        assert!(!is_free_iptv_playlist(&named_only));
+        assert!(!named_only.to_public().is_free_iptv);
+        // Different path case / scheme / query: different entry.
+        for url in [
+            "https://iptv-org.github.io/iptv/categories/Sports.m3u",
+            "http://iptv-org.github.io/iptv/categories/sports.m3u",
+            "https://iptv-org.github.io/iptv/categories/sports.m3u?x=1",
+            "https://iptv-org.github.io/iptv/index.m3u",
+            "",
+        ] {
+            let mut pl = seeded.clone();
+            pl.url = url.to_string();
+            assert!(!is_free_iptv_playlist(&pl), "should not match: {url}");
+        }
+        // An Xtream entry never counts, whatever its server URL.
+        let mut xtream = seeded.clone();
+        xtream.kind = "xtream".to_string();
+        assert!(!is_free_iptv_playlist(&xtream));
+        // find_free_iptv over a mixed list.
+        assert!(find_free_iptv(&[user_playlist()]).is_none());
+        assert!(find_free_iptv(&[]).is_none());
+        let mixed = [user_playlist(), renamed];
+        let found = find_free_iptv(&mixed).expect("renamed copy found");
+        assert_eq!(found.title, "Sports (mine)");
+    }
+
+    #[test]
+    fn restore_recreates_seed_fields_and_stays_seed_once() {
+        // The restored entry is field-for-field the seed (the command
+        // builds it with free_iptv_playlist), and restoring does not
+        // touch the seed flag: after delete + restore + delete, a
+        // relaunch still does not reseed.
+        let dir = seed_test_dir("restore");
+        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Seed);
+        save_playlists(&dir, &[]); // user deletes Free IPTV
+        let restored = free_iptv_playlist(now_secs());
+        assert_eq!(restored.title, FREE_IPTV_TITLE);
+        assert_eq!(restored.kind, "m3u");
+        assert_eq!(restored.url, FREE_IPTV_URL);
+        assert!(restored.enabled);
+        assert_eq!(restored.update_interval, "weekly");
+        save_playlists(&dir, &[restored]);
+        assert!(find_free_iptv(&load_playlists(&dir)).is_some());
+        save_playlists(&dir, &[]); // deleted again
+        assert_eq!(ensure_free_iptv_seed(&dir, false), SeedAction::Nothing);
+        assert!(load_playlists(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_due_rules() {
+        let now = 1_800_000_000;
+        let mut pl = free_iptv_playlist(now);
+        // Never fetched (seeded, possibly offline first launch): due.
+        assert!(refresh_due(&pl, now));
+        // Fetched just now, weekly interval: not due.
+        pl.updated_at = now;
+        assert!(!refresh_due(&pl, now));
+        assert!(!refresh_due(&pl, now + 6 * 86_400));
+        // Interval elapsed: due.
+        assert!(refresh_due(&pl, now + 7 * 86_400));
+        // Turned off: never auto-refreshes, even if never fetched.
+        pl.enabled = false;
+        pl.updated_at = 0;
+        assert!(!refresh_due(&pl, now));
+        // "never" interval: not due even if never fetched.
+        pl.enabled = true;
+        pl.update_interval = "never".to_string();
+        assert!(!refresh_due(&pl, now));
     }
 }

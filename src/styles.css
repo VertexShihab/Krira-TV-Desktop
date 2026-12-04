@@ -1,292 +1,228 @@
-/* VertexTV — dark sports theme.
-   Slim glass title bar (logo, search icon, theme switch, min/max/close)
-   + left sidebar rail (sections, MATCHES filter with count badges),
-   A2 Skyline light theme (sky-blue accent) / dark theme sharing the
-   SAME sky-blue accent (v0.3.1: the blaze-orange accent is gone from
-   dark — both themes use #0E7CC7; LIVE badges stay red),
-   mini-card match rows, LIVE pulse, skeleton shimmer, tab
-   transitions. Player chrome rules ported from AniStation v0.5.2
-   (transparent top/bottom bars, idle / win-max / fullscreen states).
-   System font stack only.
-   No emoji. Glass lives only on the floating functional layer (title
-   bar, settings sheet) — content surfaces are opaque, and the player
-   bars themselves are fully transparent with drop-shadow glyphs. */
+/* VertexTV — AniStation theme (v0.5.4 design system port).
+   Black/white monochrome, no brand accent: selected chips / tabs /
+   segmented / primary buttons are the inverted pill, the sidebar
+   active row is a quiet raised card. Semantic colour only — red
+   (#FF2D55) for LIVE / focus / progress, green for airing scores,
+   amber for the favourite star. 64px flat titlebar (hamburger,
+   brand, back / forward / refresh, theme switch,
+   window controls) over a 248px sidebar + content; the hamburger
+   collapses the sidebar to the 76px icon rail. Glass lives only on
+   the floating functional layer (player settings sheet, toast) —
+   content surfaces are opaque, player bars fully transparent.
+   No emoji. Scrollbars stay hidden app-wide (user order v0.3.3 —
+   an intentional deviation from AniStation's thin visible ones). */
 
 :root {
-  --accent: #0e7cc7;
-  --accent-soft: #5aa9e0;
-  --accent-dim: rgba(14, 124, 199, 0.14);
-  --live: #e5484d;
-  --green: #2fd47a;
-  --bg: #0a0e1a;
-  --bg2: #0e1424;
-  --surface: #131b30;
-  --surface2: #1a2440;
-  --border: #26304d;
-  --border-soft: #1d2740;
-  --text: #eef1f8;
-  --muted: #93a0bb;
-  --danger: #ff6b6b;
+  color-scheme: dark;
+  --bg: #000000; --surface: #0C0C0D; --bg2: #0C0C0D;
+  --card: #1C1C1E; --card2: #2C2C2E;
+  --text: #F5F5F7; --muted: #9A9AA0; --line: rgba(255,255,255,.09);
+  --accent: #FFFFFF; --accent-text: #000000;
+  --green: #22C55E; --red: #FF2D55; --live: #FF2D55; --amber: #FFD60A;
+  --pill: #FFFFFF; --pill-text: #000000; --pill-dark: #2C2C2E;
+  --danger: #FF453A;
+  --shadow: rgba(0,0,0,.55);
+  --card-shadow: none;
+  --glass-fill: rgba(20,20,22,.72);
+  --glass-fill-strong: rgba(20,20,22,.85);
+  /* VertexTV aliases onto the AniStation tokens above. */
+  --surface2: var(--card2);
+  --border: var(--line); --border-soft: var(--line);
+  --accent-soft: var(--muted);
+  --accent-dim: rgba(255,255,255,.08);
   --radius: 14px;
   --ease: cubic-bezier(0.22, 0.9, 0.3, 1);
   --fast: 140ms;
   --slow: 260ms;
 }
-/* Light theme (set data-theme="light" on <html>): A2 Skyline —
-   sky-wash background, white cards, sky-blue accent, dark sky-blue
-   for accent text on white. Icons use currentColor, so every glyph follows
-   --text — dark on light, light on dark — with no per-icon overrides.
-   Dark theme shares the same sky-blue accent (v0.3.1) on navy
-   surfaces; --accent-soft is a lighter sky blue there so small
-   accent text still reads on dark. */
 :root[data-theme="light"] {
-  --accent: #0e7cc7;
-  --accent-soft: #0b5e96;
-  --accent-dim: rgba(14, 124, 199, 0.12);
-  --live: #e5484d;
-  --bg: #f2f7fc;
-  --bg2: #ffffff;
-  --surface: #ffffff;
-  --surface2: #e8f1f8;
-  --border: #c9d8e6;
-  --border-soft: #dbe6f0;
-  --text: #0b1526;
-  --muted: #5b6b7f;
+  color-scheme: light;
+  --bg: #F5F5F7; --surface: #FFFFFF; --bg2: #FFFFFF;
+  --card: #FFFFFF; --card2: #E8E8ED;
+  --text: #1D1D1F; --muted: #6E6E73; --line: rgba(0,0,0,.09);
+  --accent: #1D1D1F; --accent-text: #FFFFFF;
+  --green: #1F9D4D; --amber: #B8860B;
+  --pill: #1D1D1F; --pill-text: #FFFFFF; --pill-dark: #E8E8ED;
+  --danger: #D70015;
+  --shadow: rgba(0,0,0,.14);
+  --card-shadow: 0 1px 2px rgba(0,0,0,.05), 0 4px 14px rgba(0,0,0,.05);
+  --glass-fill: rgba(255,255,255,.72);
+  --glass-fill-strong: rgba(255,255,255,.86);
+  --accent-dim: rgba(0,0,0,.06);
 }
 * { box-sizing: border-box; }
 /* Scrollbar removal (v0.3.3, user ask): no scrollbar track or thumb
-   anywhere — main content, sidebar, grids, settings sheet, player
-   areas, IPTV pages. Wheel / touchpad / keyboard scrolling still
-   works: this only hides the chrome, it never sets overflow:hidden
-   (that would kill scrolling). `scrollbar-width: none` is the
-   standard property; `::-webkit-scrollbar { display: none }` is what
-   WebKitGTK honours. */
+   anywhere. Wheel / touchpad / keyboard scrolling still works: this
+   only hides the chrome, it never sets overflow:hidden. */
 * { scrollbar-width: none; }
 *::-webkit-scrollbar { display: none; }
 html, body { margin: 0; padding: 0; }
-/* v0.3.0: no text selection/copy app-wide — this is an app, not a
-   document. Inputs stay editable/selectable so search still works. */
+/* No text selection/copy app-wide — this is an app, not a document.
+   Inputs stay editable/selectable so search still works. */
 html, body, #app { user-select: none; -webkit-user-select: none; }
 input, textarea { user-select: text; -webkit-user-select: text; }
-/* Touchpad fix (§5): no overscroll / swipe-navigation anywhere — a
-   two-finger press + move on a laptop trackpad must never shift the
-   app content (the webview has no overscroll or gesture settings in
-   tauri.conf.json — Tauri v2 exposes none — so this CSS is the fix). */
+/* Touchpad fix: no overscroll / swipe-navigation anywhere. */
 html, body { overscroll-behavior: none; }
 body {
   background: var(--bg);
   color: var(--text);
-  font-family: Inter, "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
   font-size: 15px;
-  min-height: 100vh;
+  display: flex; flex-direction: column; height: 100vh; overflow: hidden;
 }
 button { font-family: inherit; cursor: pointer; }
 input, select { font-family: inherit; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+a { color: var(--text); }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; border-radius: 4px; }
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
 .grow { flex: 1; }
 
-/* --- top bar: slim glass title bar -------------------------------------
-   Functional layer only (liquid-glass.md › The two layers): the bar is
-   translucent glass over scrolling content — regular variant, 24px blur
-   + saturate, hairline bottom edge, no solid fill. Light theme uses a
-   white glass fill. The bar is 40px tall (v0.3.2, was 60px) and holds
-   ONLY back / forward / refresh, the search icon, theme switch and the
-   window controls. The brand lives in the sidebar now (v0.3.2) — the
-   top-bar brand was a duplicate. */
+/* --- titlebar (AniStation): 64px flat surface, hamburger / brand /
+   back / forward / refresh / spacer / theme /
+   window controls. Inter is named first like AniStation's bar but
+   is not bundled in VertexTV, so Segoe UI renders where Inter is
+   not installed. Drag is JS-only (app.js pointerdown); interactive
+   children are buttons/inputs, which the drag handler excludes. --- */
 #topbar {
-  display: flex; align-items: center; gap: 12px;
-  padding: 0 12px; height: 40px;
-  background: rgba(14, 20, 36, 0.72);
-  backdrop-filter: blur(24px) saturate(1.4); -webkit-backdrop-filter: blur(24px) saturate(1.4);
-  border-bottom: 1px solid var(--border-soft);
-  position: sticky; top: 0; z-index: 20;
-  /* A title bar is chrome, not content: no text selection and no
-     native image/text drag, or the browser's own drag swallows the
-     pointer gesture the JS-only window drag needs (the brand area
-     would not drag the window). */
-  user-select: none; -webkit-user-select: none;
+  flex: 0 0 64px; height: 64px; min-height: 64px; max-height: 64px;
+  box-sizing: border-box; display: flex; align-items: center; gap: 0;
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line); user-select: none; -webkit-user-select: none;
+  z-index: 100; padding: 0 0 0 20px;
 }
-:root[data-theme="light"] #topbar { background: rgba(255, 255, 255, 0.72); }
-/* Back / forward / refresh (v0.3.2): the left group of the bar. The
-   brand used to sit here; the sidebar already carries logo + name, so
-   this is navigation instead. Refresh is the same #btnRefresh button
-   moved here from .tb-right (same id, so the app.js wiring is
-   untouched). */
-.tb-nav { display: flex; align-items: center; gap: 2px; flex: none; }
+.tb-btn {
+  width: 36px; height: 36px; border: none; border-radius: 50%;
+  background: transparent; color: var(--muted); padding: 0;
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+}
+.tb-btn:hover { background: rgba(255,255,255,.10); color: var(--text); }
+:root[data-theme="light"] .tb-btn:hover { background: rgba(0,0,0,.06); color: var(--text); }
+.tb-btn:disabled { opacity: .28; cursor: default; }
+.tb-btn:disabled:hover { background: transparent; }
+#btnSidebarToggle { margin-right: 10px; }
+#btnSidebarToggle svg { width: 16px; height: 12px; }
+.tb-brand { display: flex; align-items: center; gap: 10px; padding: 0; margin-right: 76px; flex: 0 0 auto; }
 .brand-mark { display: flex; }
-/* (v0.3.3: explicit 24px — the 22px box + loose viewBox rendered the
-   mark at only ~14px wide. The tight viewBox in logo.svg makes the art
-   fill this box, so the mark reads at the same scale as the 19px name
-   and the 30px title-bar buttons.) */
-.brand-logo { display: block; -webkit-user-drag: none; width: 24px; height: 24px;
-  /* The logo is the white-tile mark in both themes (v0.4.0); a soft
-     shadow keeps the tile edge defined on the light sidebar wash. */
-  filter: drop-shadow(0 1px 2px rgba(10, 40, 80, 0.18)); }
-.brand-name { font-weight: 800; font-size: 19px; letter-spacing: 0.2px; }
-.tb-right { display: flex; align-items: center; gap: 8px; margin-left: auto; position: relative; flex: none; }
-
-/* Icon button (title bar + nav row): one size, one stroke, quiet until
-   hovered. 30px hit target, 10px radius — a toolbar button, not a pill.
-   (v0.3.2: 30px, was 36px — the 40px bar leaves no room for 36px.) */
-.icon-btn {
-  width: 30px; height: 30px; flex: none;
-  display: inline-flex; align-items: center; justify-content: center;
-  border: none; border-radius: 10px; background: transparent; color: var(--text);
-  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
-}
-.icon-btn:hover { background: var(--surface2); }
-.icon-btn:active { background: var(--border); }
-/* Back / forward at the ends of the history: quiet, unclickable, never
-   a dead-looking button — the disabled state is the affordance. */
-.icon-btn:disabled { opacity: 0.35; cursor: default; }
-.icon-btn:disabled:hover { background: transparent; }
-
-/* Expanding search (search-fields.md › search in a top toolbar): the
-   pill is absolutely positioned inside .search-box, opening leftwards
-   from the toggle, so it takes no layout space and never covers the
-   toggle or the theme switch. It reveals with clip-path + opacity +
-   a small translate — width is never animated (no layout thrash).
-   Closed it is fully clipped, invisible and untouchable; open it
-   sweeps in from the search icon in 240ms. */
-.search-box { position: relative; display: flex; flex: none; }
-.search-wrap {
-  position: absolute; right: calc(100% + 8px); top: 50%;
-  width: 300px; height: 30px;
-  display: flex; align-items: center;
-  background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
-  transform: translateY(-50%) translateX(12px);
-  clip-path: inset(0 0 0 100%);
-  opacity: 0; visibility: hidden; pointer-events: none;
-  transition: clip-path 240ms var(--ease), opacity 200ms var(--ease),
-    transform 240ms var(--ease), visibility 0s 240ms,
-    border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
-}
-.search-wrap.open {
-  transform: translateY(-50%) translateX(0);
-  clip-path: inset(0 0 0 0);
-  opacity: 1; visibility: visible; pointer-events: auto;
-  transition: clip-path 240ms var(--ease), opacity 200ms var(--ease),
-    transform 240ms var(--ease), visibility 0s 0s,
-    border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
-}
-.search-wrap:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
-.search-ico { position: absolute; left: 11px; color: var(--muted); pointer-events: none; flex: none; }
-#searchInput {
-  width: 100%; height: 30px; padding: 0 36px 0 34px; border: none; border-radius: 999px;
-  background: transparent; color: var(--text);
-  font-size: 14px; outline: none;
-}
-#searchInput::placeholder { color: var(--muted); }
-.search-close {
-  position: absolute; right: 2px; width: 28px; height: 28px; border-radius: 50%;
-  color: var(--muted);
-}
-.search-close:hover { color: var(--text); }
-
+.brand-logo { display: block; -webkit-user-drag: none; width: 32px; height: 32px; border-radius: 7px; }
+/* Brand logo per theme: dark (the default) shows logo-dark.svg
+   (near-black tile, white pole); light shows logo.svg (white tile,
+   navy pole). Pure CSS on [data-theme] — the boot script in
+   index.html sets the saved theme before first paint, and the
+   titlebar toggle flips the attribute, so the swap is instant with
+   no reload and correct on first paint. The app icon stays light. */
+.brand-logo-light { display: none; }
+:root[data-theme="light"] .brand-logo-light { display: block; }
+:root[data-theme="light"] .brand-logo-dark { display: none; }
+.brand-name { font-size: 17px; font-weight: 800; letter-spacing: 0; color: var(--text); }
+.tb-nav { display: flex; align-items: center; flex: none; }
+#btnBack, #btnForward { margin-right: 4px; }
+#btnBack svg, #btnForward svg { width: 24px; height: 24px; }
+#btnRefresh { margin-right: 17px; }
+#btnRefresh svg { width: 16px; height: 16px; }
 #btnRefresh.spinning svg { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+#btnTheme svg { width: 18px; height: 18px; }
+.tb-spacer { flex: 1 1 auto; min-width: 8px; align-self: center; }
+.tb-right { display: flex; align-items: center; gap: 0; flex: 0 0 auto; align-self: center; }
+#btnTheme { margin-right: 16px; }
+/* Window controls sit flush in the bar (AniStation .tb-win). */
+#topbar .win-controls { align-self: center; display: flex; align-items: center; gap: 2px; flex: 0 0 auto; padding: 0 3px 0 8px; }
 
-/* Frameless window controls on the main bar (v0.2.0): the single
-   min/max/close set, flush at the right end of the topbar past the
-   theme switch, separated by a hairline divider. The buttons reuse
-   the player's .win-btn base (theme-aware via currentColor /
-   var(--text); close hovers red). */
-#topbar .win-controls { margin-left: 2px; padding-left: 12px; border-left: 1px solid var(--border-soft); flex: none; }
-
-/* --- sidebar (v0.3.0: A3 Paper Play rail structure, A2 Skyline
-   colours; v0.3.1: brand at the very top, Settings pinned at the
-   bottom, Refresh moved to the top bar) ------------------------------
-   232px left rail, full height, sticky. Brand on top, nav sections
-   below, the MATCHES filter section under that, Settings + version
-   pinned at the bottom. The active nav item takes the accent (sky
-   blue in both themes); the active MATCHES row takes a tinted surface
-   with an accent count badge. The rail is a touch darker than the
-   content wash in light, a touch lighter than the background in
-   dark. */
-#app { display: flex; align-items: stretch; }
+/* --- shell: sidebar + main below the titlebar --- */
+#app { display: flex; align-items: stretch; flex: 1; min-height: 0; }
 #sidebar {
-  width: 232px; flex: none;
-  position: sticky; top: 0; height: 100vh;
-  display: flex; flex-direction: column;
-  background: var(--bg2);
-  border-right: 1px solid var(--border-soft);
-  /* (v0.3.3: NO top padding — the 40px brand row sits flush at y 0–40,
-     exactly level with the 40px title bar. The old 14px pushed the brand
-     to y 14–54, so in player mode the player (top: 40px) clipped its
-     bottom 14px. The gap below the brand lives on .side-nav instead.) */
-  padding: 0 12px 12px;
-  z-index: 20;
+  width: 248px; flex: 0 0 248px; background: var(--surface); border-right: 1px solid var(--line);
+  display: flex; flex-direction: column; padding: 18px 14px; gap: 14px;
+  overflow-y: auto; overflow-x: hidden;
 }
-:root[data-theme="light"] #sidebar { background: #e9f2f9; }
-/* Sidebar brand (v0.3.1): logo + name at the VERY TOP of the rail,
-   same mark and wordmark as the title bar. (v0.3.2: the row is exactly
-   40px tall — the same height as the slimmed top bar — so the two
-   rows line up; the gap below the brand moved to .side-nav.) */
-.side-brand { display: flex; align-items: center; gap: 9px; height: 40px; padding: 0 12px; flex: none; }
-.app-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.side-nav { display: flex; flex-direction: column; gap: 2px; margin-top: 12px; }
+.app-main { flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; }
+.side-nav { display: flex; flex-direction: column; gap: 4px; }
 .side-item {
-  display: flex; align-items: center; gap: 11px;
-  height: 40px; padding: 0 12px; border: none; border-radius: 10px;
-  background: transparent; color: var(--text);
-  font-size: 14.5px; font-weight: 600; text-align: left;
-  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
-  white-space: nowrap;
+  display: flex; align-items: center; gap: 12px;
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  padding: 11px 12px; border-radius: 12px; font-size: 15px; text-align: left;
+  white-space: nowrap; width: 100%;
 }
-.side-item svg { flex: none; color: var(--muted); transition: color var(--fast) var(--ease); }
-.side-item:hover { background: var(--surface2); }
-.side-item.active { background: var(--accent); color: #fff; }
-.side-item.active svg { color: #fff; }
-.side-item.active:hover { background: var(--accent); }
-.side-matches { margin-top: 22px; display: flex; flex-direction: column; gap: 2px; }
+.side-item:hover { background: var(--card); color: var(--text); }
+.side-item.active {
+  background: var(--card); color: var(--text); font-weight: 700;
+  border-color: var(--line); box-shadow: var(--card-shadow);
+}
+.nav-ico { width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.nav-ico svg { width: 20px; height: 20px; }
+.side-matches { display: flex; flex-direction: column; gap: 4px; }
 .side-sec {
-  font-size: 11.5px; font-weight: 800; letter-spacing: 1.2px;
+  font-size: 11px; font-weight: 700; letter-spacing: .9px;
   text-transform: uppercase; color: var(--muted);
-  padding: 0 12px 8px;
+  padding: 4px 12px 8px;
 }
+/* MATCHES rows are AniStation's secondary list rows; the active one
+   takes the same raised-card treatment as the nav. The count stays
+   a quiet 12px muted figure, never an inverted badge. */
 .side-match {
-  display: flex; align-items: center; gap: 9px;
-  height: 38px; padding: 0 12px; border: none; border-radius: 10px;
-  background: transparent; color: var(--text);
-  font-size: 14px; font-weight: 600; text-align: left;
-  transition: background var(--fast) var(--ease);
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  padding: 9px 12px; border-radius: 12px; font-size: 14px; text-align: left;
   white-space: nowrap;
 }
-.side-match:hover { background: var(--surface2); }
-.side-match.active { background: var(--surface2); box-shadow: inset 0 0 0 1px var(--border); }
-.side-count {
-  margin-left: auto; min-width: 30px; text-align: center;
-  background: var(--surface2); color: var(--muted);
-  font-size: 12px; font-weight: 800; font-variant-numeric: tabular-nums;
-  padding: 3px 8px; border-radius: 999px;
+.side-match:hover { background: var(--card); color: var(--text); }
+.side-match.active {
+  background: var(--card); color: var(--text); font-weight: 700;
+  border-color: var(--line); box-shadow: var(--card-shadow);
 }
-.side-match.active .side-count { background: var(--accent); color: #fff; }
-.side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; padding: 0 4px; }
-/* Settings lives in the foot (v0.3.1) but is a nav item, so it keeps
-   the .side-item look and the tab wiring. */
-.side-foot .side-item { width: 100%; }
-.side-ver { color: var(--muted); font-size: 12px; font-weight: 600; padding: 0 8px; }
+.side-match .nav-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.side-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 6px; }
+.side-ver { color: var(--muted); font-size: 12px; padding: 0 6px; }
+/* Collapsed rail (AniStation): 76px, labels / section / counts /
+   version hidden, rows centred on the fixed 22px icon box. */
+body.sidebar-collapsed #sidebar { width: 76px; flex: 0 0 76px; padding: 18px 10px; align-items: stretch; }
+body.sidebar-collapsed .side-item .nav-lbl,
+body.sidebar-collapsed .side-match .nav-lbl,
+body.sidebar-collapsed .side-match .side-count,
+body.sidebar-collapsed .side-sec,
+body.sidebar-collapsed .side-ver { display: none; }
+body.sidebar-collapsed .side-item,
+body.sidebar-collapsed .side-match { justify-content: center; padding: 11px 0; }
+body.sidebar-collapsed .side-item .nav-ico,
+body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 
 /* --- layout / views --- */
 /* width: 100% is load-bearing (v0.3.2): #main is a flex item of the
    column flex .app-main, and a flex item with AUTO cross-axis margins
-   does NOT stretch — its width collapses to fit-content. With only
-   max-width + margin: 0 auto the page shrank to the widest card's
-   max-content (~390px): the Highlights grid resolved its auto-fill to
-   ONE track and every card stacked in a single centred column, and
-   Channels did the same. width: 100% (capped by max-width, centred
-   by the auto margins) makes #main fill the content area again. */
+   does NOT stretch — its width collapses to fit-content. */
 #main { width: 100%; max-width: 1180px; margin: 0 auto; padding: 20px 20px 40px; }
 .view-enter { animation: viewIn var(--slow) var(--ease); }
 @keyframes viewIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-.filter-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 8px; }
+.filter-row { display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap; margin-bottom: 8px; }
+.filter-row .chips { flex: 1 1 0; min-width: 0; }
+.page-search {
+  margin-left: auto; flex: 0 1 280px; min-width: 180px; height: 38px;
+  display: flex; align-items: center; gap: 8px; padding: 0 6px 0 14px;
+  background: var(--card2); border: 1px solid var(--line); border-radius: 999px;
+  transition: border-color var(--fast) var(--ease);
+}
+.page-search:focus-within { border-color: var(--muted); }
+.page-search-ico { display: inline-flex; color: var(--muted); flex: none; }
+.page-search input {
+  flex: 1 1 auto; min-width: 0; border: 0; outline: none; background: transparent;
+  color: var(--text); font-size: 14px; padding: 0;
+}
+.page-search input::placeholder { color: var(--muted); }
+.page-search-clear {
+  flex: none; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: var(--muted);
+  display: grid; place-items: center; cursor: pointer;
+}
+.page-search-clear:hover { background: var(--accent-dim); color: var(--text); }
+.page-search-clear svg { width: 14px; height: 14px; display: block; }
 .status { color: var(--muted); font-size: 13px; margin: 8px 0 16px; }
 .empty { text-align: center; padding: 34px 0; }
 
-/* segmented control */
-.seg { display: inline-flex; gap: 2px; background: var(--surface); border: 1px solid var(--border-soft); border-radius: 999px; padding: 3px; }
+/* segmented control: card2 track, inverted-pill active */
+.seg { display: inline-flex; gap: 2px; background: var(--card2); border: 1px solid var(--line); border-radius: 999px; padding: 3px; }
 .seg-btn {
   border: none; background: transparent; color: var(--muted);
   padding: 7px 15px; border-radius: 999px; font-size: 13.5px; font-weight: 600;
@@ -294,41 +230,32 @@ input, select { font-family: inherit; }
   transition: color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
 .seg-btn:hover { color: var(--text); }
-.seg-btn.active { background: var(--surface2); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
-.seg-btn.active .live-dot { background: var(--live); }
+.seg-btn.active { background: var(--pill); color: var(--pill-text); font-weight: 700; }
 
-/* chips */
-.chips { display: flex; gap: 7px; flex-wrap: wrap; }
+/* chips (AniStation .chip) */
+.chips { display: flex; gap: 8px; flex-wrap: wrap; }
 .chip {
-  padding: 7px 14px; border-radius: 999px; border: 1px solid var(--border);
-  background: var(--surface); color: var(--text); font-size: 13px; font-weight: 600;
-  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease), transform var(--fast) var(--ease);
+  background: var(--card2); color: var(--text); border: 1px solid var(--line);
+  padding: 7px 14px; border-radius: 16px; font-size: 13px; white-space: nowrap;
 }
-.chip:hover { border-color: var(--accent); }
-.chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.chip:hover { background: var(--card); }
+.chip.active { background: var(--pill); color: var(--pill-text); border-color: transparent; font-weight: 700; }
 
 /* --- badges / live pulse --- */
 .badge {
   padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
-  background: var(--surface2); border: 1px solid var(--border); white-space: nowrap;
+  background: var(--card2); border: 1px solid var(--line); color: var(--text); white-space: nowrap;
   display: inline-flex; align-items: center; gap: 6px;
 }
-.badge.live { color: #fff; background: var(--live); border-color: var(--live); }
+.badge.live { color: #fff; background: var(--live); border-color: transparent; }
 .badge.ended { color: var(--muted); }
-.live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--live); animation: pulse 1.4s ease-in-out infinite; }
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--live); flex: none; animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(229, 72, 77, 0.55); }
-  50% { box-shadow: 0 0 0 5px rgba(229, 72, 77, 0); }
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 45, 85, 0.55); }
+  50% { box-shadow: 0 0 0 5px rgba(255, 45, 85, 0); }
 }
 
-/* --- event list: mini-cards (v0.3.0, LIVE NOW rail; v0.3.1: 2-per-row
-   grid) ----------------------------------------------------------------
-   Every match in every list is the same card: crest circles + two team
-   names stacked on the left, a BIG score on the right, clock •
-   streams underneath the score (right-aligned, like the LIVE NOW
-   rail). League groups are white cards (light) with a hairline
-   header; the grid sits inside each group and groups stagger in
-   80ms apart (A2 motion). */
+/* --- event list: mini-cards, 2-per-row grid inside league groups --- */
 .event-list { display: flex; flex-direction: column; gap: 24px; }
 .tournament-group { animation: viewIn var(--slow) var(--ease); }
 .tournament-group:nth-child(2) { animation-delay: 80ms; }
@@ -343,30 +270,28 @@ input, select { font-family: inherit; }
 .t-count { margin-left: auto; color: var(--muted); font-size: 12.5px; font-weight: 600; }
 .t-viewall {
   display: block; margin: 10px 4px 0 auto; padding: 6px 4px;
-  background: none; border: none; color: var(--accent-soft);
+  background: none; border: none; color: var(--muted);
   font-size: 13px; font-weight: 700;
 }
-.t-viewall:hover { color: var(--accent); }
+.t-viewall:hover { color: var(--text); }
 .event-rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .event-row {
   display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 26px; align-items: center; gap: 14px;
-  background: var(--surface); border: 1px solid var(--border-soft);
+  background: var(--card); border: 1px solid var(--line);
   border-radius: var(--radius); padding: 12px 16px; text-align: left; color: var(--text);
-  width: 100%;
+  width: 100%; box-shadow: var(--card-shadow);
   transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
-.event-row:hover { border-color: var(--accent); background: var(--surface2); }
+.event-row:hover { background: var(--card2); }
 .mc-crests { display: flex; flex-direction: column; gap: 4px; }
 .mc-teams { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .mc-team { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.mc-crest { width: 28px; height: 28px; object-fit: cover; border-radius: 50%; background: var(--surface2); flex: none; }
+.mc-crest { width: 28px; height: 28px; object-fit: cover; border-radius: 50%; background: var(--card2); flex: none; }
 .mc-crest.logo-fallback {
   display: inline-flex; align-items: center; justify-content: center;
-  font-weight: 800; font-size: 13px; color: var(--accent-soft);
+  font-weight: 800; font-size: 13px; color: var(--muted);
 }
 .team-name { font-weight: 700; font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* Right block (v0.3.1, LIVE NOW rail): the BIG score with the
-   clock • streams meta right-aligned underneath it. */
 .mc-right { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 0; }
 .mc-meta {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
@@ -379,47 +304,43 @@ input, select { font-family: inherit; }
   font-size: 26px; font-weight: 800; line-height: 1;
   font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right;
 }
-.star { background: none; border: none; font-size: 19px; color: var(--muted); padding: 2px 4px; flex: none; line-height: 1; }
-.star.fav { color: #ffc93c; }
+.star { background: none; border: none; color: var(--muted); padding: 2px 4px; flex: none; line-height: 0; display: inline-flex; }
 .star:hover { color: var(--text); }
+.star.fav, .star.fav:hover { color: var(--amber); }
 
 /* --- grids / cards --- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
 .card {
-  background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius);
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
   padding: 16px; cursor: pointer; position: relative; text-align: left; color: var(--text);
   display: flex; flex-direction: column; gap: 9px; min-height: 122px;
+  box-shadow: var(--card-shadow);
   transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
-.card:hover { border-color: var(--accent); background: var(--surface2); }
+.card:hover { background: var(--card2); }
 .card .logo-row { display: flex; align-items: center; gap: 11px; min-height: 46px; }
-.card img.logo { width: 46px; height: 46px; object-fit: contain; border-radius: 9px; background: var(--surface2); flex: none; }
+.card img.logo { width: 46px; height: 46px; object-fit: contain; border-radius: 9px; background: var(--card2); flex: none; }
 .card .logo-fallback {
-  width: 46px; height: 46px; border-radius: 9px; background: var(--surface2); flex: none;
+  width: 46px; height: 46px; border-radius: 9px; background: var(--card2); flex: none;
   display: inline-flex; align-items: center; justify-content: center;
-  font-weight: 800; font-size: 19px; color: var(--accent-soft);
+  font-weight: 800; font-size: 19px; color: var(--muted);
 }
 .card .name { font-weight: 700; font-size: 14.5px; line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .card .meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .card .foot { margin-top: auto; display: flex; justify-content: space-between; align-items: center; }
-.play-hint { color: var(--accent-soft); font-size: 12.5px; font-weight: 700; }
+.play-hint { color: var(--muted); font-size: 12.5px; font-weight: 700; }
 .card .star { position: absolute; top: 10px; right: 10px; }
 
-/* highlights (v0.3.2: 3 per row on a wide window, 2 per row below the
-   1160px breakpoint — 3 × ~280px cards + gaps need ~890px of grid
-   width, and the grid is viewport − sidebar − main padding, so 1160px
-   is where 3 columns stop fitting. Explicit repeat() counts, not
-   auto-fill: auto-fill is what let the pre-fix shrink-to-fit #main
-   collapse this grid to a single track.) */
+/* highlights: 3 per row wide, 2 below 1160px (explicit counts) */
 .hl-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 @media (max-width: 1160px) {
   .hl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .hl-card { cursor: default; min-height: 0; }
-.hl-thumb { width: 100%; height: 140px; object-fit: cover; border-radius: 9px; background: var(--surface2); }
+.hl-thumb { width: 100%; height: 140px; object-fit: cover; border-radius: 9px; background: var(--card2); }
 .hl-thumb.logo-fallback {
   display: flex; align-items: center; justify-content: center;
-  font-weight: 800; font-size: 32px; color: var(--accent-soft);
+  font-weight: 800; font-size: 32px; color: var(--muted);
 }
 
 /* scores */
@@ -427,8 +348,8 @@ input, select { font-family: inherit; }
 .ev-vs { color: var(--muted); font-size: 12px; font-weight: 700; flex: none; }
 .score-row {
   display: flex; align-items: center; gap: 16px;
-  background: var(--surface); border: 1px solid var(--border-soft);
-  border-radius: var(--radius); padding: 13px 16px;
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 13px 16px; box-shadow: var(--card-shadow);
 }
 .score-teams { flex: 1; display: flex; align-items: center; gap: 12px; min-width: 0; }
 .score-num { display: inline-flex; align-items: center; gap: 8px; font-size: 16px; font-variant-numeric: tabular-nums; }
@@ -436,75 +357,103 @@ input, select { font-family: inherit; }
 .score-sep { color: var(--muted); }
 .score-text { font-weight: 700; font-size: 14px; }
 .score-meta { display: flex; align-items: center; gap: 10px; }
-.score-status { color: var(--accent-soft); font-size: 13px; font-weight: 700; }
+.score-status { color: var(--green); font-size: 13px; font-weight: 700; }
 
 /* settings */
 .settings-wrap { display: flex; flex-direction: column; gap: 16px; max-width: 720px; }
-.settings-card { background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius); padding: 20px 22px; }
+.settings-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 20px 22px; box-shadow: var(--card-shadow);
+}
 .settings-card h2 { margin: 0 0 14px; font-size: 17px; }
 .settings-card h3 { margin: 18px 0 6px; font-size: 14px; }
 .settings-card p { margin: 6px 0; line-height: 1.55; }
 .about-line { font-size: 15px; }
 .set-row {
   display: grid; grid-template-columns: 1fr auto; gap: 2px 16px;
-  padding: 13px 0; border-top: 1px solid var(--border-soft); align-items: center;
+  padding: 13px 0; border-top: 1px solid var(--line); align-items: center;
 }
 .set-row:first-of-type { border-top: none; }
 .set-label { font-weight: 700; font-size: 14.5px; }
 .set-desc { grid-column: 1; color: var(--muted); font-size: 13px; line-height: 1.45; }
 .set-select {
   grid-row: 1 / span 2; grid-column: 2;
-  padding: 8px 30px 8px 11px; border-radius: 9px;
-  border: 1px solid var(--border); background: var(--surface2); color: var(--text);
+  padding: 7px 30px 7px 9px; border-radius: 8px; font-size: 13px;
+  border: 1px solid var(--line); background: var(--card2); color: var(--text);
   appearance: none; -webkit-appearance: none;
-  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><path d='M1 1l5 5 5-5' stroke='%2393a0bb' stroke-width='2' fill='none'/></svg>");
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><path d='M1 1l5 5 5-5' stroke='%239A9AA0' stroke-width='2' fill='none'/></svg>");
   background-repeat: no-repeat; background-position: right 10px center;
 }
-.set-select option { background: var(--surface); color: var(--text); }
-.set-check { grid-row: 1 / span 2; grid-column: 2; width: 19px; height: 19px; accent-color: var(--accent); }
+:root[data-theme="light"] .set-select {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><path d='M1 1l5 5 5-5' stroke='%236E6E73' stroke-width='2' fill='none'/></svg>");
+}
+.set-select option { background: var(--card); color: var(--text); }
+/* Custom checkbox (AniStation switch semantics: quiet track, green
+   when on) — the native box outline was near-invisible on both
+   themes in WebKit/WebView2. */
+.set-check {
+  grid-row: 1 / span 2; grid-column: 2; width: 19px; height: 19px;
+  margin: 0; flex: none; cursor: pointer; position: relative;
+  appearance: none; -webkit-appearance: none;
+  border: 1.5px solid var(--muted); border-radius: 5px; background: transparent;
+}
+.set-check:hover { border-color: var(--text); }
+.set-check:checked { background: var(--green); border-color: var(--green); }
+.set-check:checked::after {
+  content: ""; position: absolute; left: 5.5px; top: 2px;
+  width: 5px; height: 10px; border: solid #fff;
+  border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
 
-/* skeleton shimmer */
+/* skeleton shimmer (AniStation .skeleton) */
 .skel-list { display: flex; flex-direction: column; gap: 9px; }
 .skel {
   border-radius: var(--radius);
-  background: linear-gradient(100deg, var(--surface) 40%, var(--surface2) 50%, var(--surface) 60%);
-  background-size: 200% 100%; animation: shimmer 1.3s infinite linear;
-  border: 1px solid var(--border-soft);
+  background: linear-gradient(90deg, var(--card) 25%, var(--card2) 50%, var(--card) 75%);
+  background-size: 200% 100%; animation: shimmer 1.4s infinite linear;
+  border: 1px solid var(--line);
 }
 .skel-row { height: 64px; }
 .skel-card { height: 122px; }
 .skel-grid { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
 @keyframes shimmer { to { background-position: -200% 0; } }
 
+/* error (AniStation .error, both themes) */
 .error {
-  background: #2a1718; border: 1px solid #5a2628; color: #ffb4b4;
-  padding: 14px 16px; border-radius: var(--radius); margin: 8px 0;
+  color: #fca5a5; background: #2a1418; border: 1px solid #5b2127;
+  padding: 12px 14px; border-radius: 10px; margin: 12px 0;
 }
+:root[data-theme="light"] .error { color: #b3261e; background: #fdecea; border-color: #f5c6c2; }
 .error .btn { margin-top: 10px; }
+/* buttons (AniStation .btn / .btn.pill.white) */
 .btn {
-  padding: 9px 16px; border-radius: 9px; border: 1px solid var(--border);
-  background: var(--surface2); color: var(--text); font-size: 14px; font-weight: 600;
+  background: var(--pill-dark); color: var(--text); border: 1px solid var(--line);
+  padding: 9px 18px; border-radius: 20px; font-size: 14px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
 }
-.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 700; }
+.btn:hover { filter: brightness(1.15); }
+:root[data-theme="light"] .btn:hover { filter: brightness(0.96); }
+.btn.primary { background: var(--pill); color: var(--pill-text); border-color: transparent; font-weight: 700; }
+.btn:disabled { opacity: .45; cursor: default; }
 
-/* --- toast --- */
+/* --- toast (AniStation glass pill) --- */
 .feed-banner {
   background: var(--accent-dim);
-  border: 1px solid var(--accent); border-radius: 11px;
+  border: 1px solid var(--line); border-radius: 11px;
   color: var(--text); font-size: 13.5px; line-height: 1.5;
   padding: 10px 14px; margin: 0 0 14px;
 }
 #toast {
-  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-  background: var(--surface2); border: 1px solid var(--border); color: var(--text);
-  padding: 10px 18px; border-radius: 999px; z-index: 60; font-size: 14px;
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
+  position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%);
+  background: var(--glass-fill-strong);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  border: 1px solid var(--line); color: var(--text);
+  padding: 10px 18px; border-radius: 20px; z-index: 300; font-size: 14px;
+  box-shadow: 0 8px 24px var(--shadow); max-width: 80vw; text-align: center;
 }
 
-/* --- IPTV (v0.3.3) ---------------------------------------------------------
-   Playlists list, the two add forms (reusing .settings-card / .set-row
-   / .set-select / .set-check from Settings) and the Televizo-style
-   channel browser ("All channels N" + category rows with counts). */
+/* --- IPTV (v0.3.3): playlists list, add forms, channel browser --- */
 .iptv-head { display: flex; align-items: flex-start; gap: 14px; margin-bottom: 12px; flex-wrap: wrap; }
 .iptv-title { margin: 0; font-size: 20px; }
 .iptv-actions { display: flex; gap: 10px; margin-left: auto; flex-wrap: wrap; }
@@ -514,60 +463,82 @@ input, select { font-family: inherit; }
 .iptv-empty .iptv-actions { justify-content: center; margin: 18px 0 0; }
 .iptv-row {
   display: flex; align-items: center; gap: 14px;
-  background: var(--surface); border: 1px solid var(--border-soft);
+  background: var(--card); border: 1px solid var(--line);
   border-radius: var(--radius); padding: 14px 16px; margin-bottom: 10px;
   cursor: pointer; width: 100%; text-align: left; color: var(--text);
+  box-shadow: var(--card-shadow);
 }
-.iptv-row:hover { border-color: var(--accent); background: var(--surface2); }
+.iptv-row:hover { background: var(--card2); }
 .iptv-row-main { flex: 1; min-width: 0; }
 .iptv-row-name { font-weight: 700; font-size: 15.5px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .iptv-row-sub { color: var(--muted); font-size: 13px; margin-top: 3px; line-height: 1.5; word-break: break-all; }
 .iptv-row-meta { color: var(--muted); font-size: 13px; white-space: nowrap; }
-.iptv-badge-off { color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 700; }
+.iptv-badge-off { color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 700; }
 .iptv-badge-exp { color: var(--danger); font-size: 12.5px; font-weight: 700; }
 .iptv-row-btn { flex: none; }
+/* Restore Free IPTV row: same card surface as a playlist row, shown
+   only while the seeded playlist is absent (app.js renderIptvList). */
+.iptv-restore {
+  display: flex; align-items: center; gap: 14px;
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--radius); padding: 14px 16px; margin-bottom: 10px;
+  color: var(--text); box-shadow: var(--card-shadow);
+}
+.iptv-restore-ico {
+  flex: none; width: 40px; height: 40px; border-radius: 50%;
+  background: var(--card2); color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center;
+}
 .iptv-form { max-width: 720px; }
 .iptv-input {
   grid-row: 1 / span 2; grid-column: 2;
-  padding: 9px 11px; border-radius: 9px; min-width: 260px;
-  border: 1px solid var(--border); background: var(--surface2); color: var(--text);
+  padding: 9px 12px; border-radius: 10px; min-width: 260px; font-size: 14px;
+  border: 1px solid var(--line); background: var(--card2); color: var(--text);
 }
 .iptv-input::placeholder { color: var(--muted); }
 .iptv-form .iptv-actions { margin: 14px 0 0; }
 .iptv-cat {
   display: flex; align-items: center; gap: 12px; width: 100%;
-  background: var(--surface); border: 1px solid var(--border-soft);
+  background: var(--card); border: 1px solid var(--line);
   border-radius: var(--radius); padding: 14px 16px; margin-bottom: 9px;
   color: var(--text); text-align: left; font-size: 15px;
+  box-shadow: var(--card-shadow);
 }
-.iptv-cat:hover { border-color: var(--accent); background: var(--surface2); }
+.iptv-cat:hover { background: var(--card2); }
 .iptv-cat-name { flex: 1; font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .iptv-cat-count { color: var(--muted); font-variant-numeric: tabular-nums; }
 .iptv-cat-chev { color: var(--muted); font-size: 18px; }
 .iptv-cat.open .iptv-cat-chev { transform: rotate(90deg); }
-.iptv-epg { color: var(--accent-soft); font-size: 12.5px; display: block; margin-top: 2px; line-height: 1.45; }
+.iptv-epg { color: var(--green); font-size: 12.5px; display: block; margin-top: 2px; line-height: 1.45; }
 .iptv-ep-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px; }
 .iptv-ep-row {
   display: flex; align-items: center; gap: 12px; width: 100%;
-  background: var(--surface); border: 1px solid var(--border-soft);
+  background: var(--card); border: 1px solid var(--line);
   border-radius: 11px; padding: 11px 14px; color: var(--text); text-align: left;
 }
-.iptv-ep-row:hover { border-color: var(--accent); }
+.iptv-ep-row:hover { background: var(--card2); }
 
 /* ==========================================================================
    PLAYER — chrome rules ported from AniFam (round 8–10)
    ========================================================================== */
-/* Player mode (AniStation v0.5.2, P-01): the player sits BELOW the
-   40px app title bar, which stays visible above it but trimmed —
-   back / forward / refresh, search and theme switch hide, window
-   controls stay. In true fullscreen, or maximised + idle, the app bar hides
-   too (player-top-hidden) and the player expands to top: 0. */
+/* Player mode (AniStation pattern): the player sits BELOW the app
+   title bar, which stays visible above it but trimmed to 48px —
+   hamburger, back / forward / refresh and theme switch
+   hide, brand + window controls stay. In true fullscreen, or
+   maximised + idle, the app bar hides too (player-top-hidden) and
+   the player expands to top: 0. Player token scope: the sheet is
+   always dark glass, so its secondary text keeps the dark-theme
+   muted/live values in both app themes. */
 #player-root {
-  position: fixed; left: 0; right: 0; bottom: 0; top: 40px; z-index: 40; background: #000;
+  --muted: #9A9AA0; --live: #FF2D55;
+  position: fixed; left: 0; right: 0; bottom: 0; top: 64px; z-index: 40; background: #000;
 }
+body.player-mode #topbar { flex: 0 0 48px; height: 48px; min-height: 48px; max-height: 48px; }
+body.player-mode #player-root { top: 48px; }
+body.player-mode #topbar #btnSidebarToggle,
 body.player-mode #topbar .tb-nav,
-body.player-mode #topbar .search-box,
 body.player-mode #topbar #btnTheme { display: none; }
+body.player-mode .tb-brand { pointer-events: none; }
 body.player-mode.player-top-hidden #topbar { display: none; }
 body.player-mode.player-top-hidden #player-root { top: 0; }
 #player-root[hidden] { display: none !important; }
@@ -600,16 +571,9 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .p-top { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px;
   padding: 14px 22px; border-bottom: none;
   user-select: none; -webkit-user-select: none; }
-/* Player brand (v0.3.3): the SAME mark + wordmark as the sidebar brand
-   (24px logo, 19px .brand-name — no second, bigger brand), sitting in
-   the in-player top bar right after the back chevron. White + drop
-   shadows like the other player glyphs, so it reads over any frame.
-   It lives inside .p-top, so idle hides it with the rest of the
-   player chrome, windowed and fullscreen alike. */
-.p-brand { display: flex; align-items: center; gap: 8px; flex: none; }
-.p-brand .brand-name { color: #fff;
-  text-shadow: 0 1px 4px rgba(0,0,0,.85), 0 0 12px rgba(0,0,0,.55); }
-.p-brand .brand-logo { filter: drop-shadow(0 1px 3px rgba(0,0,0,.85)); }
+/* No brand in the player top bar (user order 2026-12-04): the logo +
+   name live only in the app title bar above; the title block sits
+   directly after the back chevron. */
 .p-title-block { flex: 1; min-width: 0; margin-left: 2px; }
 .p-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .p-title { color: #fff; font-size: 17px; font-weight: 700; overflow: hidden;
@@ -653,11 +617,15 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .p-vol { width: 80px; accent-color: #fff; filter: drop-shadow(0 1px 3px rgba(0,0,0,.85)); flex: none; }
 .win-controls { display: flex; align-items: center; gap: 2px; }
 .win-btn {
-  width: 32px; height: 28px; border: none; background: transparent; color: var(--text);
-  display: inline-flex; align-items: center; justify-content: center; border-radius: 6px;
+  width: 30px; height: 24px; border: none; background: transparent; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; border-radius: 7px; padding: 0;
 }
-.win-btn:hover { background: rgba(255, 255, 255, 0.12); }
-.win-btn.close:hover { background: var(--live); color: #fff; }
+.win-btn:hover { background: rgba(255, 255, 255, 0.14); color: var(--text); }
+.win-btn:active { background: rgba(255, 255, 255, 0.20); }
+:root[data-theme="light"] .win-btn:hover { background: rgba(0, 0, 0, 0.08); }
+:root[data-theme="light"] .win-btn:active { background: rgba(0, 0, 0, 0.14); }
+.win-btn.close:hover { background: #e81123; color: #fff; }
+.win-btn.close:active { background: #b80f1d; color: #fff; }
 /* Idle (AniStation player.css:33-39): idle hides the WHOLE in-player
    chrome — top bar and bottom bar together, windowed and fullscreen
    alike. The app #topbar above is governed separately by syncTopBars
@@ -710,7 +678,7 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 
 .player-spinner {
   position: absolute; inset: 0; margin: auto; width: 44px; height: 44px; z-index: 4;
-  border: 3px solid rgba(255, 255, 255, 0.2); border-top-color: var(--accent); border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.2); border-top-color: #FF2D55; border-radius: 50%;
   animation: spin 800ms linear infinite; pointer-events: none; opacity: 0; transition: opacity var(--slow) var(--ease);
 }
 .player-spinner.on { opacity: 1; }
@@ -850,47 +818,39 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .p-pop-opt .opt-check svg { width: 18px; height: 18px; }
 /* Fastest badge (server pop): same accent pill as the stream picker. */
 .pm-fastest {
-  background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 800;
+  background: #FF2D55; color: #fff; font-size: 10.5px; font-weight: 800;
   padding: 2px 7px; border-radius: 999px; text-transform: uppercase; letter-spacing: 0.4px; white-space: nowrap; flex: none;
 }
 /* (Idle hides the sheet + popover with the rest of the chrome —
    see the idle block with the other chrome rules, above.) */
 
-/* --- responsive --- */
+/* --- responsive ---
+   AniStation has no width breakpoints; VertexTV's min window is
+   960x620, where the 248px sidebar still fits. Below that (browser/dev only) the rail auto-collapses
+   to icons and cards go single-column. */
 @media (max-width: 1080px) {
-  #topbar { padding: 0 10px; }
-  #sidebar { width: 200px; }
-  .search-wrap { width: 240px; }
+  .tb-brand { margin-right: 24px; }
   #main { padding: 16px 14px 32px; }
 }
 @media (max-width: 760px) {
-  /* Narrow rail: icons only, labels and count badges hidden. */
-  #sidebar { width: 60px; padding: 0 8px 12px; }
-  .side-brand { justify-content: center; padding: 0; height: 40px; }
-  .side-brand .brand-name { display: none; }
-  .side-item { justify-content: center; padding: 0; }
-  .side-item span, .side-match span:not(.live-dot):not(.side-count), .side-sec, .side-ver { display: none; }
-  .side-match { justify-content: center; padding: 0; }
-  .side-count { display: none; }
-  .search-wrap { width: 200px; }
-  /* One card per row on a narrow rail — two would be unreadable. */
+  #sidebar { width: 76px; flex: 0 0 76px; padding: 18px 10px; }
+  .side-item .nav-lbl, .side-match .nav-lbl, .side-match .side-count,
+  .side-sec, .side-ver { display: none; }
+  .side-item, .side-match { justify-content: center; padding: 11px 0; }
+  .tb-brand { margin-right: 8px; }
+  .tb-brand .brand-name { display: none; }
   .event-rows { grid-template-columns: 1fr; }
   .mc-score { font-size: 21px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
-  /* Highlights stay 2 per row here too: the .grid auto-fill rule
-     above would otherwise win over .hl-grid by source order (same
-     specificity) and re-introduce the single-track collapse. */
   .hl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  /* (No volume rule here: the player volume slider is always
-     visible — never hover-only, at any width.) */
 }
 
-/* Motion is optional (motion.md › Make motion optional): with reduced
-   motion every entrance, pulse, shimmer and the search sweep become
-   instant. With reduced transparency the glass bars go opaque. */
+/* Motion is optional: with reduced motion every entrance, pulse,
+   shimmer becomes instant. With reduced
+   transparency the glass toast/sheet go opaque. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
 @media (prefers-reduced-transparency: reduce) {
-  #topbar { background: var(--bg2); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  #toast, .p-sheet, .p-sheet-pop { background: var(--card); backdrop-filter: none; -webkit-backdrop-filter: none; }
 }

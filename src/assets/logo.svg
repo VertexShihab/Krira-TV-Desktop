@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="89 83 372 372" width="256" height="256"><title>VertexTV — corner flag and football</title>
-<!-- In-app brand mark (sidebar + player, rendered at 24px). The SAME logo
-     in light and dark theme: the artwork (navy pole, faceted blue flag,
-     white football) sits on its white tile in both, exactly like the app
-     icon — without the tile the navy pole and ball outline would vanish
-     on the dark sidebar. The viewBox is cropped tight around the artwork
+<!-- In-app brand mark for the LIGHT theme (titlebar + player, rendered
+     at 24-32px): navy pole, faceted blue flag and white football on a
+     white tile, exactly like the app icon. The dark theme uses
+     logo-dark.svg (near-black tile, white pole); styles.css swaps the
+     two by [data-theme]. The viewBox is cropped tight around the artwork
      (the full 512 icon canvas would render the mark only ~15px tall
      inside the 24px box); the geometry is the picked 512-canvas artwork
      unchanged: pole x150-162 y110-420, flag (162,110)-(400,170)-(162,240),

@@ -138,6 +138,18 @@ function mockInvoke(cmd, args) {
         series_count: 1, updated_at: now, created_at: now, expires_at: now + 86400 * 30,
         status: 'active', epg_urls: [], server_timezone: null, allowed_formats: ['m3u8', 'ts'],
       });
+    case 'iptv_restore_free_iptv':
+      return Promise.resolve({
+        id: 'mock-free', kind: 'm3u', title: 'Free IPTV',
+        url: 'https://example.invalid/free.m3u', username: '', enabled: true,
+        use_default_ua: true, user_agent: '', update_interval: 'weekly',
+        enable_channels: true, enable_movies: false, enable_series: false,
+        stream_type: 'm3u8', archive_duration: 'auto', load_epg: true,
+        use_all_guides: true, count: 3, movie_count: 0, series_count: 0,
+        updated_at: now, created_at: now, expires_at: null, status: null,
+        epg_urls: [], server_timezone: null, allowed_formats: ['m3u8'],
+        is_free_iptv: true,
+      });
     case 'iptv_delete_playlist':
       return Promise.resolve(null);
     case 'iptv_set_playlist_enabled':
@@ -168,11 +180,12 @@ async function invoke(cmd, args) {
 const $ = (id) => document.getElementById(id);
 const els = {
   sideTabs: document.querySelectorAll('#sidebar .side-item[data-tab]'),
-  search: $('searchInput'),
-  searchWrap: $('searchWrap'),
-  btnSearchToggle: $('btnSearchToggle'),
-  btnSearchClose: $('btnSearchClose'),
+  channelSearch: $('channelSearch'),
+  channelSearchClear: $('channelSearchClear'),
+  iptvSearch: $('iptvSearch'),
+  iptvSearchClear: $('iptvSearchClear'),
   btnTheme: $('btnTheme'),
+  btnSidebarToggle: $('btnSidebarToggle'),
   favFilter: $('btnFavFilter'),
   refresh: $('btnRefresh'),
   sideMatches: $('sideMatches'),
@@ -226,6 +239,7 @@ const els = {
   iptvStatus: $('iptvStatus'),
   iptvError: $('iptvError'),
   iptvListBody: $('iptvListBody'),
+  iptvRestore: $('iptvRestore'),
   iptvEmpty: $('iptvEmpty'),
   iptvList: $('iptvList'),
   iptvFormM3u: $('iptvFormM3u'),
@@ -286,7 +300,7 @@ const state = {
   eventsFetchedAt: 0,
   statusFilter: 'live',
   sportFilter: 'all',
-  query: '',
+  channelQuery: '',
   favOnly: false,
   favourites: new Set(JSON.parse(localStorage.getItem('vertex.favs') || '[]')),
   channels: [],
@@ -308,6 +322,7 @@ const state = {
     browse: null, // { playlist, groups, channels, movies, series, total }
     kind: 'live',
     openGroup: null, // group title, or '__all__'
+    query: '', // playlist-browser search (name filter, all categories)
     openSeries: null, // series id with its episodes expanded
     episodes: {}, // series id -> [episodes]
     epg: {}, // channel id -> [programmes]
@@ -330,8 +345,8 @@ function toast(msg) {
    Persisted as vertex.theme in localStorage. */
 const THEME_KEY = 'vertex.theme';
 const THEME_SVG = {
-  sun: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
-  moon: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>',
+  sun: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>',
 };
 function currentTheme() { return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'; }
 function syncThemeBtn() {
@@ -352,21 +367,57 @@ if (els.btnTheme) {
   els.btnTheme.addEventListener('click', () => applyTheme(currentTheme() === 'light' ? 'dark' : 'light'));
 }
 
-/* --- animated search (v0.2.0 restructure) ---------------------------------
-   The search icon toggles the expanding pill in the title bar; the
-   pill sweeps in with clip-path (CSS), no layout animation. Closing
-   keeps the query — the filter stays applied, only the field hides.
-   Escape closes the pill when it is open. */
-function setSearchOpen(open) {
-  if (!els.searchWrap) return;
-  els.searchWrap.classList.toggle('open', open);
-  if (els.btnSearchToggle) els.btnSearchToggle.setAttribute('aria-expanded', String(open));
-  if (open) els.search.focus();
-  else els.search.blur();
+/* --- sidebar collapse (AniStation hamburger) ------------------------------
+   The titlebar hamburger collapses the 248px sidebar to the 76px
+   icon rail (body.sidebar-collapsed); the choice persists as
+   vertex.sidebarCollapsed and the boot script in index.html applies
+   it before first paint. */
+function syncSidebarToggle() {
+  if (!els.btnSidebarToggle) return;
+  els.btnSidebarToggle.setAttribute('aria-expanded',
+    String(!document.body.classList.contains('sidebar-collapsed')));
 }
-function isSearchOpen() { return !!els.searchWrap && els.searchWrap.classList.contains('open'); }
-if (els.btnSearchToggle) els.btnSearchToggle.addEventListener('click', () => setSearchOpen(!isSearchOpen()));
-if (els.btnSearchClose) els.btnSearchClose.addEventListener('click', () => setSearchOpen(false));
+if (els.btnSidebarToggle) {
+  syncSidebarToggle();
+  els.btnSidebarToggle.addEventListener('click', () => {
+    const collapsed = document.body.classList.toggle('sidebar-collapsed');
+    try { localStorage.setItem('vertex.sidebarCollapsed', collapsed ? '1' : '0'); } catch { /* private mode */ }
+    syncSidebarToggle();
+  });
+}
+
+/* --- page search boxes (2026-12-04) ----------------------------------------
+   The titlebar search is gone (user order). Search now lives on the
+   pages that have something to filter: Channels (right of the category
+   chips) and the IPTV playlist browser (right of the Channels /
+   Movies / Series tabs). Live filter as he types; the clear button
+   and Escape both empty the box and restore the unfiltered list.
+   Home / Highlights no longer have a search — the titlebar pill was
+   their only one. */
+function wirePageSearch(input, clearBtn, onChange) {
+  if (!input) return;
+  const sync = () => { if (clearBtn) clearBtn.classList.toggle('hidden', !input.value); };
+  input.addEventListener('input', () => { sync(); onChange(input.value); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && input.value) {
+      e.stopPropagation();
+      input.value = '';
+      sync();
+      onChange('');
+    }
+  });
+  if (clearBtn) clearBtn.addEventListener('click', () => {
+    input.value = '';
+    sync();
+    onChange('');
+    input.focus();
+  });
+  sync();
+}
+function clearPageSearch(input, clearBtn) {
+  if (input) input.value = '';
+  if (clearBtn) clearBtn.classList.add('hidden');
+}
 
 /* --- frameless window controls (v0.2.0) ------------------------------------
    The window is frameless (tauri.conf decorations:false), so this topbar
@@ -521,6 +572,15 @@ function fmtTime(ev) {
     : ev.start_time_utc ? Date.parse(ev.start_time_utc) : NaN;
   if (!isFinite(ts)) return '—';
   return new Date(ts).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+
+// Favourite star (AniStation ICO.star / starFill paths): outline when
+// off, filled amber when on — SVG, never a text glyph.
+function starSvg(fav) {
+  const d = 'M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z';
+  return fav
+    ? `<svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`
+    : `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
 }
 
 function teamLogo(team, cls) {
@@ -720,16 +780,9 @@ function updateMatchCounts() {
 
 function filteredEvents() {
   const list = state.events[state.statusFilter] || [];
-  const q = state.query.trim().toLowerCase();
   return list.filter((ev) => {
     if (state.favOnly && !state.favourites.has('ev:' + ev.id)) return false;
     if (state.sportFilter !== 'all' && ((ev.sport && ev.sport.name) || 'Other') !== state.sportFilter) return false;
-    if (q) {
-      const hay = [ev.team1 && ev.team1.name, ev.team2 && ev.team2.name,
-        ev.tournament && ev.tournament.name, ev.match_type && ev.match_type.name]
-        .join(' ').toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
     return true;
   });
 }
@@ -954,7 +1007,7 @@ function renderEvents() {
           <span class="mc-score">${big}</span>
           <span class="mc-meta">${meta}</span>
         </span>
-        <span class="star ${fav ? 'fav' : ''}" data-star="ev:${esc(ev.id)}" title="Favourite">${fav ? '★' : '☆'}</span>`;
+        <span class="star ${fav ? 'fav' : ''}" data-star="ev:${esc(ev.id)}" title="Favourite">${starSvg(fav)}</span>`;
       row.querySelector('[data-star]').addEventListener('click', (e) => {
         e.stopPropagation();
         const key = 'ev:' + ev.id;
@@ -1285,7 +1338,7 @@ function buildChannelChips() {
 }
 
 function filteredChannels() {
-  const q = state.query.trim().toLowerCase();
+  const q = state.channelQuery.trim().toLowerCase();
   return state.channels.filter((ch) => {
     if (state.channelCategory === '__fav__' && !state.favourites.has('ch:' + (ch.id != null ? ch.id : ch.name))) return false;
     if (state.channelCategory !== 'all' && state.channelCategory !== '__fav__' && (ch.category || '') !== state.channelCategory) return false;
@@ -1311,7 +1364,7 @@ function renderChannels() {
       ? `<img class="logo" src="${esc(ch.logo)}" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
       : `<span class="logo logo-fallback">${letter}</span>`;
     card.innerHTML = `
-      <span class="star ${fav ? 'fav' : ''}" data-star="${esc(key)}" title="Favourite">${fav ? '★' : '☆'}</span>
+      <span class="star ${fav ? 'fav' : ''}" data-star="${esc(key)}" title="Favourite">${starSvg(fav)}</span>
       <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
       <span class="meta">${ch.category ? `<span class="badge">${esc(ch.category)}</span>` : ''}<span>${esc(streamsLabel(streams))}</span></span>
       <span class="foot"><span class="play-hint">▶ Play</span></span>`;
@@ -1369,12 +1422,7 @@ function hlFields(h) {
 }
 
 function renderHighlights() {
-  const q = state.query.trim().toLowerCase();
-  const list = state.highlights.filter((h) => {
-    if (!q) return true;
-    const f = hlFields(h);
-    return [f.title, f.t1, f.t2, f.tourn].join(' ').toLowerCase().includes(q);
-  });
+  const list = state.highlights;
   els.hlEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.highlights);
   els.hlGrid.innerHTML = '';
   list.forEach((h) => {
@@ -1533,6 +1581,13 @@ function iptvExpiryLine(pl) {
   return parts.join(', ');
 }
 
+function iptvStatusLine() {
+  const n = state.iptv.playlists.length;
+  return n
+    ? `${n} playlist${n === 1 ? '' : 's'}${MOCK ? ' · demo data (no desktop shell)' : ''}`
+    : 'No playlists yet.';
+}
+
 async function loadIptvPlaylists() {
   els.iptvError.classList.add('hidden');
   els.iptvStatus.textContent = 'Loading playlists…';
@@ -1541,9 +1596,7 @@ async function loadIptvPlaylists() {
     state.iptv.playlists = Array.isArray(list) ? list : [];
     state.loaded.iptv = true;
     renderIptvList();
-    els.iptvStatus.textContent = state.iptv.playlists.length
-      ? `${state.iptv.playlists.length} playlist${state.iptv.playlists.length === 1 ? '' : 's'}${MOCK ? ' · demo data (no desktop shell)' : ''}`
-      : 'No playlists yet.';
+    els.iptvStatus.textContent = iptvStatusLine();
   } catch (e) {
     els.iptvError.textContent = 'Could not load playlists: ' + esc(e && e.message ? e.message : e);
     els.iptvError.classList.remove('hidden');
@@ -1554,6 +1607,12 @@ async function loadIptvPlaylists() {
 function renderIptvList() {
   const list = state.iptv.playlists;
   els.iptvEmpty.classList.toggle('hidden', list.length > 0);
+  // Restore Free IPTV row: only while no playlist is the seeded one.
+  // Rust flags it (is_free_iptv, matched by normalised URL), so a
+  // renamed copy counts as present and is never duplicated. The row
+  // starts hidden in the HTML and render only runs after a load, so
+  // it never flashes before the playlists are known.
+  els.iptvRestore.classList.toggle('hidden', list.some((p) => p.is_free_iptv));
   els.iptvListBody.innerHTML = '';
   list.forEach((pl) => {
     const row = document.createElement('div');
@@ -1625,9 +1684,7 @@ function renderIptvList() {
         await invoke('iptv_delete_playlist', { id: pl.id });
         state.iptv.playlists = state.iptv.playlists.filter((p) => p.id !== pl.id);
         renderIptvList();
-        els.iptvStatus.textContent = state.iptv.playlists.length
-          ? `${state.iptv.playlists.length} playlist${state.iptv.playlists.length === 1 ? '' : 's'}`
-          : 'No playlists yet.';
+        els.iptvStatus.textContent = iptvStatusLine();
         toast('Playlist deleted.');
       } catch (err) {
         toast('Delete failed: ' + (err && err.message ? err.message : err));
@@ -1646,6 +1703,8 @@ async function openIptvBrowse(id) {
     const data = await invoke('iptv_browse', { id });
     state.iptv.browse = data;
     state.iptv.kind = 'live';
+    state.iptv.query = '';
+    clearPageSearch(els.iptvSearch, els.iptvSearchClear);
     state.iptv.openGroup = null;
     state.iptv.openSeries = null;
     state.iptv.episodes = {};
@@ -1715,54 +1774,77 @@ function renderIptvBrowse() {
   const pl = browse.playlist;
   els.iptvBrowseTitle.textContent = pl.title;
   els.iptvSeg.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.kind === state.iptv.kind));
-  const q = state.query.trim().toLowerCase();
-  const matchQ = (ch) => !q || (ch.name || '').toLowerCase().includes(q) || (ch.group || '').toLowerCase().includes(q);
+  const q = state.iptv.query.trim().toLowerCase();
+  const matchQ = (ch) => !q || (ch.name || '').toLowerCase().includes(q);
   els.iptvBrowseBody.innerHTML = '';
   if (state.iptv.kind === 'live') {
     els.iptvBrowseStatus.textContent = `${browse.total} channels · ${pl.kind === 'xtream' ? 'Xtream Codes' : 'M3U'}${pl.expires_at ? ' · expires ' + fmtDateTime(pl.expires_at) : ''}`;
-    const allRow = document.createElement('button');
-    allRow.type = 'button';
-    allRow.className = 'iptv-cat' + (state.iptv.openGroup === '__all__' ? ' open' : '');
-    allRow.innerHTML = `<span class="iptv-cat-name">All channels</span><span class="iptv-cat-count">${browse.total}</span><span class="iptv-cat-chev">›</span>`;
-    allRow.addEventListener('click', () => {
-      state.iptv.openGroup = state.iptv.openGroup === '__all__' ? null : '__all__';
-      renderIptvBrowse();
-    });
-    els.iptvBrowseBody.appendChild(allRow);
-    if (state.iptv.openGroup === '__all__') {
-      const grid = document.createElement('div');
-      grid.className = 'grid';
-      grid.style.marginBottom = '12px';
-      const chans = browse.channels.filter(matchQ).slice(0, 400);
-      chans.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
-      els.iptvBrowseBody.appendChild(grid);
-      fetchIptvEpgForGroup(chans);
-    }
-    browse.groups.forEach(([group, count]) => {
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'iptv-cat' + (state.iptv.openGroup === group ? ' open' : '');
-      row.innerHTML = `<span class="iptv-cat-name">${esc(group)}</span><span class="iptv-cat-count">${count}</span><span class="iptv-cat-chev">›</span>`;
-      row.addEventListener('click', () => {
-        state.iptv.openGroup = state.iptv.openGroup === group ? null : group;
+    if (q) {
+      const hits = browse.channels.filter(matchQ);
+      if (!hits.length) {
+        const p = document.createElement('p');
+        p.className = 'muted empty';
+        p.textContent = `No channels match “${state.iptv.query.trim()}”.`;
+        els.iptvBrowseBody.appendChild(p);
+      } else {
+        const grid = document.createElement('div');
+        grid.className = 'grid';
+        const shown = hits.slice(0, 400);
+        shown.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
+        els.iptvBrowseBody.appendChild(grid);
+        fetchIptvEpgForGroup(shown);
+        if (hits.length > 400) {
+          const more = document.createElement('p');
+          more.className = 'muted';
+          more.textContent = `Showing 400 of ${hits.length} matches — keep typing to narrow the search.`;
+          els.iptvBrowseBody.appendChild(more);
+        }
+      }
+    } else {
+      const allRow = document.createElement('button');
+      allRow.type = 'button';
+      allRow.className = 'iptv-cat' + (state.iptv.openGroup === '__all__' ? ' open' : '');
+      allRow.innerHTML = `<span class="iptv-cat-name">All channels</span><span class="iptv-cat-count">${browse.total}</span><span class="iptv-cat-chev">›</span>`;
+      allRow.addEventListener('click', () => {
+        state.iptv.openGroup = state.iptv.openGroup === '__all__' ? null : '__all__';
         renderIptvBrowse();
       });
-      els.iptvBrowseBody.appendChild(row);
-      if (state.iptv.openGroup === group) {
+      els.iptvBrowseBody.appendChild(allRow);
+      if (state.iptv.openGroup === '__all__') {
         const grid = document.createElement('div');
         grid.className = 'grid';
         grid.style.marginBottom = '12px';
-        const chans = browse.channels.filter((ch) => ch.group === group && matchQ(ch));
+        const chans = browse.channels.filter(matchQ).slice(0, 400);
         chans.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
         els.iptvBrowseBody.appendChild(grid);
         fetchIptvEpgForGroup(chans);
       }
-    });
-    if (!browse.channels.length) {
-      const p = document.createElement('p');
-      p.className = 'muted empty';
-      p.textContent = 'No channels in this playlist.';
-      els.iptvBrowseBody.appendChild(p);
+      browse.groups.forEach(([group, count]) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'iptv-cat' + (state.iptv.openGroup === group ? ' open' : '');
+        row.innerHTML = `<span class="iptv-cat-name">${esc(group)}</span><span class="iptv-cat-count">${count}</span><span class="iptv-cat-chev">›</span>`;
+        row.addEventListener('click', () => {
+          state.iptv.openGroup = state.iptv.openGroup === group ? null : group;
+          renderIptvBrowse();
+        });
+        els.iptvBrowseBody.appendChild(row);
+        if (state.iptv.openGroup === group) {
+          const grid = document.createElement('div');
+          grid.className = 'grid';
+          grid.style.marginBottom = '12px';
+          const chans = browse.channels.filter((ch) => ch.group === group && matchQ(ch));
+          chans.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
+          els.iptvBrowseBody.appendChild(grid);
+          fetchIptvEpgForGroup(chans);
+        }
+      });
+      if (!browse.channels.length) {
+        const p = document.createElement('p');
+        p.className = 'muted empty';
+        p.textContent = 'No channels in this playlist.';
+        els.iptvBrowseBody.appendChild(p);
+      }
     }
   } else if (state.iptv.kind === 'movie') {
     els.iptvBrowseStatus.textContent = `${browse.movies.length} movies`;
@@ -1774,10 +1856,18 @@ function renderIptvBrowse() {
         : 'M3U playlists have no movies section.';
       els.iptvBrowseBody.appendChild(p);
     } else {
-      const grid = document.createElement('div');
-      grid.className = 'grid';
-      browse.movies.filter(matchQ).forEach((m) => grid.appendChild(iptvChannelCard(m, 'movie', pl.title)));
-      els.iptvBrowseBody.appendChild(grid);
+      const hits = browse.movies.filter(matchQ);
+      if (!hits.length) {
+        const p = document.createElement('p');
+        p.className = 'muted empty';
+        p.textContent = `No movies match “${state.iptv.query.trim()}”.`;
+        els.iptvBrowseBody.appendChild(p);
+      } else {
+        const grid = document.createElement('div');
+        grid.className = 'grid';
+        hits.forEach((m) => grid.appendChild(iptvChannelCard(m, 'movie', pl.title)));
+        els.iptvBrowseBody.appendChild(grid);
+      }
     }
   } else {
     els.iptvBrowseStatus.textContent = `${browse.series.length} series`;
@@ -1787,6 +1877,11 @@ function renderIptvBrowse() {
       p.textContent = pl.kind === 'xtream'
         ? 'No series — the panel returned none, or series are disabled for this playlist.'
         : 'M3U playlists have no series section.';
+      els.iptvBrowseBody.appendChild(p);
+    } else if (q && !browse.series.some(matchQ)) {
+      const p = document.createElement('p');
+      p.className = 'muted empty';
+      p.textContent = `No series match “${state.iptv.query.trim()}”.`;
       els.iptvBrowseBody.appendChild(p);
     } else {
       browse.series.filter(matchQ).forEach((s) => {
@@ -1874,12 +1969,13 @@ els.scoreSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('cli
   els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
   loadScores(false);
 }));
-els.search.addEventListener('input', (e) => {
-  state.query = e.target.value;
-  if (state.tab === 'home') renderEvents();
-  else if (state.tab === 'channels') renderChannels();
-  else if (state.tab === 'highlights') renderHighlights();
-  else if (state.tab === 'iptv' && state.iptv.browse) renderIptvBrowse();
+wirePageSearch(els.channelSearch, els.channelSearchClear, (value) => {
+  state.channelQuery = value;
+  renderChannels();
+});
+wirePageSearch(els.iptvSearch, els.iptvSearchClear, (value) => {
+  state.iptv.query = value;
+  if (state.iptv.browse) renderIptvBrowse();
 });
 els.favFilter.addEventListener('click', () => {
   // Favourites lives in the sidebar on every tab. From another tab it
@@ -1895,10 +1991,6 @@ els.favFilter.addEventListener('click', () => {
 els.refresh.addEventListener('click', refreshAll);
 if (els.btnBack) els.btnBack.addEventListener('click', goBack);
 if (els.btnForward) els.btnForward.addEventListener('click', goForward);
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && isSearchOpen()) setSearchOpen(false);
-});
-
 els.qualityPref.value = state.qualityPref;
 els.forceLow.checked = state.forceLow;
 els.qualityPref.addEventListener('change', () => {
@@ -1934,6 +2026,30 @@ $('btnIptvEmptyXtream').addEventListener('click', () => iptvShowForm('xtream'));
 $('btnM3uCancel').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
 $('btnXtreamCancel').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
 $('btnIptvBack').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
+$('btnIptvRestore').addEventListener('click', async () => {
+  const btn = $('btnIptvRestore');
+  btn.disabled = true;
+  btn.textContent = 'Restoring…';
+  try {
+    // Rust re-adds the seeded playlist (weekly, on) and refreshes it
+    // before returning, so the channel count is already filled. It
+    // is idempotent — an existing copy is returned, not duplicated.
+    const restored = await invoke('iptv_restore_free_iptv');
+    if (!state.iptv.playlists.some((p) => p.id === restored.id)) {
+      state.iptv.playlists.unshift(restored);
+    }
+    renderIptvList();
+    els.iptvStatus.textContent = iptvStatusLine();
+    toast(restored.count
+      ? `Free IPTV restored — ${restored.count} channels.`
+      : 'Free IPTV restored. Its channels load on the next refresh.');
+  } catch (e) {
+    toast('Could not restore Free IPTV: ' + (e && e.message ? e.message : e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Restore Free IPTV';
+  }
+});
 els.iptvSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
   state.iptv.kind = b.dataset.kind;
   state.iptv.openGroup = null;

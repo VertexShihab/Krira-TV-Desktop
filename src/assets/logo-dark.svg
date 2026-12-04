@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="89 83 372 372" width="256" height="256"><title>VertexTV — corner flag and football (dark theme)</title>
+<!-- In-app brand mark for the DARK theme (sidebar/titlebar + player,
+     rendered at 24-32px): the same picked artwork as logo.svg on a
+     near-black tile (#0C0C0D, the dark surface token) with a white
+     pole so it stays visible; flag #40A4E8 / facet #0A54A0 and the
+     navy-and-white football are unchanged. The light theme uses
+     logo.svg (white tile, navy pole); styles.css swaps the two by
+     [data-theme]. The app icon stays the light logo. Geometry is the
+     picked 512-canvas artwork unchanged: pole x150-162 y110-420,
+     flag (162,110)-(400,170)-(162,240), facet
+     (162,110)-(400,170)-(280,175), ball centre (300,356) r72,
+     pentagon radius 0.42r point-up, edge patches radius 0.22r at
+     0.88r. The viewBox is cropped tight around the artwork, exactly
+     like logo.svg. -->
+<rect x="97" y="91" width="356" height="356" rx="83" fill="#0C0C0D"/>
+<defs><clipPath id="ball"><circle cx="300" cy="356" r="72"/></clipPath></defs>
+<rect x="150" y="110" width="12" height="310" fill="#FFFFFF"/>
+<polygon points="162,110 400,170 162,240" fill="#40A4E8"/>
+<polygon points="162,110 400,170 280,175" fill="#0A54A0"/>
+<circle cx="300" cy="356" r="72" fill="#FFFFFF"/>
+<g clip-path="url(#ball)" fill="#0A2850">
+<circle cx="337.24" cy="304.74" r="15.84"/>
+<circle cx="360.26" cy="375.58" r="15.84"/>
+<circle cx="300" cy="419.36" r="15.84"/>
+<circle cx="239.74" cy="375.58" r="15.84"/>
+<circle cx="262.76" cy="304.74" r="15.84"/>
+</g>
+<g stroke="#0A2850" stroke-width="4">
+<line x1="300" y1="325.76" x2="300" y2="284"/>
+<line x1="328.76" y1="346.66" x2="368.48" y2="333.75"/>
+<line x1="317.77" y1="380.46" x2="342.32" y2="414.25"/>
+<line x1="282.23" y1="380.46" x2="257.68" y2="414.25"/>
+<line x1="271.24" y1="346.66" x2="231.52" y2="333.75"/>
+</g>
+<polygon points="300,325.76 328.76,346.66 317.77,380.46 282.23,380.46 271.24,346.66" fill="#0A2850"/>
+<circle cx="300" cy="356" r="72" fill="none" stroke="#0A2850" stroke-width="5"/>
+</svg>
