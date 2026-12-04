@@ -15,6 +15,38 @@ const MOCK = !tauriInvoke;
 // resolve_* in mock mode plays the stream passed as ?mockStream=<m3u8> in
 // the page URL, if any; otherwise it rejects so the error overlay can be
 // exercised. Nothing here is a real stream address.
+let mockProxySettings = { enabled: false, kind: 'http', host: '', port: 8080, username: '', hasPassword: false };
+const mockHlCached = new Set();
+// Mock health fixture: one mixed channel (1 of 2 online), one
+// fully offline, one healthy; IPTV ch-1's host is offline. The
+// shapes match the real channel_latency / iptv_ping results.
+const MOCK_CHANNEL_HEALTH = {
+  c1: [
+    { index: 0, ms: 82, health: 'online', checked: true },
+    { index: 1, ms: null, health: 'offline', checked: true },
+  ],
+  c2: [{ index: 0, ms: null, health: 'offline', checked: true }],
+  c3: [{ index: 0, ms: 140, health: 'online', checked: true }],
+};
+const MOCK_IPTV_HEALTH = {
+  'ch-0': { ms: 64, health: 'online' },
+  'ch-1': { ms: null, health: 'offline' },
+  'ch-2': { ms: 210, health: 'online' },
+};
+function mockChannelLatency(ids) {
+  return (ids || []).map((id) => {
+    const streams = MOCK_CHANNEL_HEALTH[String(id)]
+      || [{ index: 0, ms: 120, health: 'online', checked: true }];
+    const agg = aggregateHealth(streams);
+    return { id: String(id), ms: agg.ms, health: agg.health, streams };
+  });
+}
+function mockIptvPing(ids) {
+  return (ids || []).map((id) => {
+    const hit = MOCK_IPTV_HEALTH[String(id)] || { ms: 120, health: 'online' };
+    return { id: String(id), ms: hit.ms, health: hit.health, streams: [] };
+  });
+}
 function mockInvoke(cmd, args) {
   const now = Math.floor(Date.now() / 1000);
   const ev = (id, status, mins, t1, t2, tourn, sport, streams) => ({
@@ -41,7 +73,12 @@ function mockInvoke(cmd, args) {
           ev('m4', 'upcoming', 190, 'PSG', 'Marseille', 'Ligue 1', 'Football', []),
         ],
         ended: [
-          ev('m5', 'ended', -180, 'Man City', 'Chelsea', 'Premier League', 'Football', ['SKY SPORTS FHD']),
+          // Every server tokenless: the feed-known offline row.
+          (() => {
+            const e = ev('m5', 'ended', -180, 'Man City', 'Chelsea', 'Premier League', 'Football', ['SKY SPORTS FHD']);
+            e.streams.forEach((st) => { st.has_token = false; st.token_source = 'none'; });
+            return e;
+          })(),
         ],
       });
     case 'get_channels':
@@ -52,9 +89,9 @@ function mockInvoke(cmd, args) {
           playlists: [
             {
               name: 'Sports', channels: [
-                { id: 'c1', name: 'Star Sports 1 HD', logo: '', category: 'Cricket', streams: [{ title: 'HD' }, { title: 'SD' }] },
-                { id: 'c2', name: 'Sky Sports Football', logo: '', category: 'Football', streams: [{ title: 'HD' }] },
-                { id: 'c3', name: 'Willow TV', logo: '', category: 'Cricket', streams: [{ title: 'FHD' }] },
+                { id: 'c1', name: 'Star Sports 1 HD', logo: '', category: 'Cricket', streams: [{ title: 'HD', has_token: true }, { title: 'SD', has_token: true }] },
+                { id: 'c2', name: 'Sky Sports Football', logo: '', category: 'Football', streams: [{ title: 'HD', has_token: true }] },
+                { id: 'c3', name: 'Willow TV', logo: '', category: 'Cricket', streams: [{ title: 'FHD', has_token: true }] },
               ],
             },
           ],
@@ -62,8 +99,8 @@ function mockInvoke(cmd, args) {
       });
     case 'get_highlights':
       return Promise.resolve([
-        { title: 'Real Madrid 3–1 Barcelona — Highlights', team1: { name: 'Real Madrid' }, team2: { name: 'Barcelona' }, tournament: { name: 'LaLiga' }, date: '2026-12-02' },
-        { title: 'India vs Australia — 2nd Innings Highlights', team1: { name: 'India' }, team2: { name: 'Australia' }, tournament: { name: 'ICC World Cup' }, date: '2026-12-01' },
+        { id: 'hl1', title: 'Real Madrid 3–1 Barcelona — Highlights', team1: { name: 'Real Madrid' }, team2: { name: 'Barcelona' }, tournament: { name: 'LaLiga' }, date: '2026-12-02' },
+        { id: 'hl2', title: 'India vs Australia — 2nd Innings Highlights', team1: { name: 'India' }, team2: { name: 'Australia' }, tournament: { name: 'ICC World Cup' }, date: '2026-12-01' },
       ]);
     case 'get_scores': {
       const sport = (args && args.sport) || 'football';
@@ -81,9 +118,15 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.2');
+      return Promise.resolve('0.4.3');
     case 'resolve_stream':
     case 'resolve_channel': {
+      // Fixture: c1's SD server is the known-dead one (403), so
+      // the race/picker offline treatment can be exercised.
+      if (cmd === 'resolve_channel' && args && args.channelId === 'c1'
+          && args.streamIndex === 1) {
+        return Promise.reject(new Error('blocked (403)'));
+      }
       const u = new URLSearchParams(location.search).get('mockStream');
       if (u) return Promise.resolve({ proxy_url: u, title: 'Mock stream', stream_type: 'hls' });
       return Promise.reject(new Error('mock: no ?mockStream= given'));
@@ -113,7 +156,7 @@ function mockInvoke(cmd, args) {
         channels: [
           { id: 'ch-0', name: 'Sample News 1', logo: '', group: 'News', epg_id: '', kind: 'live' },
           { id: 'ch-1', name: 'Sample News 2', logo: '', group: 'News', epg_id: '', kind: 'live' },
-          { id: 'ch-2', name: 'Sample Sports 1', logo: '', group: 'Sports', epg_id: '', kind: 'live' },
+          { id: 'ch-2', name: 'Sample Sports 1', logo: '', group: 'Sports', epg_id: '', kind: 'live', hasArchive: true, archiveDays: 7 },
         ],
         movies: [], series: [], total: 3,
       });
@@ -190,6 +233,57 @@ function mockInvoke(cmd, args) {
       if (u) return Promise.resolve({ proxy_url: u, title: 'Mock IPTV stream', stream_type: 'hls' });
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
+    case 'get_proxy_settings':
+      return Promise.resolve({ ...mockProxySettings });
+    case 'set_proxy_settings': {
+      const s = (args && args.settings) || {};
+      mockProxySettings = {
+        enabled: !!s.enabled, kind: s.kind || 'http', host: s.host || '',
+        port: s.port || 8080, username: s.username || '',
+        hasPassword: !!(s.password || mockProxySettings.hasPassword),
+      };
+      return Promise.resolve(null);
+    }
+    case 'channel_latency':
+      return Promise.resolve(mockChannelLatency(args && args.channelIds));
+    case 'iptv_ping':
+      return Promise.resolve(mockIptvPing(args && args.itemIds));
+    case 'search_iptv': {
+      const q = String((args && args.query) || '').toLowerCase();
+      const hits = [
+        { playlistId: 'mock-pl', playlistName: 'Sample IPTV', itemId: 'ch-0', kind: 'live', name: 'Sample News 1', group: 'News' },
+        { playlistId: 'mock-pl', playlistName: 'Sample IPTV', itemId: 'ch-1', kind: 'live', name: 'Sample News 2', group: 'News' },
+        { playlistId: 'mock-pl', playlistName: 'Sample IPTV', itemId: 'ch-2', kind: 'live', name: 'Sample Sports 1', group: 'Sports' },
+      ];
+      return Promise.resolve(hits.filter((h) => !q || h.name.toLowerCase().includes(q)));
+    }
+    case 'highlight_cache_info':
+      return Promise.resolve({ bytes: 0, count: 0, capBytes: 2 * 1024 * 1024 * 1024 });
+    case 'clear_highlight_cache':
+      return Promise.resolve(null);
+    case 'highlight_cached':
+      return Promise.resolve(mockHlCached.has(String(args && args.highlightId)));
+    case 'download_highlight':
+      return new Promise((resolve) => setTimeout(() => {
+        mockHlCached.add(String(args && args.highlightId));
+        resolve(null);
+      }, 50));
+    case 'iptv_catchup_programs':
+      return Promise.resolve([
+        { title: 'Sample Match Replay', startUtc: now - 2 * 3600, endUtc: now - 3600, description: 'Mock catch-up programme.' },
+        { title: 'Sample Pre-Match Show', startUtc: now - 3 * 3600, endUtc: now - 2 * 3600, description: '' },
+        { title: 'Future Programme', startUtc: now + 3600, endUtc: now + 7200, description: '' },
+      ]);
+    case 'iptv_resolve_catchup': {
+      const u = new URLSearchParams(location.search).get('mockStream');
+      if (u) return Promise.resolve({ proxy_url: u, title: 'Mock catch-up', stream_type: 'catchup' });
+      return Promise.reject(new Error('mock: no ?mockStream= given'));
+    }
+    case 'check_update':
+      return Promise.resolve({ current: '0.4.3', latest: null, available: false, url: null });
+    case 'send_notification':
+    case 'open_external':
+      return Promise.resolve(null);
     default:
       return Promise.reject(new Error('mock: unknown command ' + cmd));
   }
@@ -225,6 +319,11 @@ const els = {
   tbWinClose: $('tb-win-close'),
   btnBack: $('btnBack'),
   btnForward: $('btnForward'),
+  globalSearchInput: $('globalSearchInput'),
+  globalSearchResults: $('globalSearchResults'),
+  mainScroll: document.querySelector('.app-main'),
+  homeFilterRow: document.querySelector('#view-home .filter-row'),
+  viewHighlights: $('view-highlights'),
   aboutVersion: $('aboutVersion'),
   // home
   sportChips: $('sportChips'),
@@ -256,6 +355,19 @@ const els = {
   // settings
   qualityPref: $('qualityPref'),
   forceLow: $('forceLow'),
+  bufferPref: $('bufferPref'),
+  proxyEnabled: $('proxyEnabled'),
+  proxyKind: $('proxyKind'),
+  proxyHost: $('proxyHost'),
+  proxyPort: $('proxyPort'),
+  proxyUsername: $('proxyUsername'),
+  proxyPassword: $('proxyPassword'),
+  proxySave: $('proxySave'),
+  proxyStatus: $('proxyStatus'),
+  highlightCacheInfo: $('highlightCacheInfo'),
+  highlightCacheClear: $('highlightCacheClear'),
+  updateCheckBtn: $('updateCheckBtn'),
+  updateStatus: $('updateStatus'),
   toast: $('toast'),
   // feed health banner (degraded feed only — v0.3.1 removed the
   // dynamic-keys note; the limitation is no longer announced)
@@ -326,6 +438,9 @@ const state = {
   eventsFetchedAt: 0,
   statusFilter: 'live',
   sportFilter: 'all',
+  homeQuery: '',
+  hlQuery: '',
+  hlShown: 400,
   channelQuery: '',
   favOnly: false,
   favourites: new Set(JSON.parse(localStorage.getItem('vertex.favs') || '[]')),
@@ -337,13 +452,15 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.2',
+  version: '0.4.3',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // IPTV (v0.3.3): saved playlists, the open browser playlist, the
   // Channels/Movies/Series tab, the expanded category row, and the
   // now/next EPG fetched per channel (Xtream only).
   iptv: {
+    sub: 'list', // list | m3u | xtream | browse — a nav place, not forced on tab entry
+    limits: {}, // render caps per browse section key (show-more grows by 400)
     playlists: [],
     browse: null, // { playlist, groups, channels, movies, series, total }
     kind: 'live',
@@ -356,6 +473,7 @@ const state = {
   },
   qualityPref: localStorage.getItem('vertex.quality') || 'auto',
   forceLow: localStorage.getItem('vertex.forceLow') === '1',
+  bufferPref: localStorage.getItem('vertex.bufferPref') || 'balanced',
 };
 
 function toast(msg) {
@@ -413,27 +531,36 @@ if (els.btnSidebarToggle) {
   });
 }
 
-/* --- page search boxes (2026-12-04) ----------------------------------------
-   The titlebar search is gone (user order). Search now lives on the
-   pages that have something to filter: Channels (right of the category
-   chips) and the IPTV playlist browser (right of the Channels /
-   Movies / Series tabs). Live filter as he types; the clear button
-   and Escape both empty the box and restore the unfiltered list.
-   Home / Highlights no longer have a search — the titlebar pill was
-   their only one. */
+/* --- page search boxes -----------------------------------------------------
+   Per-page search lives right of the chips / toolbar row: Home,
+   Channels, Highlights and the IPTV playlist browser. Live filter as
+   he types (120 ms debounce); the clear button and Escape both empty
+   the box and restore the unfiltered list. The titlebar pill is the
+   separate universal search (wireGlobalSearch below). */
+function debounce(fn, ms) {
+  let t = null;
+  const wrapped = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+  wrapped.cancel = () => clearTimeout(t);
+  return wrapped;
+}
 function wirePageSearch(input, clearBtn, onChange) {
   if (!input) return;
   const sync = () => { if (clearBtn) clearBtn.classList.toggle('hidden', !input.value); };
-  input.addEventListener('input', () => { sync(); onChange(input.value); });
+  // 120 ms debounce: filtering a few hundred cards per keystroke is
+  // wasted work; Escape / clear still apply immediately.
+  const debounced = debounce((v) => onChange(v), 120);
+  input.addEventListener('input', () => { sync(); debounced(input.value); });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && input.value) {
       e.stopPropagation();
+      debounced.cancel();
       input.value = '';
       sync();
       onChange('');
     }
   });
   if (clearBtn) clearBtn.addEventListener('click', () => {
+    debounced.cancel();
     input.value = '';
     sync();
     onChange('');
@@ -444,6 +571,24 @@ function wirePageSearch(input, clearBtn, onChange) {
 function clearPageSearch(input, clearBtn) {
   if (input) input.value = '';
   if (clearBtn) clearBtn.classList.add('hidden');
+}
+function setPageSearchValue(input, clearBtn, value) {
+  if (input) input.value = value || '';
+  if (clearBtn) clearBtn.classList.toggle('hidden', !value);
+}
+// Home / Highlights page searches are created here (index.html only
+// ships the Channels / IPTV ones) with the exact same .page-search
+// shell, right of the chips / toolbar row.
+const SEARCH_ICO_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>';
+const CLEAR_ICO_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+function makePageSearch(id, placeholder, label) {
+  const wrap = document.createElement('div');
+  wrap.className = 'page-search';
+  wrap.setAttribute('role', 'search');
+  wrap.innerHTML = `<span class="page-search-ico" aria-hidden="true">${SEARCH_ICO_SVG}</span>`
+    + `<input id="${id}" type="text" placeholder="${esc(placeholder)}" autocomplete="off" aria-label="${esc(label)}">`
+    + `<button id="${id}Clear" class="page-search-clear hidden" type="button" title="Clear search" aria-label="Clear search">${CLEAR_ICO_SVG}</button>`;
+  return wrap;
 }
 
 /* --- frameless window controls (v0.2.0) ------------------------------------
@@ -619,9 +764,850 @@ function teamLogo(team, cls) {
   const letter = esc(name.trim().charAt(0).toUpperCase() || '?');
   const logo = team && team.logo;
   if (logo) {
-    return `<img class="${cls}" src="${esc(logo)}" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;${cls} logo-fallback&quot;>${letter}</span>'">`;
+    return `<img class="${cls}" src="${esc(logo)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;${cls} logo-fallback&quot;>${letter}</span>'">`;
   }
   return `<span class="${cls} logo-fallback">${letter}</span>`;
+}
+
+// Favourite star toggle in place: flip every rendered star for the
+// key, no full list re-render (which lost scroll + rebuilt hundreds
+// of cards). Only a favourites-only filter needs the re-render, so
+// the un-starred row actually leaves the list.
+function toggleFavourite(key) {
+  const on = !state.favourites.has(key);
+  if (on) state.favourites.add(key);
+  else state.favourites.delete(key);
+  saveFavs();
+  document.querySelectorAll('[data-star]').forEach((s) => {
+    if (s.dataset.star === key) {
+      s.classList.toggle('fav', on);
+      s.innerHTML = starSvg(on);
+    }
+  });
+  scheduleNavReplace();
+  if (state.tab === 'home' && state.favOnly) renderEvents();
+  else if (state.tab === 'channels' && (state.favOnly || state.channelCategory === '__fav__')) renderChannels();
+}
+
+// --- W7 features: IPTV favourites, team follow, match reminders,
+// catch-up, channel zapping, highlight downloads ---------------------
+// All state is localStorage (survives restart; reminders only fire
+// while the app runs — there is no background service). Backend
+// contracts (W4/W5): iptv_catchup_programs / iptv_resolve_catchup
+// (startUtc/endUtc are unix SECONDS; the normaliser also accepts ms
+// and ISO strings defensively), download_highlight /
+// highlight_cached + the "highlight:progress" event {id,done,total},
+// send_notification {title,body}. Archive facts on browse items are
+// hasArchive / archiveDays (snake_case accepted too).
+
+const IPTV_FAV_KEY = 'vertex.iptvFavs';
+const FOLLOW_KEY = 'vertex.followedTeams';
+const REMIND_KEY = 'vertex.reminders';
+
+function loadJsonStore(key, fallback) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || 'null');
+    return v == null ? fallback : v;
+  } catch { return fallback; }
+}
+function saveJsonStore(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode */ }
+}
+function errText(e) {
+  const m = (e && e.message ? e.message : String(e || 'failed'))
+    .replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
+  return m || 'failed';
+}
+// Nested interactive span inside a card/row <button> (same pattern as
+// the star and the multi-view button): click + Enter/Space, never
+// triggering the card's own play handler.
+function nestedButton(el, onActivate) {
+  el.setAttribute('role', 'button');
+  el.tabIndex = 0;
+  const go = (e) => { e.stopPropagation(); e.preventDefault(); onActivate(); };
+  el.addEventListener('click', go);
+  el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') go(e); });
+  return el;
+}
+const SVG_STROKE = 'fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+const PLUS_SVG = `<svg viewBox="0 0 24 24" ${SVG_STROKE}><path d="M12 5v14M5 12h14"/></svg>`;
+const CHECK_SVG = `<svg viewBox="0 0 24 24" ${SVG_STROKE}><path d="m4.5 12.5 5 5L19.5 7"/></svg>`;
+const BELL_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>`;
+const HISTORY_SVG = `<svg viewBox="0 0 24 24" width="17" height="17" ${SVG_STROKE}><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>`;
+const DOWNLOAD_SVG = `<svg viewBox="0 0 24 24" ${SVG_STROKE}><path d="M12 3v11m0 0 4.5-4.5M12 14 7.5 9.5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
+
+// --- team follow (33) -------------------------------------------------
+// Followed team names persist as-is (display form); matching is by
+// normalised name so feed spelling variants still pin. Followed
+// matches pin first on Home: a stable partition of the filtered list
+// before tournament grouping, so followed matches (and their groups)
+// come first and everything else keeps feed order.
+let followedTeams = loadJsonStore(FOLLOW_KEY, []);
+if (!Array.isArray(followedTeams)) followedTeams = [];
+followedTeams = followedTeams.filter((t) => typeof t === 'string' && t.trim());
+
+function isFollowedTeam(name) {
+  const n = normName(name);
+  return !!n && followedTeams.some((t) => normName(t) === n);
+}
+function eventTeamNames(ev) {
+  return [(ev.team1 && ev.team1.name) || '', (ev.team2 && ev.team2.name) || ''].filter(Boolean);
+}
+function eventFollowed(ev) {
+  return eventTeamNames(ev).some((t) => isFollowedTeam(t));
+}
+function pinFollowedEvents(list) {
+  if (!followedTeams.length) return list;
+  const pinned = [];
+  const rest = [];
+  list.forEach((ev) => (eventFollowed(ev) ? pinned : rest).push(ev));
+  return pinned.concat(rest);
+}
+function toggleFollowTeam(name) {
+  const team = String(name || '').trim();
+  if (!team) return false;
+  const on = !isFollowedTeam(team);
+  followedTeams = on
+    ? followedTeams.concat(team)
+    : followedTeams.filter((t) => normName(t) !== normName(team));
+  saveJsonStore(FOLLOW_KEY, followedTeams);
+  // Followed teams' upcoming matches get reminders automatically;
+  // unfollowing drops the auto ones (manual reminders stay).
+  syncAutoReminders();
+  toast(on ? `Following ${team} — their matches pin first and remind you before kickoff.`
+    : `Unfollowed ${team}.`);
+  // Pinning changes row order, so Home re-renders (scroll position
+  // is kept by the scroll container; expanded groups are state).
+  if (state.tab === 'home' && state.loaded.home) renderEvents();
+  return on;
+}
+function followChip(name) {
+  const on = isFollowedTeam(name);
+  const chip = document.createElement('span');
+  chip.className = 'follow-chip' + (on ? ' on' : '');
+  chip.dataset.follow = name;
+  // No inline truncation: .follow-chip sizes to content and wraps
+  // (styles.css) so long team names stay readable on Upcoming cards.
+  chip.title = on ? `Unfollow ${name}` : `Follow ${name}`;
+  chip.setAttribute('aria-pressed', String(on));
+  chip.setAttribute('aria-label', (on ? 'Unfollow ' : 'Follow ') + name);
+  chip.innerHTML = (on ? CHECK_SVG : PLUS_SVG) + esc(name);
+  return nestedButton(chip, () => toggleFollowTeam(name));
+}
+
+// --- match reminders (9) ----------------------------------------------
+// Records: { eventId, title, kickoffUtc (ms), source: manual|follow,
+// muted, firedEarly, firedKickoff }. The 30 s loop fires 5 minutes
+// before kickoff; if that moment was missed (app closed) it fires
+// at kickoff instead, as long as kickoff was within the last
+// 10 minutes. After that the record is pruned silently. A bell
+// toggled off on a followed team's match mutes the auto-reminder
+// instead of deleting it, so the sync does not resurrect it.
+let reminders = loadJsonStore(REMIND_KEY, []);
+if (!Array.isArray(reminders)) reminders = [];
+reminders = reminders.filter((r) => r && r.eventId != null && isFinite(r.kickoffUtc));
+let lastReminderFired = null;
+
+function eventKickoffMs(ev) {
+  if (!ev) return NaN;
+  if (ev.start_timestamp) return ev.start_timestamp * 1000;
+  if (ev.start_time_utc) return Date.parse(ev.start_time_utc);
+  return NaN;
+}
+function findReminder(eventId) {
+  return reminders.find((r) => String(r.eventId) === String(eventId)) || null;
+}
+function reminderOn(eventId) {
+  const r = findReminder(eventId);
+  return !!(r && !r.muted);
+}
+function saveReminders() { saveJsonStore(REMIND_KEY, reminders); }
+
+function syncAutoReminders() {
+  const now = Date.now();
+  let changed = false;
+  const byId = new Map();
+  ['live', 'upcoming', 'ended'].forEach((s) => {
+    (state.events[s] || []).forEach((ev) => byId.set(String(ev.id), ev));
+  });
+  // Refresh known records from the feed (rescheduled kickoff moves
+  // the reminder and re-arms it; a manual reminder is never dropped
+  // just because its team was unfollowed).
+  reminders = reminders.filter((r) => {
+    const ev = byId.get(String(r.eventId));
+    if (!ev) return true;
+    const kickoff = eventKickoffMs(ev);
+    if (isFinite(kickoff) && Math.abs(kickoff - r.kickoffUtc) > 60000) {
+      r.kickoffUtc = kickoff;
+      r.firedEarly = false;
+      r.firedKickoff = false;
+      changed = true;
+    }
+    const title = eventTitleSub(ev).title;
+    if (title && title !== r.title) { r.title = title; changed = true; }
+    if (r.source === 'follow' && !r.muted && !eventFollowed(ev)) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  (state.events.upcoming || []).forEach((ev) => {
+    if (!eventFollowed(ev)) return;
+    const kickoff = eventKickoffMs(ev);
+    if (!isFinite(kickoff) || kickoff < now - 10 * 60000) return;
+    if (findReminder(ev.id)) return; // manual, auto or muted: respect it
+    reminders.push({
+      eventId: String(ev.id), title: eventTitleSub(ev).title,
+      kickoffUtc: kickoff, source: 'follow',
+      muted: false, firedEarly: false, firedKickoff: false,
+    });
+    changed = true;
+  });
+  if (changed) saveReminders();
+  return changed;
+}
+
+function reminderAction(rec, nowMs) {
+  if (!rec || !isFinite(rec.kickoffUtc)) return 'prune';
+  if (nowMs > rec.kickoffUtc + 10 * 60000) return 'prune';
+  if (rec.muted) return null;
+  if (!rec.firedEarly && nowMs >= rec.kickoffUtc - 5 * 60000 && nowMs < rec.kickoffUtc) return 'early';
+  if (!rec.firedEarly && !rec.firedKickoff
+      && nowMs >= rec.kickoffUtc && nowMs <= rec.kickoffUtc + 10 * 60000) return 'kickoff';
+  return null;
+}
+
+function checkReminders(nowMs) {
+  const now = nowMs == null ? Date.now() : nowMs;
+  let changed = false;
+  const fired = [];
+  reminders = reminders.filter((r) => {
+    const action = reminderAction(r, now);
+    if (action === 'prune') { changed = true; return false; }
+    if (action === 'early' || action === 'kickoff') {
+      if (action === 'early') r.firedEarly = true;
+      else r.firedKickoff = true;
+      changed = true;
+      const mins = Math.max(1, Math.round((r.kickoffUtc - now) / 60000));
+      const body = action === 'early'
+        ? `${r.title} starts in ${mins} minute${mins === 1 ? '' : 's'}.`
+        : `${r.title} is starting now.`;
+      lastReminderFired = { eventId: r.eventId, title: r.title, body, action, at: now };
+      fired.push(lastReminderFired);
+      toast(body);
+      // Native notification is best-effort: the in-app toast above
+      // is the guarantee while the app runs.
+      invoke('send_notification', { title: 'Match reminder', body }).catch(() => {});
+    }
+    return true;
+  });
+  if (changed) saveReminders();
+  return fired;
+}
+
+function paintReminderButtons(eventId, on) {
+  document.querySelectorAll('[data-remind]').forEach((b) => {
+    if (b.dataset.remind === String(eventId)) {
+      b.classList.toggle('on', on);
+      b.title = on ? 'Reminder on — tap to turn off' : 'Remind me before kickoff';
+      b.setAttribute('aria-pressed', String(on));
+    }
+  });
+}
+
+function toggleReminder(ev) {
+  const kickoff = eventKickoffMs(ev);
+  if (!isFinite(kickoff)) { toast('This match has no kickoff time to remind about.'); return false; }
+  const existing = findReminder(ev.id);
+  let on;
+  if (existing && !existing.muted) {
+    if (existing.source === 'follow' && eventFollowed(ev)) {
+      existing.muted = true; // bell off wins over the auto-reminder
+    } else {
+      reminders = reminders.filter((r) => r !== existing);
+    }
+    on = false;
+  } else if (existing) {
+    existing.muted = false;
+    existing.source = 'manual';
+    existing.kickoffUtc = kickoff;
+    existing.title = eventTitleSub(ev).title;
+    on = true;
+  } else {
+    reminders.push({
+      eventId: String(ev.id), title: eventTitleSub(ev).title,
+      kickoffUtc: kickoff, source: 'manual',
+      muted: false, firedEarly: false, firedKickoff: false,
+    });
+    on = true;
+  }
+  saveReminders();
+  paintReminderButtons(ev.id, on);
+  toast(on ? 'Reminder set — 5 minutes before kickoff, while VertexTV is running.'
+    : 'Reminder off.');
+  if (on) checkReminders(); // kickoff already inside the window: fire now
+  return on;
+}
+
+function bellButton(ev) {
+  const on = reminderOn(ev.id);
+  const b = document.createElement('span');
+  b.className = 'remind-btn' + (on ? ' on' : '');
+  b.dataset.remind = String(ev.id);
+  b.title = on ? 'Reminder on — tap to turn off' : 'Remind me before kickoff';
+  b.setAttribute('aria-label', 'Match reminder for ' + eventTitleSub(ev).title);
+  b.setAttribute('aria-pressed', String(on));
+  b.innerHTML = BELL_SVG;
+  return nestedButton(b, () => toggleReminder(ev));
+}
+
+// The loop + one immediate pass (restart inside the fire window
+// still reminds). Honest limit: only while the app runs.
+setInterval(() => checkReminders(), 30000);
+checkReminders();
+
+// --- IPTV channel favourites (6) --------------------------------------
+// Keyed playlistId + itemId with a name/group/logo/archive snapshot,
+// so a favourite survives a catalog refresh (and even the channel
+// leaving the catalog: the snapshot still plays by itemId). The
+// browse surface is a "Favourites" pseudo-group at the top of the
+// live list; global search lists them too. Star toggles paint in
+// place — a re-render happens only when the pseudo-group itself
+// appears/disappears or the open group is Favourites.
+let iptvFavs = loadJsonStore(IPTV_FAV_KEY, {});
+if (!iptvFavs || typeof iptvFavs !== 'object' || Array.isArray(iptvFavs)) iptvFavs = {};
+
+function iptvFavKey(playlistId, itemId) {
+  return String(playlistId) + '' + String(itemId);
+}
+function isIptvFav(playlistId, itemId) {
+  return !!iptvFavs[iptvFavKey(playlistId, itemId)];
+}
+function iptvFavList(playlistId) {
+  return Object.values(iptvFavs)
+    .filter((f) => f && (playlistId == null || String(f.playlistId) === String(playlistId)))
+    .sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0));
+}
+function hasArchive(item) {
+  return !!(item && (item.hasArchive === true || item.has_archive === true
+    || Number(item.archiveDays || item.archive_days || 0) > 0));
+}
+function archiveDaysOf(item) {
+  return Number((item && (item.archiveDays != null ? item.archiveDays : item.archive_days)) || 0) || 0;
+}
+function iptvFavSnapshot(item, playlistId, playlistTitle, addedAt) {
+  return {
+    playlistId: String(playlistId),
+    itemId: String(item.id),
+    name: item.name || 'Channel',
+    group: item.group || '',
+    logo: item.logo || '',
+    hasArchive: hasArchive(item),
+    archiveDays: archiveDaysOf(item),
+    playlistTitle: playlistTitle || '',
+    addedAt: addedAt || Date.now(),
+  };
+}
+// A favourite as a playable browse item (snapshot form).
+function iptvFavItem(fav) {
+  return {
+    id: fav.itemId, name: fav.name, group: fav.group, logo: fav.logo,
+    kind: 'live', hasArchive: !!fav.hasArchive, archiveDays: fav.archiveDays || 0,
+  };
+}
+// Keep the snapshot current when the catalog still carries the
+// channel (renamed/regrouped channels update their favourite).
+function refreshIptvFavSnapshot(item, playlistId, playlistTitle) {
+  const key = iptvFavKey(playlistId, item.id);
+  const fav = iptvFavs[key];
+  if (!fav) return;
+  const next = iptvFavSnapshot(item, playlistId, playlistTitle || fav.playlistTitle, fav.addedAt);
+  if (JSON.stringify(next) !== JSON.stringify(fav)) {
+    iptvFavs[key] = next;
+    saveJsonStore(IPTV_FAV_KEY, iptvFavs);
+  }
+}
+function paintIptvStars(playlistId, itemId, on) {
+  const key = iptvFavKey(playlistId, itemId);
+  document.querySelectorAll('[data-iptv-star]').forEach((s) => {
+    if (s.dataset.iptvStar === key) {
+      s.classList.toggle('fav', on);
+      s.innerHTML = starSvg(on);
+      s.title = on ? 'Remove from favourites' : 'Add to favourites';
+      s.setAttribute('aria-pressed', String(on));
+    }
+  });
+}
+function toggleIptvFav(item, playlistId, playlistTitle) {
+  const key = iptvFavKey(playlistId, item.id);
+  const before = iptvFavList(playlistId).length;
+  const on = !iptvFavs[key];
+  if (on) iptvFavs[key] = iptvFavSnapshot(item, playlistId, playlistTitle);
+  else delete iptvFavs[key];
+  saveJsonStore(IPTV_FAV_KEY, iptvFavs);
+  paintIptvStars(playlistId, item.id, on);
+  const after = iptvFavList(playlistId).length;
+  // Structural changes only: the Favourites pseudo-group appearing
+  // (0 -> 1) or disappearing (1 -> 0), or a row leaving the open
+  // Favourites group. Scroll is preserved across that one render.
+  const browse = state.iptv.browse;
+  if (state.tab === 'iptv' && browse && String(browse.playlist.id) === String(playlistId)
+      && state.iptv.kind === 'live'
+      && (state.iptv.openGroup === '__fav__' || (before === 0) !== (after === 0))) {
+    const scroll = els.mainScroll ? els.mainScroll.scrollTop : 0;
+    renderIptvBrowse();
+    if (els.mainScroll) els.mainScroll.scrollTop = scroll;
+  }
+  return on;
+}
+function iptvStarButton(item, playlistId, playlistTitle) {
+  const on = isIptvFav(playlistId, item.id);
+  const s = document.createElement('span');
+  s.className = 'star' + (on ? ' fav' : '');
+  s.dataset.iptvStar = iptvFavKey(playlistId, item.id);
+  s.title = on ? 'Remove from favourites' : 'Add to favourites';
+  s.setAttribute('aria-label', (on ? 'Remove from favourites: ' : 'Add to favourites: ') + (item.name || 'channel'));
+  s.setAttribute('aria-pressed', String(on));
+  s.innerHTML = starSvg(on);
+  return nestedButton(s, () => toggleIptvFav(item, playlistId, playlistTitle));
+}
+
+// --- channel zapping (8) ----------------------------------------------
+// While a Krira Channels list or an IPTV live list is playing, the
+// app provides window.__zap = { next(), prev(), goto(n), label() }
+// (the player half: ArrowUp = next, ArrowDown = prev, digits =
+// channel number). The zap list is the visible rendered list in
+// order, so numbering matches what the user saw. Zapping replaces
+// the current player entry's descriptor in place — no new history
+// entry per zap — and preserves mini mode. Matches, highlights,
+// movies, series and catch-up clear __zap (playStreams without a
+// zap context), as does closing the player. No wrap-around: at the
+// ends next/prev return null and the player says so.
+let currentZapCtx = null;
+window.__zap = null;
+
+function createZapProvider(ctx, onPlay) {
+  const move = (dir) => {
+    let i = ctx.index + dir;
+    while (i >= 0 && i < ctx.items.length) {
+      // Unplayable entries (a Krira channel with no streams) are
+      // skipped, never a dead end the user cannot zap past.
+      if (onPlay(ctx.items[i], i, ctx)) {
+        ctx.index = i;
+        return ctx.items[i].title;
+      }
+      i += dir;
+    }
+    return null;
+  };
+  return {
+    next: () => move(1),
+    prev: () => move(-1),
+    goto: (n) => {
+      const i = Math.floor(Number(n)) - 1;
+      if (!isFinite(i) || i < 0 || i >= ctx.items.length) return null;
+      if (i === ctx.index) return ctx.items[i].title; // already there: no reload
+      if (!onPlay(ctx.items[i], i, ctx)) return null;
+      ctx.index = i;
+      return ctx.items[i].title;
+    },
+    label: () => {
+      const item = ctx.items[ctx.index];
+      return item ? `${ctx.index + 1} — ${item.title}` : null;
+    },
+  };
+}
+
+function setZapContext(ctx) {
+  currentZapCtx = ctx || null;
+  window.__zap = ctx ? createZapProvider(ctx, zapPlayItem) : null;
+}
+
+function zapPlayItem(item, index, ctx) {
+  const descriptor = item.makePlay();
+  if (!descriptor) return false;
+  descriptor.zap = ctx;
+  const wasMini = isMiniOpen();
+  const entry = navStack.find((e) => e.kind === 'player');
+  if (entry) {
+    entry.plays[entry.activeSlot || 0] = descriptor;
+    entry.mode = wasMini ? 'mini' : 'full';
+  }
+  openPlayerEntry(descriptor);
+  if (wasMini) enterMiniPlayer(); // P.open exits mini; zap must not
+  if (item.afterOpen) item.afterOpen();
+  return true;
+}
+
+function channelZapContext(channels, index) {
+  return {
+    index,
+    items: channels.map((ch) => {
+      let built = null;
+      return {
+        title: ch.name || 'Channel',
+        makePlay: () => {
+          built = channelPlayDescriptor(ch);
+          return built ? built.descriptor : null;
+        },
+        afterOpen: () => { if (built && built.afterOpen) built.afterOpen(); },
+      };
+    }),
+  };
+}
+
+function iptvZapContext(items, playlistTitle, playlistId, index) {
+  return {
+    index,
+    items: items.map((item) => ({
+      title: item.name || 'Channel',
+      makePlay: () => iptvPlayDescriptor(item, 'live', playlistTitle, playlistId),
+      afterOpen: null,
+    })),
+  };
+}
+
+// --- catch-up (10) ------------------------------------------------------
+// Archive channels (hasArchive / archiveDays from the browse view)
+// get a history button opening a programme panel: past programmes
+// with local times, click plays from the programme start via
+// iptv_resolve_catchup, isLive=false (it is a recording, not live).
+// The panel is built dynamically (index.html is not W7's to edit)
+// with AniStation tokens via the existing CSS variables.
+function catchupToMs(v) {
+  if (v == null) return NaN;
+  if (typeof v === 'number') {
+    if (!isFinite(v) || v <= 0) return NaN;
+    return v > 1e12 ? v : v * 1000; // ms vs unix seconds (W4 sends seconds)
+  }
+  const n = Number(v);
+  if (isFinite(n) && n > 0) return n > 1e12 ? n : n * 1000;
+  return Date.parse(v);
+}
+function normalizeCatchupPrograms(list, nowMs) {
+  const now = nowMs == null ? Date.now() : nowMs;
+  return (Array.isArray(list) ? list : [])
+    .map((p) => {
+      const startMs = catchupToMs(p.startUtc != null ? p.startUtc
+        : p.start_utc != null ? p.start_utc
+        : p.start_timestamp != null ? p.start_timestamp : p.start);
+      const endMs = catchupToMs(p.endUtc != null ? p.endUtc
+        : p.end_utc != null ? p.end_utc
+        : p.end_timestamp != null ? p.end_timestamp : p.end);
+      const durationMins = isFinite(endMs) && endMs > startMs
+        ? Math.max(1, Math.round((endMs - startMs) / 60000)) : 60;
+      return {
+        title: p.title || 'Programme',
+        description: p.description || '',
+        startMs,
+        endMs: isFinite(endMs) && endMs > startMs ? endMs : startMs + durationMins * 60000,
+        durationMins,
+      };
+    })
+    .filter((p) => isFinite(p.startMs) && p.startMs <= now)
+    .sort((a, b) => b.startMs - a.startMs)
+    .slice(0, 200);
+}
+
+function playCatchupProgram(item, playlistId, prog) {
+  const when = new Date(prog.startMs).toLocaleString([], {
+    weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+  });
+  playStreams(item.name || 'Channel', `Catch-up · ${prog.title} · ${when}`, false,
+    [{
+      label: 'Catch-up',
+      resolve: () => invoke('iptv_resolve_catchup', {
+        playlistId,
+        streamId: String(item.id),
+        startUtc: Math.floor(prog.startMs / 1000),
+        durationMins: prog.durationMins,
+      }),
+    }], 0,
+    { key: `catchup:${playlistId}:${item.id}:${Math.floor(prog.startMs / 1000)}` });
+}
+
+let catchupEl = null;
+let catchupBodyEl = null;
+let catchupTitleEl = null;
+let catchupSeq = 0;
+function isCatchupOpen() {
+  return !!(catchupEl && !catchupEl.classList.contains('hidden'));
+}
+function closeCatchup() {
+  catchupSeq++;
+  if (catchupEl) catchupEl.classList.add('hidden');
+}
+function ensureCatchupModal() {
+  if (catchupEl) return catchupEl;
+  const backdrop = document.createElement('div');
+  backdrop.className = 'hidden';
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+  backdrop.setAttribute('aria-label', 'Catch-up programmes');
+  backdrop.style.cssText = 'position:fixed;inset:0;z-index:120;background:rgba(0,0,0,.55);'
+    + 'display:flex;align-items:center;justify-content:center;padding:20px;';
+  const panel = document.createElement('div');
+  panel.style.cssText = 'width:min(92vw,560px);max-height:82vh;overflow:auto;'
+    + 'background:var(--card);color:var(--text);border:1px solid var(--line);'
+    + 'border-radius:16px;padding:18px;box-shadow:0 18px 50px var(--shadow);';
+  const head = document.createElement('div');
+  head.style.cssText = 'display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;';
+  catchupTitleEl = document.createElement('div');
+  catchupTitleEl.style.cssText = 'font-size:17px;font-weight:800;line-height:1.3;';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'remind-btn';
+  closeBtn.title = 'Close catch-up';
+  closeBtn.setAttribute('aria-label', 'Close catch-up');
+  closeBtn.innerHTML = CLEAR_ICO_SVG;
+  closeBtn.addEventListener('click', closeCatchup);
+  head.appendChild(catchupTitleEl);
+  head.appendChild(closeBtn);
+  catchupBodyEl = document.createElement('div');
+  panel.appendChild(head);
+  panel.appendChild(catchupBodyEl);
+  backdrop.appendChild(panel);
+  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeCatchup(); });
+  // Escape closes the panel first (capture, so a mini player behind
+  // it does not also close).
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isCatchupOpen()) {
+      e.stopPropagation();
+      e.preventDefault();
+      closeCatchup();
+    }
+  }, true);
+  document.body.appendChild(backdrop);
+  catchupEl = backdrop;
+  return backdrop;
+}
+
+async function openCatchup(item, playlistId, playlistTitle) {
+  const modal = ensureCatchupModal();
+  const seq = ++catchupSeq;
+  const days = archiveDaysOf(item);
+  catchupTitleEl.textContent = `${item.name || 'Channel'} — Catch-up${days ? ` (${days} day${days === 1 ? '' : 's'})` : ''}`;
+  modal.classList.remove('hidden');
+  const note = (text) => {
+    catchupBodyEl.innerHTML = '';
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.style.cssText = 'margin:8px 2px;font-size:14px;';
+    p.textContent = text;
+    catchupBodyEl.appendChild(p);
+    return p;
+  };
+  note('Loading programmes…');
+  try {
+    const res = await invoke('iptv_catchup_programs', {
+      playlistId, streamId: String(item.id),
+    });
+    if (seq !== catchupSeq) return; // closed / reopened meanwhile
+    const progs = normalizeCatchupPrograms(res);
+    if (!progs.length) {
+      note('No catch-up programmes available for this channel.');
+      return;
+    }
+    catchupBodyEl.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    progs.forEach((prog) => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.style.cssText = 'display:block;width:100%;text-align:left;background:var(--card2);'
+        + 'color:var(--text);border:1px solid var(--line);border-radius:12px;'
+        + 'padding:11px 14px;margin-bottom:8px;cursor:pointer;font-family:inherit;';
+      const start = new Date(prog.startMs);
+      const end = new Date(prog.endMs);
+      const day = start.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
+      const span = `${start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} – ${end.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+      row.innerHTML = `<span style="display:block;font-weight:700;font-size:14.5px;">${esc(prog.title)}</span>`
+        + `<span style="display:block;color:var(--muted);font-size:12.5px;margin-top:2px;">${esc(day)} · ${esc(span)}</span>`
+        + (prog.description
+          ? `<span style="display:block;color:var(--muted);font-size:12.5px;margin-top:4px;">${esc(prog.description)}</span>` : '');
+      row.addEventListener('click', () => {
+        closeCatchup();
+        playCatchupProgram(item, playlistId, prog);
+      });
+      frag.appendChild(row);
+    });
+    catchupBodyEl.appendChild(frag);
+  } catch (e) {
+    if (seq !== catchupSeq) return;
+    note('Could not load catch-up programmes: ' + errText(e));
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn primary';
+    retry.textContent = 'Retry';
+    retry.addEventListener('click', () => openCatchup(item, playlistId, playlistTitle));
+    catchupBodyEl.appendChild(retry);
+  }
+}
+
+function catchupButton(item, playlistId, playlistTitle) {
+  const days = archiveDaysOf(item);
+  const b = document.createElement('span');
+  b.className = 'remind-btn';
+  b.title = days ? `Catch-up (${days} day${days === 1 ? '' : 's'})` : 'Catch-up';
+  b.setAttribute('aria-label', 'Catch-up programmes for ' + (item.name || 'channel'));
+  b.innerHTML = HISTORY_SVG;
+  return nestedButton(b, () => openCatchup(item, playlistId, playlistTitle));
+}
+
+// --- highlight downloads (4) -------------------------------------------
+// Cards show Download / Downloading N% / Cached. Cached state is
+// checked per visible highlight in a small concurrent batch and
+// remembered in JS, so rendering never blocks on it; progress comes
+// from the "highlight:progress" Tauri event when the bridge offers
+// it. Playback needs no change here: resolve_highlight prefers the
+// cached file on the Rust side.
+const hlCacheState = new Map(); // id -> 'cached' | 'downloading' | 'none'
+const hlProgress = new Map(); // id -> percent | null (indeterminate)
+const hlCheckQueue = [];
+let hlCheckRunning = 0;
+
+function hlProgressPct(done, total) {
+  const d = Number(done);
+  const t = Number(total);
+  if (!isFinite(d) || !isFinite(t) || t <= 0) return null;
+  return Math.max(0, Math.min(100, Math.round((d / t) * 100)));
+}
+function hlDlPaint(el, id) {
+  const st = hlCacheState.get(id) || 'none';
+  const pct = hlProgress.get(id);
+  el.classList.toggle('on', st === 'cached');
+  el.setAttribute('aria-pressed', String(st === 'cached'));
+  if (st === 'cached') {
+    el.innerHTML = CHECK_SVG + 'Cached';
+    el.title = 'Downloaded — playback uses the cached copy';
+  } else if (st === 'downloading') {
+    el.innerHTML = DOWNLOAD_SVG + (pct == null ? 'Downloading…' : `Downloading ${pct}%`);
+    el.title = 'Downloading highlight';
+  } else {
+    el.innerHTML = DOWNLOAD_SVG + 'Download';
+    el.title = 'Download for offline playback';
+  }
+}
+function paintHlButtons(id) {
+  document.querySelectorAll('[data-hl-dl]').forEach((el) => {
+    if (el.dataset.hlDl === String(id)) hlDlPaint(el, String(id));
+  });
+}
+function hlDownloadButton(h) {
+  const id = String(h.id);
+  const b = document.createElement('span');
+  b.className = 'follow-chip';
+  b.dataset.hlDl = id;
+  b.setAttribute('aria-label', 'Download highlight');
+  hlDlPaint(b, id);
+  return nestedButton(b, () => { downloadHighlight(h); });
+}
+function pumpHlChecks() {
+  while (hlCheckRunning < 6 && hlCheckQueue.length) {
+    const id = hlCheckQueue.shift();
+    if (hlCacheState.has(id)) continue;
+    hlCheckRunning++;
+    invoke('highlight_cached', { highlightId: id })
+      .then((cached) => {
+        if (!hlCacheState.has(id)) hlCacheState.set(id, cached ? 'cached' : 'none');
+      })
+      .catch(() => {
+        // Unknown (old backend / transient): show Download; the
+        // download attempt itself surfaces any real error.
+        if (!hlCacheState.has(id)) hlCacheState.set(id, 'none');
+      })
+      .finally(() => {
+        hlCheckRunning--;
+        paintHlButtons(id);
+        pumpHlChecks();
+      });
+  }
+}
+function scheduleHlCacheChecks(ids) {
+  (ids || []).forEach((id) => {
+    const key = String(id);
+    if (key && !hlCacheState.has(key) && !hlCheckQueue.includes(key)) hlCheckQueue.push(key);
+  });
+  pumpHlChecks();
+}
+async function downloadHighlight(h) {
+  const id = h && h.id != null ? String(h.id) : '';
+  if (!id) { toast('This highlight has no downloadable video.'); return false; }
+  const st = hlCacheState.get(id);
+  if (st === 'cached' || st === 'downloading') return st === 'cached';
+  hlCacheState.set(id, 'downloading');
+  hlProgress.set(id, null);
+  paintHlButtons(id);
+  try {
+    await invoke('download_highlight', { highlightId: id });
+    hlCacheState.set(id, 'cached');
+    hlProgress.set(id, 100);
+    paintHlButtons(id);
+    toast('Highlight downloaded — playback will use the cached copy.');
+    return true;
+  } catch (e) {
+    hlCacheState.set(id, 'none');
+    hlProgress.delete(id);
+    paintHlButtons(id);
+    toast('Download failed: ' + errText(e));
+    return false;
+  }
+}
+// Progress events (defensive: the bridge/event API may be absent in
+// mock mode, and the payload may arrive wrapped or bare).
+try {
+  const listen = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
+  if (typeof listen === 'function') {
+    const p = listen('highlight:progress', (e) => {
+      const payload = (e && e.payload) || e || {};
+      if (payload.id == null) return;
+      const id = String(payload.id);
+      if (hlCacheState.get(id) !== 'cached') hlCacheState.set(id, 'downloading');
+      hlProgress.set(id, hlProgressPct(payload.done, payload.total));
+      paintHlButtons(id);
+    });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  }
+} catch { /* no event bridge — download still completes via invoke */ }
+
+// Multi-view queue button (SVG grid, never emoji): event rows,
+// channel cards and IPTV rows hand MultiView.add the same resolve
+// closure play would use, with { queue: true } — queueing must NOT
+// open the overlay on the first tap (that covered the list and made
+// multi-tile unreachable). The floating "Multi-view (N)" pill opens
+// the queued set; inside multi-view, "Add more" returns here with
+// the tiles kept. A false return means the 4-stream cap, which
+// multiview.js already toasted — do not toast over it.
+const MV_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>';
+function addToMultiView(item) {
+  if (!window.MultiView || typeof window.MultiView.add !== 'function') {
+    toast('Multi-view is not available yet.');
+    return;
+  }
+  try {
+    const r = window.MultiView.add(item, { queue: true });
+    if (r !== false) {
+      const n = typeof window.MultiView.pendingCount === 'function'
+        ? window.MultiView.pendingCount() : null;
+      toast(n
+        ? `Queued for multi-view (${n}) — tap the Multi-view pill to open it.`
+        : 'Queued for multi-view — tap the Multi-view pill to open it.');
+    }
+  } catch (e) {
+    toast('Could not add to multi-view: ' + (e && e.message ? e.message : e));
+  }
+}
+function mvButton(title, makeItem) {
+  const b = document.createElement('span');
+  b.className = 'mv-add remind-btn';
+  b.setAttribute('role', 'button');
+  b.tabIndex = 0;
+  b.title = 'Add to multi-view queue';
+  b.setAttribute('aria-label', 'Add to multi-view queue: ' + (title || 'stream'));
+  b.innerHTML = MV_SVG;
+  const go = (e) => { e.stopPropagation(); e.preventDefault(); addToMultiView(makeItem()); };
+  b.addEventListener('click', go);
+  b.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') go(e); });
+  return b;
 }
 
 function showSkeletons(el, n, cls) {
@@ -629,9 +1615,211 @@ function showSkeletons(el, n, cls) {
   el.classList.remove('hidden');
 }
 
-// --- tabs ------------------------------------------------------------------
+// --- tabs + view history: back / forward -----------------------------------
+// Entries are places, not just tabs:
+//   { kind:'view', tab, sub, scroll, ui }   sub = IPTV sub-view
+//                                           (list/m3u/xtream/browse)
+//   { kind:'player', plays:[descriptor], activeSlot, mode }
+//                                           descriptor = playStreams args
+//                                           + key (stream identity);
+//                                           mode = full | mini | closed
+// Leaving a place captures its scroll + filter/search snapshot into
+// its entry (captureCurrent), so Back/Forward restore exactly where
+// the user was — IPTV sub-view, playlist, kind, query, open group,
+// page search, chips and scroll included. Filters/search replace the
+// current entry (debounced), they never push. Only places push: a
+// tab, an IPTV sub-view, the player. Consecutive identical places
+// collapse; the stack caps at 50.
+//
+// Player semantics keep the simple flows intact: the player's own
+// back / titlebar Back / mouse-back from the full player CLOSE it
+// (Forward re-opens at the captured server index). Navigating
+// Forward from the player to a view browsed in mini mode re-enters
+// mini instead of killing the stream, Back to the player entry
+// exits mini with no reload, and restoring the mini player moves
+// the pointer onto the player entry without truncating Forward.
 
-function switchTab(tab) {
+function playerApi() { return window.VertexPlayer || null; }
+function isFullOpen() {
+  const P = playerApi();
+  return !!(P && P.isPlayerOpen && P.isPlayerOpen());
+}
+function isMiniOpen() {
+  const P = playerApi();
+  if (!P) return false;
+  if (typeof P.isMini === 'function') return !!P.isMini();
+  return !!P.mini;
+}
+function enterMiniPlayer() {
+  const P = playerApi();
+  if (!P) return;
+  if (typeof P.enterMini === 'function') P.enterMini();
+  else if (typeof P._enterMini === 'function') P._enterMini();
+}
+function exitMiniPlayer() {
+  const P = playerApi();
+  if (!P) return;
+  blurActiveForPlayer(); // mini-restore button focus would eat Space
+  if (typeof P.exitMini === 'function') P.exitMini();
+  else if (typeof P._exitMini === 'function') P._exitMini();
+}
+function playerKeyNow() {
+  const P = playerApi();
+  if (!P || (!isFullOpen() && !isMiniOpen())) return null;
+  return (P.ctx && P.ctx.key) || null;
+}
+
+function iptvSubNow() { return state.iptv.sub || 'list'; }
+
+function snapshotUi(tab) {
+  switch (tab) {
+    case 'home':
+      return {
+        statusFilter: state.statusFilter, sportFilter: state.sportFilter,
+        favOnly: state.favOnly, query: state.homeQuery,
+        expandedGroups: [...state.expandedGroups],
+      };
+    case 'channels':
+      return { category: state.channelCategory, query: state.channelQuery, favOnly: state.favOnly };
+    case 'highlights':
+      return { query: state.hlQuery };
+    case 'scores':
+      return { sport: state.scoreSport };
+    case 'iptv':
+      return {
+        kind: state.iptv.kind, query: state.iptv.query,
+        openGroup: state.iptv.openGroup, openSeries: state.iptv.openSeries,
+        editing: state.iptv.editing,
+        playlistId: state.iptv.browse ? state.iptv.browse.playlist.id : null,
+      };
+    default:
+      return {};
+  }
+}
+
+function syncFavBtn() {
+  els.favFilter.classList.toggle('active', state.favOnly);
+  els.favFilter.setAttribute('aria-pressed', String(state.favOnly));
+}
+
+function restoreUi(tab, ui) {
+  if (!ui) return;
+  if (tab === 'home') {
+    if (ui.statusFilter) {
+      state.statusFilter = ui.statusFilter;
+      document.querySelectorAll('.side-match').forEach((x) =>
+        x.classList.toggle('active', x.dataset.status === ui.statusFilter));
+    }
+    if (ui.sportFilter) state.sportFilter = ui.sportFilter;
+    state.favOnly = !!ui.favOnly;
+    syncFavBtn();
+    state.homeQuery = ui.query || '';
+    setPageSearchValue(els.homeSearch, els.homeSearchClear, state.homeQuery);
+    state.expandedGroups = new Set(ui.expandedGroups || []);
+    buildSportChips();
+  } else if (tab === 'channels') {
+    if (ui.category) state.channelCategory = ui.category;
+    state.channelQuery = ui.query || '';
+    setPageSearchValue(els.channelSearch, els.channelSearchClear, state.channelQuery);
+    state.favOnly = !!ui.favOnly;
+    syncFavBtn();
+    buildChannelChips();
+  } else if (tab === 'highlights') {
+    state.hlQuery = ui.query || '';
+    state.hlShown = 400;
+    setPageSearchValue(els.hlSearch, els.hlSearchClear, state.hlQuery);
+  } else if (tab === 'scores') {
+    if (ui.sport) {
+      state.scoreSport = ui.sport;
+      els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) =>
+        x.classList.toggle('active', x.dataset.sport === ui.sport));
+    }
+  } else if (tab === 'iptv') {
+    if (ui.kind) state.iptv.kind = ui.kind;
+    state.iptv.query = ui.query || '';
+    setPageSearchValue(els.iptvSearch, els.iptvSearchClear, state.iptv.query);
+    state.iptv.openGroup = ui.openGroup || null;
+    state.iptv.openSeries = ui.openSeries || null;
+    state.iptv.editing = ui.editing || null;
+  }
+}
+
+function viewEntry(tab, sub) {
+  return {
+    kind: 'view', tab,
+    sub: tab === 'iptv' ? (sub || iptvSubNow()) : null,
+    scroll: 0, ui: snapshotUi(tab),
+  };
+}
+function playerEntry(play) {
+  return { kind: 'player', plays: [play], activeSlot: 0, mode: 'full' };
+}
+function activePlay(entry) {
+  return entry && entry.plays ? entry.plays[entry.activeSlot || 0] : null;
+}
+
+const navStack = [{ kind: 'view', tab: 'home', sub: null, scroll: 0, ui: null }];
+let navIdx = 0;
+let navSeq = 0;
+let suppressOnClose = false;
+
+function syncNavButtons() {
+  if (els.btnBack) els.btnBack.disabled = navIdx <= 0;
+  if (els.btnForward) els.btnForward.disabled = navIdx >= navStack.length - 1;
+}
+
+// Capture-on-leave: scroll + ui into the entry being left. The
+// player entry captures the live server index + mode, so Forward
+// re-opens the server the user actually ended on, not the first.
+function captureEntry(entry) {
+  if (!entry) return;
+  if (entry.kind === 'view') {
+    if (entry.tab !== state.tab) return;
+    entry.scroll = els.mainScroll ? els.mainScroll.scrollTop || 0 : 0;
+    entry.ui = snapshotUi(entry.tab);
+    if (entry.tab === 'iptv') entry.sub = iptvSubNow();
+  } else if (entry.kind === 'player') {
+    const play = activePlay(entry);
+    const P = playerApi();
+    // ctx survives close, so the final server index is capturable
+    // from onPlayerClosed too, not only while still open.
+    if (play && P && P.ctx && P.ctx.key === play.key) {
+      if (P.ctx.streamIndex != null) play.index = P.ctx.streamIndex;
+      if (isMiniOpen()) entry.mode = 'mini';
+      else if (isFullOpen()) entry.mode = 'full';
+    }
+  }
+}
+function captureCurrent() {
+  captureEntry(navStack[navIdx]);
+  // Sidebar filters can change while the full player is current; the
+  // view underneath should still capture them for the step back.
+  const cur = navStack[navIdx];
+  if (cur && cur.kind === 'player') {
+    const below = navStack[navIdx - 1];
+    if (below && below.kind === 'view' && below.tab === state.tab) {
+      below.ui = snapshotUi(below.tab);
+      if (below.tab === 'iptv') below.sub = iptvSubNow();
+    }
+  }
+}
+// Filters/search replace the current entry (debounced), never push.
+const scheduleNavReplace = debounce(() => captureCurrent(), 250);
+
+function restoreScroll(entry, seq) {
+  const apply = () => {
+    if (seq !== navSeq) return;
+    if (els.mainScroll) els.mainScroll.scrollTop = entry.scroll || 0;
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
+  else setTimeout(apply, 0);
+  // Async list loads (events/browse) can land after the first frame
+  // and grow the page under the restored offset; one late retry
+  // while this navigation is still current.
+  setTimeout(apply, 350);
+}
+
+function switchTab(tab, navEntry, seq) {
   state.tab = tab;
   els.sideTabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   // The sidebar MATCHES section filters home events only, so it hides
@@ -647,13 +1835,24 @@ function switchTab(tab) {
       sec.classList.add('view-enter');
     }
   });
+  if (navEntry && navEntry.ui) restoreUi(tab, navEntry.ui);
   if (tab === 'channels' && !state.loaded.channels) loadChannels(false);
   if (tab === 'highlights' && !state.loaded.highlights) loadHighlights(false);
   if (tab === 'scores') loadScores(false);
   if (tab === 'iptv') {
-    showIptvSub('list');
-    if (!state.loaded.iptv) loadIptvPlaylists();
-    else renderIptvList();
+    // No longer forced to the playlist list: the entry (or the last
+    // sub-view, for a plain tab click) decides where IPTV opens.
+    const sub = navEntry ? (navEntry.sub || 'list') : iptvSubNow();
+    state.iptv.sub = sub;
+    showIptvSub(sub);
+    if (sub === 'list') {
+      if (!state.loaded.iptv) loadIptvPlaylists();
+      else renderIptvList();
+    } else if (sub === 'browse') {
+      ensureIptvBrowse(navEntry, seq);
+    }
+    // Forms: the DOM was prepared when the form was opened and
+    // persists across back/forward; nothing to reload.
   }
   // Live list: refetch on entering the Live tab when the last fetch is
   // over a minute old, so newly live matches and newly added servers
@@ -662,34 +1861,44 @@ function switchTab(tab) {
     if (!state.loaded.home || Date.now() - state.eventsFetchedAt > 60000) loadEvents(true);
     else renderEvents();
   }
-  if (tab === 'channels') renderChannels();
+  if (tab === 'channels' && state.loaded.channels) renderChannels();
+  if (tab === 'highlights' && state.loaded.highlights) renderHighlights();
+  if (tab === 'settings') {
+    loadProxySettings();
+    loadHighlightCacheInfo();
+  }
+  scheduleLatencyMeasure();
 }
 
-/* --- view history: back / forward (v0.3.2) --------------------------------
-   The top bar's back / forward buttons walk the app's view history:
-   home / channels / highlights / scores / settings, and the player.
-   Entries are {kind:'view', tab} or {kind:'player', play} where play is
-   the exact playStreams() argument set, so Forward re-opens the same
-   stream. The player is an overlay, not a tab: opening it pushes an
-   entry, and closing it (its own back button, mini close, or the
-   top-bar Back) steps the pointer back to the view underneath — the
-   list was never un-rendered, so no tab switch is needed on close.
-   There is at most ONE player entry in the stack: opening a second
-   stream (possible from mini mode, where the lists stay clickable)
-   replaces the first. A history step never records itself (applyNav),
-   and clicking the already-active tab is not a navigation (goTab). */
-const navStack = [{ kind: 'view', tab: 'home' }];
-let navIdx = 0;
-let suppressOnClose = false;
-
-function syncNavButtons() {
-  if (els.btnBack) els.btnBack.disabled = navIdx <= 0;
-  if (els.btnForward) els.btnForward.disabled = navIdx >= navStack.length - 1;
+// The card/row button that opened the player keeps keyboard focus,
+// and the player's Space handler deliberately leaves Space to a
+// focused button — so Space after opening re-triggered the card
+// instead of pausing. Blur whatever has focus when the full player
+// takes over (never a text field the user is typing in — those are
+// not how the player opens, but guard anyway); Space then toggles
+// pause as expected.
+function blurActiveForPlayer() {
+  const ae = document.activeElement;
+  if (!ae || ae === document.body || typeof ae.blur !== 'function') return;
+  const tag = (ae.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable) return;
+  ae.blur();
 }
 
 function openPlayerEntry(play) {
-  window.VertexPlayer.setQualityPref(state.qualityPref, state.forceLow);
-  window.VertexPlayer.open({ title: play.title, sub: play.sub, isLive: play.isLive, streams: play.streams, streamIndex: play.index || 0, reconnect: !!play.reconnect });
+  const P = playerApi();
+  if (!P) { toast('Player is not available.'); return; }
+  blurActiveForPlayer();
+  // Zap provider follows the descriptor: set BEFORE P.open so the
+  // player's media-key registration sees next/previous track.
+  setZapContext(play.zap || null);
+  if (P.setQualityPref) P.setQualityPref(state.qualityPref, state.forceLow);
+  applyBufferPref();
+  P.open({
+    title: play.title, sub: play.sub, isLive: play.isLive,
+    streams: play.streams, streamIndex: play.index || 0,
+    reconnect: !!play.reconnect, key: play.key,
+  });
 }
 
 // Drop the (single) player entry wherever it sits — opening a new
@@ -701,76 +1910,227 @@ function removePlayerEntry() {
   if (at < 0) return;
   navStack.splice(at, 1);
   if (at <= navIdx) navIdx--;
+  if (navIdx < 0) navIdx = 0;
   syncNavButtons();
 }
 
-function applyNav(entry) {
+function samePlace(a, b) {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === 'player') {
+    const pa = activePlay(a);
+    const pb = activePlay(b);
+    return !!(pa && pb && pa.key === pb.key);
+  }
+  if (a.tab !== b.tab) return false;
+  if (a.tab !== 'iptv') return true;
+  if ((a.sub || 'list') !== (b.sub || 'list')) return false;
+  const ua = a.ui || {};
+  const ub = b.ui || {};
+  if (a.sub === 'browse') return ua.playlistId === ub.playlistId;
+  if (a.sub === 'm3u' || a.sub === 'xtream') return (ua.editing || null) === (ub.editing || null);
+  return true;
+}
+
+function applyNav(entry, via) {
+  if (!entry) return;
+  const seq = ++navSeq;
   if (entry.kind === 'player') {
-    openPlayerEntry(entry.play);
+    const play = activePlay(entry);
+    entry.mode = 'full';
+    if (play && playerKeyNow() === play.key && (isFullOpen() || isMiniOpen())) {
+      // Same stream already playing: mini restore is just exiting
+      // mini — never a reload.
+      if (isMiniOpen()) exitMiniPlayer();
+    } else if (play) {
+      openPlayerEntry(play);
+    }
     syncNavButtons();
     return;
   }
-  // Stepping back to a view closes the FULL player if it is open —
-  // with suppression, so P.onClose does not step the pointer a second
-  // time. Mini mode is exempt: the corner player keeps playing while
-  // the user browses, and a tab click there must not kill it.
-  if (window.VertexPlayer && window.VertexPlayer.isPlayerOpen && window.VertexPlayer.isPlayerOpen()) {
-    suppressOnClose = true;
-    try { window.VertexPlayer.close(); } finally { suppressOnClose = false; }
+  if (isFullOpen()) {
+    const pe = navStack.find((e) => e.kind === 'player');
+    if (via === 'forward') {
+      // Forward from the player into a mini-browsed view: keep the
+      // stream playing in the corner.
+      enterMiniPlayer();
+      if (pe) pe.mode = 'mini';
+    } else {
+      // Back / tab click from the full player closes it (existing
+      // flow); suppression stops onClose stepping a second time.
+      suppressOnClose = true;
+      try { playerApi().close(); } finally { suppressOnClose = false; }
+      if (pe) pe.mode = 'closed';
+    }
   }
-  switchTab(entry.tab);
+  switchTab(entry.tab, entry, seq);
   syncNavButtons();
+  restoreScroll(entry, seq);
 }
 
 function pushNav(entry) {
+  captureCurrent();
+  const cur = navStack[navIdx];
+  if (cur && samePlace(cur, entry)) {
+    // Collapse consecutive identical places. Re-playing the stream
+    // that is already mini restores it (pointer moves, Forward kept).
+    if (entry.kind === 'player') { restorePlayerEntry(); return cur; }
+    cur.ui = entry.ui;
+    cur.sub = entry.sub;
+    applyNav(cur, 'push');
+    return cur;
+  }
   if (entry.kind === 'player') removePlayerEntry();
   navStack.length = navIdx + 1;
+  entry._fresh = true;
   navStack.push(entry);
-  navIdx++;
-  applyNav(entry);
+  navIdx = navStack.length - 1;
+  while (navStack.length > 50) { navStack.shift(); navIdx--; }
+  applyNav(entry, 'push');
+  return entry;
 }
 
 function goTab(tab) {
-  // Clicking the already-active tab re-renders (existing behaviour)
-  // but is not a navigation — no duplicate history entry.
-  if (tab === state.tab && navStack[navIdx] && navStack[navIdx].kind === 'view' && navStack[navIdx].tab === tab) {
+  const cur = navStack[navIdx];
+  if (cur && cur.kind === 'view' && cur.tab === tab) {
+    // Clicking IPTV while inside a sub-view goes to the playlist
+    // list (a place); clicking the active tab otherwise re-renders
+    // in place — no duplicate history entry, scroll kept.
+    if (tab === 'iptv' && cur.sub && cur.sub !== 'list') {
+      pushNav(viewEntry('iptv', 'list'));
+      return;
+    }
+    captureCurrent();
     switchTab(tab);
+    syncNavButtons();
     return;
   }
-  pushNav({ kind: 'view', tab });
+  pushNav(viewEntry(tab, tab === 'iptv' ? iptvSubNow() : null));
 }
 
 function goBack() {
-  if (navIdx <= 0) return;
+  if (navIdx <= 0) {
+    if (isFullOpen()) playerApi().close();
+    return;
+  }
+  captureCurrent();
   navIdx--;
-  applyNav(navStack[navIdx]);
+  applyNav(navStack[navIdx], 'back');
 }
 
 function goForward() {
   if (navIdx >= navStack.length - 1) return;
+  captureCurrent();
   navIdx++;
-  applyNav(navStack[navIdx]);
+  applyNav(navStack[navIdx], 'forward');
 }
 
-// The player's own close paths (its back button, mini close) are a
-// Back step. Two cases: if the player entry is CURRENT, step the
-// pointer back but KEEP the entry — Forward must be able to re-open
-// it. If it is NOT current (the user navigated on in mini mode and
-// then closed the mini player), the entry is stale and is removed,
-// so Back never re-opens a dead player.
+// Mini restore (the mini bar button, or re-playing the same stream):
+// move the pointer onto the player entry WITHOUT truncating the
+// forward entries browsed in mini mode.
+function restorePlayerEntry() {
+  const at = navStack.findIndex((e) => e.kind === 'player');
+  if (at < 0) return false;
+  if (at !== navIdx) {
+    captureCurrent();
+    navIdx = at;
+  }
+  navStack[at].mode = 'full';
+  if (isMiniOpen()) exitMiniPlayer();
+  syncNavButtons();
+  return true;
+}
+
+// The player's own close paths (its back button, mini close, stop
+// key) are a Back step. If the player entry is CURRENT, step back
+// AND apply the view below (sub/scroll/ui restore — the pointer-only
+// step was the desync), keeping the entry for Forward. If it is NOT
+// current (mini closed while browsing), the entry is stale: remove
+// it so Back never re-opens a dead player.
 // (applyNav's own close is suppressed — see suppressOnClose.)
 function onPlayerClosed() {
+  setZapContext(null); // no player, no channel list to zap
   if (suppressOnClose) return;
   const at = navStack.findIndex((e) => e.kind === 'player');
   if (at < 0) return;
-  if (at === navIdx) navIdx--;
-  else {
+  captureEntry(navStack[at]); // final server index, for Forward
+  navStack[at].mode = 'closed';
+  if (at === navIdx) {
+    if (navIdx > 0) {
+      navIdx--;
+      applyNav(navStack[navIdx], 'close');
+    } else {
+      navStack.splice(at, 1);
+      const home = viewEntry('home');
+      navStack.push(home);
+      navIdx = navStack.length - 1;
+      applyNav(home, 'close');
+    }
+  } else {
     navStack.splice(at, 1);
     if (at < navIdx) navIdx--;
+    syncNavButtons();
   }
-  syncNavButtons();
 }
 if (window.VertexPlayer) window.VertexPlayer.onClose = onPlayerClosed;
+
+// Transient layers eat the first Back: search dropdown, player
+// settings sheet, multi-view. Only then does history move.
+function closeTransientLayer() {
+  if (isCatchupOpen()) {
+    closeCatchup();
+    return true;
+  }
+  if (els.globalSearchResults && !els.globalSearchResults.classList.contains('hidden')) {
+    gsClose();
+    return true;
+  }
+  const P = playerApi();
+  if (P && P.menuOpen && typeof P.closeMenu === 'function') {
+    P.closeMenu();
+    return true;
+  }
+  if (window.MultiView && typeof window.MultiView.isOpen === 'function' && window.MultiView.isOpen()) {
+    window.MultiView.close();
+    return true;
+  }
+  return false;
+}
+function navBackAction() { if (!closeTransientLayer()) goBack(); }
+function navForwardAction() { if (!closeTransientLayer()) goForward(); }
+
+// Test / integrator hook: the live stack + drivers (tests/nav.test.js).
+window.VertexNav = {
+  stack: () => navStack,
+  index: () => navIdx,
+  goTab, goBack, goForward, pushNav, applyNav, onPlayerClosed,
+  restorePlayerEntry, captureCurrent, state,
+};
+
+// Test / integrator hook for the W7 features (tests/app.features.test.js).
+window.VertexFeatures = {
+  iptvFavs: () => iptvFavs,
+  followedTeams: () => followedTeams,
+  reminders: () => reminders,
+  lastReminderFired: () => lastReminderFired,
+  zapContext: () => currentZapCtx,
+  hlCacheState,
+  isFollowedTeam, eventFollowed, pinFollowedEvents, toggleFollowTeam,
+  eventKickoffMs, reminderOn, syncAutoReminders, reminderAction,
+  checkReminders, toggleReminder,
+  iptvFavKey, isIptvFav, iptvFavList, toggleIptvFav, iptvFavItem,
+  hasArchive, archiveDaysOf, normalizeCatchupPrograms,
+  openCatchup, closeCatchup, isCatchupOpen, playCatchupProgram,
+  createZapProvider, setZapContext, channelZapContext, iptvZapContext,
+  channelPlayDescriptor, iptvPlayDescriptor, openChannelStreams, playIptvItem,
+  hlProgressPct, scheduleHlCacheChecks, downloadHighlight,
+  filteredEvents, gsLocalGroups,
+  addToMultiView, renderChannels, filteredChannels, channelStatusText,
+  blurActiveForPlayer,
+  normalizeHealth, aggregateHealth, healthChipState, cardOfflineFor,
+  healthEntryFor, latEntryStale, noteStreamHealth, ingestLatResult,
+  measureLatency, latBadgeHtml, sortOptionsByLatency, pickPlayableIndex,
+  channelOptions, buildEventOptions, raceStreams,
+};
 
 // --- home: live events ------------------------------------------------------
 
@@ -785,7 +2145,7 @@ function buildSportChips() {
     b.type = 'button';
     b.className = 'chip' + (state.sportFilter === value ? ' active' : '');
     b.textContent = label;
-    b.onclick = () => { state.sportFilter = value; buildSportChips(); renderEvents(); };
+    b.onclick = () => { state.sportFilter = value; buildSportChips(); renderEvents(); scheduleNavReplace(); };
     return b;
   };
   els.sportChips.appendChild(mk('all', 'All sports'));
@@ -799,6 +2159,7 @@ function setStatusFilter(status) {
   state.statusFilter = status;
   document.querySelectorAll('.side-match').forEach((x) => x.classList.toggle('active', x.dataset.status === status));
   renderEvents();
+  scheduleNavReplace();
 }
 
 // Sidebar count badges show the live feed totals, not the filtered
@@ -811,11 +2172,21 @@ function updateMatchCounts() {
 
 function filteredEvents() {
   const list = state.events[state.statusFilter] || [];
-  return list.filter((ev) => {
+  const q = state.homeQuery.trim().toLowerCase();
+  // Followed teams' matches pin first (stable partition, within the
+  // current status list) before tournament grouping in renderEvents.
+  return pinFollowedEvents(list.filter((ev) => {
     if (state.favOnly && !state.favourites.has('ev:' + ev.id)) return false;
     if (state.sportFilter !== 'all' && ((ev.sport && ev.sport.name) || 'Other') !== state.sportFilter) return false;
+    if (q) {
+      const hay = [
+        ev.team1 && ev.team1.name, ev.team2 && ev.team2.name,
+        ev.tournament && ev.tournament.name, ev.sport && ev.sport.name,
+      ].filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
-  });
+  }));
 }
 
 // --- row scores (v0.3.1 mini-cards) --------------------------------------
@@ -967,6 +2338,9 @@ const GROUP_CAP = 5;
 function renderEvents() {
   const list = filteredEvents();
   els.homeEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.home);
+  els.homeEmpty.textContent = state.homeQuery.trim()
+    ? `No matches match “${state.homeQuery.trim()}”.`
+    : 'No matches here — try another status or sport.';
   els.eventList.innerHTML = '';
   updateMatchCounts();
   // v0.3.1: no hero — every match renders as a grid card below.
@@ -978,11 +2352,12 @@ function renderEvents() {
     if (!groups.has(name)) groups.set(name, { logo: ev.tournament && ev.tournament.logo, items: [] });
     groups.get(name).items.push(ev);
   });
+  const frag = document.createDocumentFragment();
   groups.forEach((g, name) => {
     const gh = document.createElement('div');
     gh.className = 'tournament-group';
     const logo = g.logo
-      ? `<img class="t-logo" src="${esc(g.logo)}" alt="" loading="lazy" onerror="this.remove()">`
+      ? `<img class="t-logo" src="${esc(g.logo)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`
       : '';
     gh.innerHTML = `<div class="t-head">${logo}<span class="t-name">${esc(name)}</span><span class="t-count">${g.items.length} match${g.items.length === 1 ? '' : 'es'}</span></div>`;
     const rowsEl = document.createElement('div');
@@ -992,8 +2367,14 @@ function renderEvents() {
     shown.forEach((ev) => {
       const row = document.createElement('button');
       row.type = 'button';
-      row.className = 'event-row';
       const streams = Array.isArray(ev.streams) ? ev.streams : [];
+      // Every listed server tokenless: feed-known offline, muted
+      // with an Offline chip (the player picker marks the servers
+      // themselves the same way). A match with any token-bearing
+      // server is never muted on probe evidence alone — servers
+      // are only proven in the race/picker.
+      const matchOffline = streams.length > 0 && !streams.some(streamAvailable);
+      row.className = 'event-row' + (matchOffline ? ' is-offline' : '');
       const fav = state.favourites.has('ev:' + ev.id);
       const status = (ev.status || '').toLowerCase();
       const isLive = status === 'live' || state.statusFilter === 'live';
@@ -1011,15 +2392,18 @@ function renderEvents() {
         const parts = ['<span class="mc-live"><span class="live-dot"></span>LIVE</span>'];
         if (rs && rs.clock) parts.push(`<span>${esc(rs.clock)}</span>`);
         parts.push(`<span>${esc(streamsLabel(streams))}</span>`);
+        if (matchOffline) parts.push('<span class="lat-badge inline offline">Offline</span>');
         meta = parts.join(sep);
       } else if (isEnded) {
         big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
           ? `${esc(rs.s1)} – ${esc(rs.s2)}`
           : (rs && rs.scoreText ? esc(rs.scoreText) : 'FT');
-        meta = ['<span>FT</span>', `<span>${esc(streamsLabel(streams))}</span>`].join(sep);
+        meta = ['<span>FT</span>', `<span>${esc(streamsLabel(streams))}</span>`,
+          ...(matchOffline ? ['<span class="lat-badge inline offline">Offline</span>'] : [])].join(sep);
       } else {
         big = esc(fmtKickoffTime(ev));
-        meta = [`<span>${esc(fmtTime(ev))}</span>`, `<span>${esc(streamsLabel(streams))}</span>`].join(sep);
+        meta = [`<span>${esc(fmtTime(ev))}</span>`, `<span>${esc(streamsLabel(streams))}</span>`,
+          ...(matchOffline ? ['<span class="lat-badge inline offline">Offline</span>'] : [])].join(sep);
       }
       // Nameless events (snooker, darts) show tournament + sport
       // instead of two blank team names — the feed has nothing else.
@@ -1031,22 +2415,39 @@ function renderEvents() {
       row.innerHTML = `
         <span class="mc-crests">${teamLogo(ev.team1, 'mc-crest')}${teamLogo(ev.team2, 'mc-crest')}</span>
         <span class="mc-teams">
-          <span class="mc-team"><span class="team-name">${esc(line1)}</span></span>
-          ${line2 ? `<span class="mc-team"><span class="team-name">${esc(line2)}</span></span>` : ''}
+          <span class="mc-team" data-team-slot="1"></span>
+          ${line2 ? '<span class="mc-team" data-team-slot="2"></span>' : ''}
         </span>
         <span class="mc-right">
           <span class="mc-score">${big}</span>
-          <span class="mc-meta">${meta}</span>
+          <span class="mc-meta">${meta}<span class="mc-remind"></span><span class="mc-mv"></span></span>
         </span>
         <span class="star ${fav ? 'fav' : ''}" data-star="ev:${esc(ev.id)}" title="Favourite">${starSvg(fav)}</span>`;
+      // Team names are follow chips (tap to follow/unfollow; the
+      // filled pill is the followed indicator). Nameless events
+      // (tournament + sport lines) stay plain text.
+      const slot1 = row.querySelector('[data-team-slot="1"]');
+      if (slot1) {
+        if (nameless) slot1.innerHTML = `<span class="team-name">${esc(line1)}</span>`;
+        else slot1.appendChild(followChip(line1));
+      }
+      const slot2 = row.querySelector('[data-team-slot="2"]');
+      if (slot2 && line2) {
+        if (nameless) slot2.innerHTML = `<span class="team-name">${esc(line2)}</span>`;
+        else slot2.appendChild(followChip(line2));
+      }
+      // Reminder bell on upcoming rows with a future kickoff.
+      const remindSlot = row.querySelector('.mc-remind');
+      const kickoffMs = eventKickoffMs(ev);
+      if (remindSlot && !isLive && !isEnded && isFinite(kickoffMs) && kickoffMs > Date.now()) {
+        remindSlot.appendChild(bellButton(ev));
+      }
       row.querySelector('[data-star]').addEventListener('click', (e) => {
         e.stopPropagation();
-        const key = 'ev:' + ev.id;
-        if (state.favourites.has(key)) state.favourites.delete(key);
-        else state.favourites.add(key);
-        saveFavs();
-        renderEvents();
+        toggleFavourite('ev:' + ev.id);
       });
+      const mvSlot = row.querySelector('.mc-mv');
+      if (mvSlot) mvSlot.appendChild(mvButton(line1, () => eventMultiViewItem(ev)));
       row.addEventListener('click', () => playEventFastest(ev));
       row.addEventListener('pointerenter', () => prefetchEvent(ev));
       rowsEl.appendChild(row);
@@ -1063,11 +2464,13 @@ function renderEvents() {
         if (state.expandedGroups.has(name)) state.expandedGroups.delete(name);
         else state.expandedGroups.add(name);
         renderEvents();
+        scheduleNavReplace();
       });
       gh.appendChild(va);
     }
-    els.eventList.appendChild(gh);
+    frag.appendChild(gh);
   });
+  els.eventList.appendChild(frag);
 }
 
 async function loadEvents(force) {
@@ -1087,7 +2490,9 @@ async function loadEvents(force) {
     state.loaded.home = true;
     els.homeLoading.classList.add('hidden');
     buildSportChips();
+    syncAutoReminders(); // followed teams' upcoming matches + refresh
     renderEvents();
+    checkReminders();
     updateFeedBanner();
     const n = state.events.live.length + state.events.upcoming.length + state.events.ended.length;
     els.homeStatus.textContent =
@@ -1124,6 +2529,9 @@ function buildEventOptions(ev) {
     label: s.title || ('Stream ' + (i + 1)),
     sub: s.stream_type || '',
     available: streamAvailable(s),
+    // Tokenless is feed-known offline; anything else starts
+    // unknown until the race (or the player) proves it either way.
+    health: streamAvailable(s) ? 'unknown' : 'offline',
     latencyMs: null,
     fastest: false,
     failReason: null,
@@ -1132,15 +2540,22 @@ function buildEventOptions(ev) {
   }));
 }
 
-// Measured first (fastest first), then available-but-unmeasured, then
-// unavailable. Feed order only breaks ties between unmeasured servers.
+// Measured first (fastest first), then available-but-unmeasured,
+// then known-offline, then tokenless/unavailable last. Feed order
+// only breaks ties between unmeasured servers. Offline servers
+// stay listed and selectable (a probe can be stale) — they just
+// never outrank a server that might work.
+function optionHealthRank(o) {
+  if (!o || o.available === false) return 3;
+  if (o.health === 'offline') return 2;
+  return o.latencyMs != null ? 0 : 1;
+}
 function sortOptionsByLatency(options) {
   options.sort((a, b) => {
-    if (a.available === false && b.available !== false) return 1;
-    if (a.available !== false && b.available === false) return -1;
-    if (a.latencyMs == null && b.latencyMs == null) return 0;
-    if (a.latencyMs == null) return 1;
-    if (b.latencyMs == null) return -1;
+    const ra = optionHealthRank(a);
+    const rb = optionHealthRank(b);
+    if (ra !== rb) return ra - rb;
+    if (a.latencyMs == null || b.latencyMs == null) return 0;
     return a.latencyMs - b.latencyMs;
   });
   return options;
@@ -1150,13 +2565,33 @@ function markFastest(options) {
   let best = null;
   options.forEach((o) => {
     o.fastest = false;
-    if (o.available !== false && o.latencyMs != null && (!best || o.latencyMs < best.latencyMs)) best = o;
+    if (o.available !== false && o.health !== 'offline' && o.latencyMs != null
+        && (!best || o.latencyMs < best.latencyMs)) best = o;
   });
   if (best) best.fastest = true;
 }
 
+// First server worth auto-playing: available and not known
+// offline; failing that, any available server (an offline verdict
+// can be stale — trying beats giving up); failing that, the first
+// listed server (least-bad, the player handles the failure).
+// -1 only when nothing is listed at all.
+function pickPlayableIndex(options) {
+  if (!options.length) return -1;
+  let i = options.findIndex((o) => o.available !== false && o.health !== 'offline');
+  if (i >= 0) return i;
+  i = options.findIndex((o) => o.available !== false);
+  return i >= 0 ? i : 0;
+}
+
 async function raceStreams(options) {
-  const racers = options.filter((o) => o.available !== false).slice(0, RACE_SERVERS);
+  // Race the first available servers, known-offline ones only when
+  // nothing better is listed (they may have recovered, so an
+  // all-offline list still races rather than giving up).
+  const pool = options.filter((o) => o.available !== false);
+  const racers = pool.filter((o) => o.health !== 'offline')
+    .concat(pool.filter((o) => o.health === 'offline'))
+    .slice(0, RACE_SERVERS);
   let winner = null;
   let settleWinner = null;
   const winnerP = new Promise((r) => { settleWinner = r; });
@@ -1177,6 +2612,11 @@ async function raceStreams(options) {
         if (!resp.ok) throw new Error('manifest HTTP ' + resp.status);
       } finally { clearTimeout(timer); }
       opt._resolved = resolved;
+      opt.health = 'online';
+      if (opt._healthKey) {
+        noteStreamHealth(opt._healthKey.channelId, opt._healthKey.index,
+          opt._healthKey.total, 'online', null);
+      }
       opt.latencyMs = Math.round(performance.now() - start);
       if (!winner) { winner = opt; settleWinner(opt); }
       return opt;
@@ -1190,7 +2630,17 @@ async function raceStreams(options) {
       // resolve). A timeout or other transient failure keeps the
       // server listed, sorted last — it may still play when tried
       // directly.
-      if (/blocked \(403\)|not found \(404\)/.test(opt.failReason)) opt.available = false;
+      if (/blocked \(403\)|not found \(404\)/.test(opt.failReason)) {
+        opt.available = false;
+        opt.health = 'offline';
+        if (opt._healthKey) {
+          noteStreamHealth(opt._healthKey.channelId, opt._healthKey.index,
+            opt._healthKey.total, 'offline', null);
+        }
+      }
+      // An inconclusive race failure (timeout, resolve hiccup)
+      // keeps the prior health verdict — it proves nothing either
+      // way.
       opt.latencyMs = null;
       return null;
     }
@@ -1235,22 +2685,18 @@ function prefetchEvent(ev) {
 async function playOptions(options, playCtx, racePromise) {
   sortOptionsByLatency(options);
   markFastest(options);
-  let first = options.findIndex((o) => o.available !== false);
+  // Prefer a server that is not known offline/blocked; when every
+  // server is, still try the least-bad one in the player instead
+  // of giving up here: a probe verdict can be stale, and if it
+  // truly fails the player's failover / error overlay handles it.
+  const first = pickPlayableIndex(options);
   if (first < 0) {
-    // Every server is known-blocked — still try the least-bad one in
-    // the player instead of giving up here: the race probe is a plain
-    // manifest fetch, not the player's own resolve, so a 403 there
-    // does not prove the player cannot play it. If it truly fails,
-    // the player's failover / error overlay handles it.
-    if (!options.length) {
-      toast('No playable streams listed right now.');
-      return;
-    }
-    first = 0;
+    toast('No playable streams listed right now.');
+    return;
   }
   // Open NOW — before the race settles. The player starts resolving
   // `first` immediately; the race fills in latencies behind it.
-  playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, first);
+  playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, first, { key: playCtx.key });
   if (racePromise) {
     racePromise.catch(() => null).then((race) => {
       if (race && race.done) {
@@ -1260,20 +2706,40 @@ async function playOptions(options, playCtx, racePromise) {
   }
 }
 
+function eventTitleSub(ev) {
+  const t1name = (ev.team1 && ev.team1.name) || '';
+  const t2name = (ev.team2 && ev.team2.name) || '';
+  return {
+    title: (t1name && t2name) ? `${t1name} vs ${t2name}`
+      : ((ev.tournament && ev.tournament.name) || 'Live event'),
+    sub: `${(ev.tournament && ev.tournament.name) || ''} · ${fmtTime(ev)}`,
+  };
+}
+function eventMultiViewItem(ev) {
+  const { title, sub } = eventTitleSub(ev);
+  const options = buildEventOptions(ev);
+  return {
+    title, sub,
+    resolve: async () => {
+      const race = await raceStreams(options);
+      const pick = race.winner || options[pickPlayableIndex(options)];
+      if (!pick) throw new Error('No streams listed for this match yet.');
+      return pick._resolved || pick.resolve();
+    },
+  };
+}
+
 async function playEventFastest(ev) {
   const streams = Array.isArray(ev.streams) ? ev.streams : [];
   if (!streams.length) {
     toast('No streams listed for this match yet.');
     return;
   }
-  const t1name = (ev.team1 && ev.team1.name) || '';
-  const t2name = (ev.team2 && ev.team2.name) || '';
-  const title = (t1name && t2name) ? `${t1name} vs ${t2name}`
-    : ((ev.tournament && ev.tournament.name) || 'Live event');
+  const { title, sub } = eventTitleSub(ev);
   const playCtx = {
-    title,
-    sub: `${(ev.tournament && ev.tournament.name) || ''} · ${fmtTime(ev)}`,
+    title, sub,
     isLive: (ev.status || '').toLowerCase() === 'live',
+    key: 'ev:' + ev.id,
   };
   if (!streams.some(streamAvailable)) {
     toast('No playable streams listed for this match yet.');
@@ -1286,42 +2752,127 @@ async function playEventFastest(ev) {
   await playOptions(options, playCtx, raceP);
 }
 
-function openChannelStreams(ch) {
+function channelOptions(ch) {
+  const streams = Array.isArray(ch.streams) ? ch.streams : [];
+  const chId = ch.id != null ? String(ch.id) : ch.name;
+  const ordered = streams
+    .map((s, i) => ({ s, i }))
+    .sort((a, b) => (streamAvailable(b.s) - streamAvailable(a.s)) || (a.i - b.i));
+  const cached = healthEntryFor('krira', '', chId);
+  return ordered.map(({ s, i }) => {
+    const probed = cached && Array.isArray(cached.streams)
+      ? cached.streams.find((st) => st.index === i) : null;
+    return {
+      label: (s && s.title) || ('Stream ' + (i + 1)),
+      sub: (s && s.stream_type) || '',
+      available: streamAvailable(s),
+      // Probe verdict when known; tokenless is feed-known
+      // offline; otherwise unknown until probed/raced.
+      health: !streamAvailable(s) ? 'offline'
+        : probed ? normalizeHealth(probed.health) : 'unknown',
+      latencyMs: probed && probed.health === 'online' ? probed.ms : null,
+      fastest: false,
+      failReason: null,
+      _resolved: null,
+      _healthKey: { channelId: chId, index: i, total: streams.length },
+      resolve: () => invoke('resolve_channel', { channelId: chId, streamIndex: i }),
+    };
+  });
+}
+function channelMultiViewItem(ch) {
+  const options = channelOptions(ch);
+  return {
+    title: ch.name || 'Channel', sub: ch.category || '',
+    resolve: async () => {
+      const race = await raceStreams(options);
+      const pick = race.winner || options[pickPlayableIndex(options)];
+      if (!pick) throw new Error('No streams listed for this channel yet.');
+      return pick._resolved || pick.resolve();
+    },
+  };
+}
+
+// A channel as a player descriptor (shared by click-to-play and
+// zapping). Null when there is nothing playable — the click path
+// toasts the reason, zap skips the channel. Multi-stream channels
+// race their servers behind the already-open player shell (the race
+// never gates the shell), then re-sort for failover.
+function channelPlayDescriptor(ch) {
+  const streams = Array.isArray(ch.streams) ? ch.streams : [];
+  if (!streams.length) return null;
+  const chId = ch.id != null ? String(ch.id) : ch.name;
+  const opts = channelOptions(ch);
+  if (opts.length === 1 && !opts[0].available) return null;
+  sortOptionsByLatency(opts);
+  markFastest(opts);
+  // All offline/blocked: least-bad still tries in-player (a probe
+  // verdict can be stale; the picker marks it Offline meanwhile).
+  const first = pickPlayableIndex(opts);
+  let raceStarted = false;
+  return {
+    descriptor: {
+      title: ch.name || 'Channel',
+      sub: opts.length === 1 ? '' : (ch.category || ''),
+      isLive: true, streams: opts, index: first,
+      reconnect: false, key: 'ch:' + chId,
+    },
+    afterOpen: opts.length > 1 ? () => {
+      if (raceStarted) return;
+      raceStarted = true;
+      raceStreams(opts).then((race) => {
+        if (race && race.done) {
+          race.done.then(() => { if (window.VertexPlayer) window.VertexPlayer.resortStreams(); });
+        }
+      }).catch(() => {});
+    } : null,
+  };
+}
+
+function openChannelStreams(ch, zapCtx) {
   const streams = Array.isArray(ch.streams) ? ch.streams : [];
   if (!streams.length) {
     toast('No streams listed for this channel yet.');
     return;
   }
-  const chId = ch.id != null ? String(ch.id) : ch.name;
-  const ordered = streams
-    .map((s, i) => ({ s, i }))
-    .sort((a, b) => (streamAvailable(b.s) - streamAvailable(a.s)) || (a.i - b.i));
-  const opts = ordered.map(({ s, i }) => ({
-    label: (s && s.title) || ('Stream ' + (i + 1)),
-    sub: (s && s.stream_type) || '',
-    available: streamAvailable(s),
-    resolve: () => invoke('resolve_channel', { channelId: chId, streamIndex: i }),
-  }));
-  if (opts.length === 1 && opts[0].available) {
-    playStreams(ch.name || 'Channel', '', true, opts, 0);
-    return;
-  }
-  if (opts.length === 1 && !opts[0].available) {
+  const built = channelPlayDescriptor(ch);
+  if (!built) {
     toast('This channel has no playable stream URL in the feed right now.');
     return;
   }
-  // Multi-stream channels play directly too (v0.3.1): race the
-  // servers, play the fastest, fail over inside the player.
-  playOptions(opts, { title: ch.name || 'Channel', sub: ch.category || '', isLive: true }, raceStreams(opts));
+  playDescriptor(built.descriptor, { zap: zapCtx || null, afterOpen: built.afterOpen });
 }
 
 // The resolved server list is handed to the player whole (sorted by
 // measured latency, winner first): server switching stays available
 // inside the player settings, and its failover walks the same list.
-// Opening the player is a history step (v0.3.2): the play arguments
-// are stored on the stack so Forward re-opens this same stream.
+// Opening the player is a history step: the descriptor (with its
+// stream-identity key) is stored on the stack so Forward re-opens
+// this same stream at the captured server index.
 function playStreams(title, sub, isLive, streams, index, opts) {
-  pushNav({ kind: 'player', play: { title, sub, isLive, streams, index: index || 0, reconnect: !!(opts && opts.reconnect) } });
+  pushNav(playerEntry({
+    title, sub, isLive, streams,
+    index: index || 0,
+    reconnect: !!(opts && opts.reconnect),
+    key: (opts && opts.key) || (title + '|' + sub),
+    // Zap context only for channel/IPTV live lists; anything else
+    // (matches, highlights, movies, series, catch-up) clears __zap
+    // in openPlayerEntry. The descriptor carries it so Forward
+    // re-opening restores zapping at the same position.
+    zap: (opts && opts.zap) || null,
+  }));
+  if (opts && opts.afterOpen) {
+    try { opts.afterOpen(); } catch { /* race is best-effort */ }
+  }
+}
+
+function playDescriptor(descriptor, opts) {
+  playStreams(descriptor.title, descriptor.sub, descriptor.isLive,
+    descriptor.streams, descriptor.index, {
+      key: descriptor.key,
+      reconnect: descriptor.reconnect,
+      zap: (opts && opts.zap) || null,
+      afterOpen: opts && opts.afterOpen,
+    });
 }
 
 // --- channels -----------------------------------------------------------------
@@ -1360,7 +2911,7 @@ function buildChannelChips() {
     b.type = 'button';
     b.className = 'chip' + (state.channelCategory === value ? ' active' : '');
     b.textContent = label;
-    b.onclick = () => { state.channelCategory = value; buildChannelChips(); renderChannels(); };
+    b.onclick = () => { state.channelCategory = value; buildChannelChips(); renderChannels(); scheduleNavReplace(); };
     return b;
   };
   els.channelChips.appendChild(mk('all', 'All'));
@@ -1379,42 +2930,60 @@ function filteredChannels() {
   });
 }
 
+// Header count follows the active category/search/favourites
+// filter ("12 of 142 channels"), not just the feed total.
+function channelStatusText(shown) {
+  const total = state.channels.length;
+  const base = shown === total
+    ? `${total} channel${total === 1 ? '' : 's'}`
+    : `${shown} of ${total} channels`;
+  return base + (MOCK ? ' · demo data (no desktop shell)' : '');
+}
+
 function renderChannels() {
   const list = filteredChannels();
+  if (state.loaded.channels) els.channelStatus.textContent = channelStatusText(list.length);
   els.channelEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.channels);
   els.channelGrid.innerHTML = '';
-  list.slice(0, 400).forEach((ch) => {
+  const frag = document.createDocumentFragment();
+  const shownChannels = list.slice(0, 400);
+  shownChannels.forEach((ch, idx) => {
     const key = 'ch:' + (ch.id != null ? ch.id : ch.name);
     const fav = state.favourites.has(key);
     const streams = Array.isArray(ch.streams) ? ch.streams : [];
     const card = document.createElement('button');
     card.type = 'button';
-    card.className = 'card';
+    const chId = ch.id != null ? ch.id : ch.name;
+    card.className = 'card'
+      + (cardOfflineFor('krira', '', chId, streams) ? ' is-offline' : '');
     const letter = esc((ch.name || '?').trim().charAt(0).toUpperCase());
     const logo = ch.logo
-      ? `<img class="logo" src="${esc(ch.logo)}" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
+      ? `<img class="logo" src="${esc(ch.logo)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
       : `<span class="logo logo-fallback">${letter}</span>`;
     card.innerHTML = `
+      ${latBadgeHtml('krira', '', chId, { feedStreams: streams })}
       <span class="star ${fav ? 'fav' : ''}" data-star="${esc(key)}" title="Favourite">${starSvg(fav)}</span>
       <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
       <span class="meta">${ch.category ? `<span class="badge">${esc(ch.category)}</span>` : ''}<span>${esc(streamsLabel(streams))}</span></span>
-      <span class="foot"><span class="play-hint">${PLAY_SVG} Play</span></span>`;
+      <span class="foot"><span class="play-hint">${PLAY_SVG} Play</span><span class="card-mv"></span></span>`;
     card.querySelector('[data-star]').addEventListener('click', (e) => {
       e.stopPropagation();
-      if (state.favourites.has(key)) state.favourites.delete(key);
-      else state.favourites.add(key);
-      saveFavs();
-      renderChannels();
+      toggleFavourite(key);
     });
-    card.addEventListener('click', () => openChannelStreams(ch));
-    els.channelGrid.appendChild(card);
+    const mvSlot = card.querySelector('.card-mv');
+    if (mvSlot) mvSlot.appendChild(mvButton(ch.name, () => channelMultiViewItem(ch)));
+    // Zap list = the visible rendered channels, in order.
+    card.addEventListener('click', () => openChannelStreams(ch, channelZapContext(shownChannels, idx)));
+    frag.appendChild(card);
   });
   if (list.length > 400) {
     const more = document.createElement('p');
     more.className = 'muted';
     more.textContent = `Showing 400 of ${list.length} — narrow the search or pick a category to see the rest.`;
-    els.channelGrid.appendChild(more);
+    frag.appendChild(more);
   }
+  els.channelGrid.appendChild(frag);
+  scheduleLatencyMeasure();
 }
 
 async function loadChannels(force) {
@@ -1429,8 +2998,7 @@ async function loadChannels(force) {
     state.loaded.channels = true;
     els.channelLoading.classList.add('hidden');
     buildChannelChips();
-    renderChannels();
-    els.channelStatus.textContent = `${state.channels.length} channels${MOCK ? ' · demo data (no desktop shell)' : ''}`;
+    renderChannels(); // sets the (filtered) header count
   } catch (e) {
     els.channelLoading.classList.add('hidden');
     els.channelError.innerHTML = `Could not load channels: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryChannels" type="button">Retry</button>`;
@@ -1452,33 +3020,57 @@ function hlFields(h) {
   return { t1, t2, title, tourn, date, thumb };
 }
 
+function playHighlight(h) {
+  const f = hlFields(h);
+  const hid = h.id != null ? String(h.id) : '';
+  if (!hid) { toast('This highlight has no playable video.'); return; }
+  playStreams(f.title, f.tourn || '', false,
+    [{ label: 'Highlight', resolve: () => invoke('resolve_highlight', { highlightId: hid }) }], 0,
+    { key: 'hl:' + hid });
+}
+
 function renderHighlights() {
-  const list = state.highlights;
+  const q = state.hlQuery.trim().toLowerCase();
+  const list = state.highlights.filter((h) => {
+    if (!q) return true;
+    const f = hlFields(h);
+    return [f.title, f.t1, f.t2, f.tourn].join(' ').toLowerCase().includes(q);
+  });
   els.hlEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.highlights);
+  els.hlEmpty.textContent = q
+    ? `No highlights match “${state.hlQuery.trim()}”.`
+    : 'No highlights available right now.';
   els.hlGrid.innerHTML = '';
-  list.forEach((h) => {
+  const frag = document.createDocumentFragment();
+  const shown = list.slice(0, state.hlShown);
+  shown.forEach((h) => {
     const f = hlFields(h);
     const card = document.createElement('button');
     card.type = 'button';
     card.className = 'card hl-card';
     const letter = esc((f.title || '?').trim().charAt(0).toUpperCase());
     const thumb = f.thumb
-      ? `<img class="hl-thumb" src="${esc(f.thumb)}" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;hl-thumb logo-fallback&quot;>${letter}</span>'">`
+      ? `<img class="hl-thumb" src="${esc(f.thumb)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;hl-thumb logo-fallback&quot;>${letter}</span>'">`
       : `<span class="hl-thumb logo-fallback">${letter}</span>`;
     card.innerHTML = `
       ${thumb}
       <span class="name">${esc(f.title)}</span>
       <span class="meta">${f.tourn ? `<span class="badge">${esc(f.tourn)}</span>` : ''}${f.date ? `<span>${esc(String(f.date).slice(0, 10))}</span>` : ''}</span>
-      ${f.t1 && f.t2 ? `<span class="meta">${esc(f.t1)} vs ${esc(f.t2)}</span>` : ''}`;
+      ${f.t1 && f.t2 ? `<span class="meta">${esc(f.t1)} vs ${esc(f.t2)}</span>` : ''}
+      ${h.id != null ? '<span class="meta hl-dl-row"></span>' : ''}`;
+    const dlSlot = card.querySelector('.hl-dl-row');
+    if (dlSlot && h.id != null) dlSlot.appendChild(hlDownloadButton(h));
     // Tap a highlight to play it (resolve_highlight -> MP4 via the
     // player). Highlights without an id have nothing to resolve.
-    card.addEventListener('click', () => {
-      const hid = h.id != null ? String(h.id) : '';
-      if (!hid) { toast('This highlight has no playable video.'); return; }
-      playStreams(f.title, f.tourn || '', false,
-        [{ label: 'Highlight', resolve: () => invoke('resolve_highlight', { highlightId: hid }) }], 0);
-    });
-    els.hlGrid.appendChild(card);
+    card.addEventListener('click', () => playHighlight(h));
+    frag.appendChild(card);
+  });
+  els.hlGrid.appendChild(frag);
+  // Cached-state checks run after render, batched, never blocking it.
+  scheduleHlCacheChecks(shown.filter((h) => h.id != null).map((h) => h.id));
+  appendShowMore(els.hlGrid, shown.length, list.length, () => {
+    state.hlShown += 400;
+    renderHighlights();
   });
 }
 
@@ -1539,6 +3131,7 @@ function renderScores() {
   const list = state.scoresCache[state.scoreSport] || [];
   els.scoreEmpty.classList.toggle('hidden', list.length > 0);
   els.scoreList.innerHTML = '';
+  const frag = document.createDocumentFragment();
   list.forEach((m) => {
     const f = scoreFields(m);
     const row = document.createElement('div');
@@ -1550,8 +3143,9 @@ function renderScores() {
       <span class="score-teams"><span class="team-name">${esc(f.t1)}</span><span class="ev-vs">vs</span><span class="team-name">${esc(f.t2)}</span></span>
       ${score}
       <span class="score-meta">${f.tourn ? `<span class="badge">${esc(f.tourn)}</span>` : ''}${f.status ? `<span class="score-status">${esc(f.status)}</span>` : ''}</span>`;
-    els.scoreList.appendChild(row);
+    frag.appendChild(row);
   });
+  els.scoreList.appendChild(frag);
 }
 
 async function loadScores(force) {
@@ -1597,6 +3191,7 @@ function fmtDateTime(ts) {
 }
 
 function showIptvSub(which) {
+  state.iptv.sub = which;
   els.iptvList.classList.toggle('hidden', which !== 'list');
   els.iptvFormM3u.classList.toggle('hidden', which !== 'm3u');
   els.iptvFormXtream.classList.toggle('hidden', which !== 'xtream');
@@ -1645,6 +3240,7 @@ function renderIptvList() {
   // it never flashes before the playlists are known.
   els.iptvRestore.classList.toggle('hidden', list.some((p) => p.is_free_iptv));
   els.iptvListBody.innerHTML = '';
+  const frag = document.createDocumentFragment();
   list.forEach((pl) => {
     const row = document.createElement('div');
     row.className = 'iptv-row';
@@ -1713,30 +3309,104 @@ function renderIptvList() {
         toast('Delete failed: ' + (err && err.message ? err.message : err));
       }
     });
-    els.iptvListBody.appendChild(row);
+    frag.appendChild(row);
   });
+  els.iptvListBody.appendChild(frag);
 }
 
-async function openIptvBrowse(id) {
+// Opening a playlist is a place: push a browse entry carrying the
+// playlist id + fresh browse ui. Back/Forward restore through
+// ensureIptvBrowse, which reuses the cached browse data when the
+// playlist still matches (exact scroll/ui) and only fetches when it
+// does not — guarded by the nav sequence token against races.
+function openIptvBrowse(id) {
+  const entry = viewEntry('iptv', 'browse');
+  entry.ui = {
+    kind: 'live', query: '', openGroup: null, openSeries: null,
+    editing: null, playlistId: id,
+  };
+  pushNav(entry);
+}
+
+function ensureIptvBrowse(entry, seq) {
+  const ui = (entry && entry.ui) || snapshotUi('iptv');
+  const playlistId = ui.playlistId
+    || (state.iptv.browse && state.iptv.browse.playlist.id);
+  if (!playlistId) {
+    showIptvSub('list');
+    if (!state.loaded.iptv) loadIptvPlaylists();
+    else renderIptvList();
+    return;
+  }
+  const fresh = !!(entry && entry._fresh);
+  if (entry) entry._fresh = false;
+  if (!fresh && state.iptv.browse && state.iptv.browse.playlist.id === playlistId) {
+    renderIptvBrowse();
+    return;
+  }
+  loadIptvBrowseData(playlistId, ui, seq, entry, fresh);
+}
+
+async function loadIptvBrowseData(id, ui, seq, entry, fresh) {
   els.iptvBrowseError.classList.add('hidden');
   els.iptvBrowseStatus.textContent = 'Loading channels…';
-  els.iptvBrowseBody.innerHTML = '';
+  if (!state.iptv.browse || state.iptv.browse.playlist.id !== id) {
+    els.iptvBrowseBody.innerHTML = '';
+  }
   showIptvSub('browse');
   try {
     const data = await invoke('iptv_browse', { id });
     state.iptv.browse = data;
-    state.iptv.kind = 'live';
-    state.iptv.query = '';
-    clearPageSearch(els.iptvSearch, els.iptvSearchClear);
-    state.iptv.openGroup = null;
-    state.iptv.openSeries = null;
-    state.iptv.episodes = {};
+    if (seq != null && seq !== navSeq) return; // navigated away mid-load
+    state.iptv.kind = ui.kind || 'live';
+    state.iptv.query = ui.query || '';
+    setPageSearchValue(els.iptvSearch, els.iptvSearchClear, state.iptv.query);
+    state.iptv.openGroup = ui.openGroup || null;
+    state.iptv.openSeries = ui.openSeries || null;
+    if (fresh) {
+      state.iptv.episodes = {};
+      state.iptv.epg = {};
+    }
+    state.iptv.limits = {};
     renderIptvBrowse();
+    if (entry) restoreScroll(entry, seq);
   } catch (e) {
-    els.iptvBrowseError.textContent = 'Could not open playlist: ' + esc(e && e.message ? e.message : e);
+    if (seq != null && seq !== navSeq) return;
+    els.iptvBrowseError.textContent = 'Could not open playlist: ' + (e && e.message ? e.message : e);
     els.iptvBrowseError.classList.remove('hidden');
     els.iptvBrowseStatus.textContent = '';
   }
+}
+
+// In-page IPTV back/cancel: route through history when the previous
+// place is the playlist list, so Back/Forward stay coherent;
+// otherwise push the list as a new place.
+function iptvGoList() {
+  const prev = navStack[navIdx - 1];
+  if (prev && prev.kind === 'view' && prev.tab === 'iptv' && (prev.sub || 'list') === 'list') {
+    goBack();
+    return;
+  }
+  pushNav(viewEntry('iptv', 'list'));
+}
+// After a form save the form place is done: drop it from history
+// instead of leaving Back pointing at a stale edit form.
+function iptvFinishForm() {
+  const prev = navStack[navIdx - 1];
+  const cur = navStack[navIdx];
+  if (prev && prev.kind === 'view' && prev.tab === 'iptv' && (prev.sub || 'list') === 'list'
+      && cur && cur.kind === 'view' && cur.tab === 'iptv') {
+    navStack.splice(navIdx, 1);
+    navIdx--;
+    applyNav(navStack[navIdx], 'back');
+  } else if (cur && cur.kind === 'view' && cur.tab === 'iptv') {
+    const list = viewEntry('iptv', 'list');
+    navStack[navIdx] = list;
+    applyNav(list, 'push');
+  } else {
+    pushNav(viewEntry('iptv', 'list'));
+  }
+  loadIptvPlaylists();
 }
 
 function iptvNowNext(progs) {
@@ -1750,32 +3420,72 @@ function iptvNowNext(progs) {
   return parts.join(' · ');
 }
 
-function iptvChannelCard(ch, kind, playlistTitle) {
+function iptvChannelCard(ch, kind, playlistTitle, playlistId, zapCtx) {
   const card = document.createElement('button');
   card.type = 'button';
-  card.className = 'card';
+  card.className = 'card'
+    + (kind === 'live' && cardOfflineFor('iptv', playlistId, ch.id) ? ' is-offline' : '');
   const letter = esc((ch.name || '?').trim().charAt(0).toUpperCase());
   const logo = ch.logo
-    ? `<img class="logo" src="${esc(ch.logo)}" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
+    ? `<img class="logo" src="${esc(ch.logo)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
     : `<span class="logo logo-fallback">${letter}</span>`;
   card.innerHTML = `
+    ${kind === 'live' ? latBadgeHtml('iptv', playlistId, ch.id) : ''}
+    <span class="card-star"></span>
     <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
-    <span class="meta">${ch.group ? `<span class="badge">${esc(ch.group)}</span>` : ''}<span>${PLAY_SVG} Play</span></span>
+    <span class="meta">${ch.group ? `<span class="badge">${esc(ch.group)}</span>` : ''}<span>${PLAY_SVG} Play</span><span class="card-catchup"></span><span class="card-mv"></span></span>
     <span class="iptv-epg" id="epg-${esc(ch.id)}"></span>`;
-  card.addEventListener('click', () => playIptvItem(ch, kind, playlistTitle));
+  if (kind === 'live') {
+    // Favourite star (same visual as Krira channels) + catch-up
+    // button on archive channels. Snapshot stays current.
+    refreshIptvFavSnapshot(ch, playlistId, playlistTitle);
+    const starSlot = card.querySelector('.card-star');
+    if (starSlot) starSlot.appendChild(iptvStarButton(ch, playlistId, playlistTitle));
+    const catchupSlot = card.querySelector('.card-catchup');
+    if (catchupSlot && hasArchive(ch)) catchupSlot.appendChild(catchupButton(ch, playlistId, playlistTitle));
+  }
+  const mvSlot = card.querySelector('.card-mv');
+  if (mvSlot) {
+    mvSlot.appendChild(mvButton(ch.name, () => ({
+      title: ch.name || 'Channel',
+      sub: playlistTitle + (ch.group ? ' · ' + ch.group : ''),
+      resolve: () => invoke('iptv_resolve_channel', { playlistId, itemId: ch.id, kind }),
+    })));
+  }
+  card.addEventListener('click', () => playIptvItem(ch, kind, playlistTitle, playlistId, zapCtx));
   return card;
 }
 
-function playIptvItem(item, kind, playlistTitle) {
+function iptvPlayDescriptor(item, kind, playlistTitle, playlistId) {
   const isLive = kind === 'live';
   const sub = playlistTitle + (item.group ? ' · ' + item.group : '');
-  // Custom IPTV is single-stream: no failover target exists, so the
-  // player gets `reconnect` — a dropped stream re-resolves in place
-  // with backoff (fresh proxy session) instead of dropping to the
-  // error page until the user backs out and reopens it by hand.
-  playStreams(item.name || 'Channel', sub, isLive,
-    [{ label: item.name || 'Stream', resolve: () => invoke('iptv_resolve_channel', { playlistId: state.iptv.browse.playlist.id, itemId: item.id, kind }) }], 0,
-    { reconnect: true });
+  // playlistId is captured by value: Forward re-opening this entry
+  // after browsing another playlist must resolve against THIS
+  // playlist, not whatever browse state holds at call time.
+  const pid = playlistId || (state.iptv.browse && state.iptv.browse.playlist.id);
+  const hostHealth = kind === 'live' ? healthEntryFor('iptv', pid, item.id) : null;
+  return {
+    title: item.name || 'Channel', sub, isLive,
+    streams: [{
+      label: item.name || 'Stream',
+      available: true,
+      health: hostHealth ? normalizeHealth(hostHealth.health) : 'unknown',
+      latencyMs: hostHealth && hostHealth.health === 'online' ? hostHealth.ms : null,
+      resolve: () => invoke('iptv_resolve_channel', { playlistId: pid, itemId: item.id, kind }),
+    }],
+    index: 0,
+    // Custom IPTV is single-stream: no failover target exists, so
+    // the player gets `reconnect` — a dropped stream re-resolves in
+    // place with backoff (fresh proxy session) instead of dropping
+    // to the error page until the user backs out and reopens it.
+    reconnect: true,
+    key: 'iptv:' + pid + ':' + kind + ':' + item.id,
+  };
+}
+
+function playIptvItem(item, kind, playlistTitle, playlistId, zapCtx) {
+  playDescriptor(iptvPlayDescriptor(item, kind, playlistTitle, playlistId),
+    { zap: kind === 'live' ? (zapCtx || null) : null });
 }
 
 // Fetch now/next EPG for the channels of one expanded group (Xtream
@@ -1785,15 +3495,39 @@ function playIptvItem(item, kind, playlistTitle) {
 async function fetchIptvEpgForGroup(groupChannels) {
   const browse = state.iptv.browse;
   if (!browse || browse.playlist.kind !== 'xtream' || !browse.playlist.load_epg) return;
-  for (const ch of groupChannels.slice(0, 8)) {
-    if (state.iptv.epg[ch.id]) continue;
+  const playlistId = browse.playlist.id;
+  // Parallel, not serial: 8 guide fetches used to queue behind each
+  // other; they are independent best-effort reads.
+  await Promise.all(groupChannels.slice(0, 8).map(async (ch) => {
+    if (state.iptv.epg[ch.id]) return;
     try {
-      const progs = await invoke('iptv_epg', { playlistId: browse.playlist.id, channelId: ch.id });
+      const progs = await invoke('iptv_epg', { playlistId, channelId: ch.id });
       state.iptv.epg[ch.id] = Array.isArray(progs) ? progs : [];
       const span = document.getElementById('epg-' + ch.id);
       if (span) span.textContent = iptvNowNext(state.iptv.epg[ch.id]);
     } catch { /* no guide for this channel — leave the line empty */ }
-  }
+  }));
+}
+
+// Render cap with show-more: no browse section ever builds more
+// than 400 cards/rows in one render (a big Xtream panel can carry
+// tens of thousands); each show-more click grows that section by
+// another 400. Limits key on kind/group/query, so changing the
+// filter starts back at 400.
+function appendShowMore(container, shown, total, onMore) {
+  if (shown >= total) return;
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 't-viewall';
+  b.style.gridColumn = '1 / -1';
+  b.textContent = `Show more (${shown} of ${total})`;
+  b.addEventListener('click', onMore);
+  container.appendChild(b);
+}
+function iptvLimit(key) { return state.iptv.limits[key] || 400; }
+function bumpIptvLimit(key) {
+  state.iptv.limits[key] = iptvLimit(key) + 400;
+  renderIptvBrowse();
 }
 
 function renderIptvBrowse() {
@@ -1805,30 +3539,73 @@ function renderIptvBrowse() {
   const q = state.iptv.query.trim().toLowerCase();
   const matchQ = (ch) => !q || (ch.name || '').toLowerCase().includes(q);
   els.iptvBrowseBody.innerHTML = '';
+  const body = document.createDocumentFragment();
+  const cardGrid = (items, kind) => {
+    const grid = document.createElement('div');
+    grid.className = 'grid';
+    const frag = document.createDocumentFragment();
+    // Live grids zap over exactly the visible items, in order;
+    // movies/series never zap.
+    items.forEach((ch, idx) => frag.appendChild(iptvChannelCard(
+      ch, kind, pl.title, pl.id,
+      kind === 'live' ? iptvZapContext(items, pl.title, pl.id, idx) : null)));
+    grid.appendChild(frag);
+    return grid;
+  };
+  const emptyNote = (text) => {
+    const p = document.createElement('p');
+    p.className = 'muted empty';
+    p.textContent = text;
+    body.appendChild(p);
+  };
   if (state.iptv.kind === 'live') {
     els.iptvBrowseStatus.textContent = `${browse.total} channels · ${pl.kind === 'xtream' ? 'Xtream Codes' : 'M3U'}${pl.expires_at ? ' · expires ' + fmtDateTime(pl.expires_at) : ''}`;
     if (q) {
       const hits = browse.channels.filter(matchQ);
-      if (!hits.length) {
-        const p = document.createElement('p');
-        p.className = 'muted empty';
-        p.textContent = `No channels match “${state.iptv.query.trim()}”.`;
-        els.iptvBrowseBody.appendChild(p);
+      // Favourites whose channel left the catalog still surface in
+      // search (snapshot), ahead of catalog hits.
+      const hitIds = new Set(hits.map((ch) => String(ch.id)));
+      const favHits = iptvFavList(pl.id)
+        .filter((f) => !hitIds.has(String(f.itemId))
+          && ((f.name || '') + ' ' + (f.group || '')).toLowerCase().includes(q))
+        .map(iptvFavItem);
+      const allHits = favHits.concat(hits);
+      if (!allHits.length) {
+        emptyNote(`No channels match “${state.iptv.query.trim()}”.`);
       } else {
-        const grid = document.createElement('div');
-        grid.className = 'grid';
-        const shown = hits.slice(0, 400);
-        shown.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
-        els.iptvBrowseBody.appendChild(grid);
+        const key = 'live|search|' + q;
+        const shown = allHits.slice(0, iptvLimit(key));
+        body.appendChild(cardGrid(shown, 'live'));
         fetchIptvEpgForGroup(shown);
-        if (hits.length > 400) {
-          const more = document.createElement('p');
-          more.className = 'muted';
-          more.textContent = `Showing 400 of ${hits.length} matches — keep typing to narrow the search.`;
-          els.iptvBrowseBody.appendChild(more);
-        }
+        appendShowMore(body, shown.length, allHits.length, () => bumpIptvLimit(key));
       }
     } else {
+      // Favourites pseudo-group, first, while any exist for this
+      // playlist. Catalog items win over the snapshot when present.
+      const favs = iptvFavList(pl.id);
+      if (favs.length) {
+        const favRow = document.createElement('button');
+        favRow.type = 'button';
+        favRow.className = 'iptv-cat' + (state.iptv.openGroup === '__fav__' ? ' open' : '');
+        favRow.innerHTML = `<span class="iptv-cat-name">Favourites</span><span class="iptv-cat-count">${favs.length}</span><span class="iptv-cat-chev">›</span>`;
+        favRow.addEventListener('click', () => {
+          state.iptv.openGroup = state.iptv.openGroup === '__fav__' ? null : '__fav__';
+          renderIptvBrowse();
+          scheduleNavReplace();
+        });
+        body.appendChild(favRow);
+        if (state.iptv.openGroup === '__fav__') {
+          const byId = new Map(browse.channels.map((ch) => [String(ch.id), ch]));
+          const favItems = favs.map((f) => byId.get(String(f.itemId)) || iptvFavItem(f));
+          const key = 'live|__fav__';
+          const chans = favItems.slice(0, iptvLimit(key));
+          const grid = cardGrid(chans, 'live');
+          grid.style.marginBottom = '12px';
+          body.appendChild(grid);
+          fetchIptvEpgForGroup(chans);
+          appendShowMore(body, chans.length, favItems.length, () => bumpIptvLimit(key));
+        }
+      }
       const allRow = document.createElement('button');
       allRow.type = 'button';
       allRow.className = 'iptv-cat' + (state.iptv.openGroup === '__all__' ? ' open' : '');
@@ -1836,16 +3613,18 @@ function renderIptvBrowse() {
       allRow.addEventListener('click', () => {
         state.iptv.openGroup = state.iptv.openGroup === '__all__' ? null : '__all__';
         renderIptvBrowse();
+        scheduleNavReplace();
       });
-      els.iptvBrowseBody.appendChild(allRow);
+      body.appendChild(allRow);
       if (state.iptv.openGroup === '__all__') {
-        const grid = document.createElement('div');
-        grid.className = 'grid';
+        const key = 'live|__all__';
+        const all = browse.channels.filter(matchQ);
+        const chans = all.slice(0, iptvLimit(key));
+        const grid = cardGrid(chans, 'live');
         grid.style.marginBottom = '12px';
-        const chans = browse.channels.filter(matchQ).slice(0, 400);
-        chans.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
-        els.iptvBrowseBody.appendChild(grid);
+        body.appendChild(grid);
         fetchIptvEpgForGroup(chans);
+        appendShowMore(body, chans.length, all.length, () => bumpIptvLimit(key));
       }
       browse.groups.forEach(([group, count]) => {
         const row = document.createElement('button');
@@ -1855,64 +3634,52 @@ function renderIptvBrowse() {
         row.addEventListener('click', () => {
           state.iptv.openGroup = state.iptv.openGroup === group ? null : group;
           renderIptvBrowse();
+          scheduleNavReplace();
         });
-        els.iptvBrowseBody.appendChild(row);
+        body.appendChild(row);
         if (state.iptv.openGroup === group) {
-          const grid = document.createElement('div');
-          grid.className = 'grid';
+          const key = 'live|group|' + group;
+          const all = browse.channels.filter((ch) => ch.group === group && matchQ(ch));
+          const chans = all.slice(0, iptvLimit(key));
+          const grid = cardGrid(chans, 'live');
           grid.style.marginBottom = '12px';
-          const chans = browse.channels.filter((ch) => ch.group === group && matchQ(ch));
-          chans.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
-          els.iptvBrowseBody.appendChild(grid);
+          body.appendChild(grid);
           fetchIptvEpgForGroup(chans);
+          appendShowMore(body, chans.length, all.length, () => bumpIptvLimit(key));
         }
       });
-      if (!browse.channels.length) {
-        const p = document.createElement('p');
-        p.className = 'muted empty';
-        p.textContent = 'No channels in this playlist.';
-        els.iptvBrowseBody.appendChild(p);
-      }
+      if (!browse.channels.length) emptyNote('No channels in this playlist.');
     }
   } else if (state.iptv.kind === 'movie') {
     els.iptvBrowseStatus.textContent = `${browse.movies.length} movies`;
     if (!browse.movies.length) {
-      const p = document.createElement('p');
-      p.className = 'muted empty';
-      p.textContent = pl.kind === 'xtream'
+      emptyNote(pl.kind === 'xtream'
         ? 'No movies — the panel returned none, or movies are disabled for this playlist.'
-        : 'M3U playlists have no movies section.';
-      els.iptvBrowseBody.appendChild(p);
+        : 'M3U playlists have no movies section.');
     } else {
       const hits = browse.movies.filter(matchQ);
       if (!hits.length) {
-        const p = document.createElement('p');
-        p.className = 'muted empty';
-        p.textContent = `No movies match “${state.iptv.query.trim()}”.`;
-        els.iptvBrowseBody.appendChild(p);
+        emptyNote(`No movies match “${state.iptv.query.trim()}”.`);
       } else {
-        const grid = document.createElement('div');
-        grid.className = 'grid';
-        hits.forEach((m) => grid.appendChild(iptvChannelCard(m, 'movie', pl.title)));
-        els.iptvBrowseBody.appendChild(grid);
+        const key = 'movie|' + q;
+        const shown = hits.slice(0, iptvLimit(key));
+        body.appendChild(cardGrid(shown, 'movie'));
+        appendShowMore(body, shown.length, hits.length, () => bumpIptvLimit(key));
       }
     }
   } else {
     els.iptvBrowseStatus.textContent = `${browse.series.length} series`;
     if (!browse.series.length) {
-      const p = document.createElement('p');
-      p.className = 'muted empty';
-      p.textContent = pl.kind === 'xtream'
+      emptyNote(pl.kind === 'xtream'
         ? 'No series — the panel returned none, or series are disabled for this playlist.'
-        : 'M3U playlists have no series section.';
-      els.iptvBrowseBody.appendChild(p);
+        : 'M3U playlists have no series section.');
     } else if (q && !browse.series.some(matchQ)) {
-      const p = document.createElement('p');
-      p.className = 'muted empty';
-      p.textContent = `No series match “${state.iptv.query.trim()}”.`;
-      els.iptvBrowseBody.appendChild(p);
+      emptyNote(`No series match “${state.iptv.query.trim()}”.`);
     } else {
-      browse.series.filter(matchQ).forEach((s) => {
+      const key = 'series|' + q;
+      const all = browse.series.filter(matchQ);
+      const shown = all.slice(0, iptvLimit(key));
+      shown.forEach((s) => {
         const row = document.createElement('button');
         row.type = 'button';
         row.className = 'iptv-cat' + (state.iptv.openSeries === s.id ? ' open' : '');
@@ -1921,10 +3688,12 @@ function renderIptvBrowse() {
           if (state.iptv.openSeries === s.id) {
             state.iptv.openSeries = null;
             renderIptvBrowse();
+            scheduleNavReplace();
             return;
           }
           state.iptv.openSeries = s.id;
           renderIptvBrowse();
+          scheduleNavReplace();
           try {
             const eps = await invoke('iptv_series_episodes', { playlistId: pl.id, seriesId: s.id });
             state.iptv.episodes[s.id] = Array.isArray(eps) ? eps : [];
@@ -1933,7 +3702,7 @@ function renderIptvBrowse() {
           }
           if (state.iptv.openSeries === s.id) renderIptvBrowse();
         });
-        els.iptvBrowseBody.appendChild(row);
+        body.appendChild(row);
         if (state.iptv.openSeries === s.id) {
           const eps = state.iptv.episodes[s.id];
           const wrap = document.createElement('div');
@@ -1943,25 +3712,690 @@ function renderIptvBrowse() {
           } else if (!eps.length) {
             wrap.innerHTML = '<p class="muted">No episodes returned for this series.</p>';
           } else {
-            eps.forEach((ep) => {
+            const epFrag = document.createDocumentFragment();
+            eps.slice(0, 400).forEach((ep) => {
+              const item = { id: ep.id, name: `${s.name} — ${ep.title}`, group: `Season ${ep.season}` };
               const b = document.createElement('button');
               b.type = 'button';
               b.className = 'iptv-ep-row';
-              b.innerHTML = `<span class="iptv-cat-name">S${ep.season} E${ep.episode} — ${esc(ep.title)}</span><span class="iptv-cat-chev"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-3px"><path d="m9 6 6 6-6 6"/></svg></span>`;
-              b.addEventListener('click', () => playIptvItem({ id: ep.id, name: `${s.name} — ${ep.title}`, group: `Season ${ep.season}` }, 'series', pl.title));
-              wrap.appendChild(b);
+              b.innerHTML = `<span class="iptv-cat-name">S${ep.season} E${ep.episode} — ${esc(ep.title)}</span><span class="ep-mv"></span><span class="iptv-cat-chev"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-3px"><path d="m9 6 6 6-6 6"/></svg></span>`;
+              const mvSlot = b.querySelector('.ep-mv');
+              if (mvSlot) {
+                mvSlot.appendChild(mvButton(item.name, () => ({
+                  title: item.name,
+                  sub: pl.title + ' · ' + item.group,
+                  resolve: () => invoke('iptv_resolve_channel', { playlistId: pl.id, itemId: ep.id, kind: 'series' }),
+                })));
+              }
+              b.addEventListener('click', () => playIptvItem(item, 'series', pl.title, pl.id));
+              epFrag.appendChild(b);
             });
+            wrap.appendChild(epFrag);
+            if (eps.length > 400) {
+              const more = document.createElement('p');
+              more.className = 'muted';
+              more.textContent = `Showing 400 of ${eps.length} episodes.`;
+              wrap.appendChild(more);
+            }
           }
-          els.iptvBrowseBody.appendChild(wrap);
+          body.appendChild(wrap);
         }
       });
+      appendShowMore(body, shown.length, all.length, () => bumpIptvLimit(key));
     }
   }
+  els.iptvBrowseBody.appendChild(body);
   // Restore already-fetched EPG lines after a re-render.
   Object.entries(state.iptv.epg).forEach(([id, progs]) => {
     const span = document.getElementById('epg-' + id);
     if (span) span.textContent = iptvNowNext(progs);
   });
+  scheduleLatencyMeasure();
+}
+
+// --- latency + health badges ------------------------------------------------
+// Every Krira channel card + IPTV live row carries a corner chip
+// that morphs by health: "123ms" when online (fast <150 ms, slow
+// >600 ms), "2/3 online" when a multi-stream channel is mixed,
+// "Offline" when every stream (Krira) or the host (IPTV) is known
+// offline — with the whole card muted grey — and "—" while
+// unknown. Online/unknown stay unobtrusive; only offline shouts,
+// and only in monochrome (no red/orange).
+//
+// Measurement discipline (unchanged from the latency badges, now
+// carrying health too): only rendered + viewport-visible chips,
+// one batch in flight per source, 5-minute JS cache (unknown
+// results cached too, so an inconclusive probe is not hammered;
+// a result the backend left partially unchecked retries after
+// 15 s instead), re-measure on page enter (stale only), on
+// scroll, when the tab becomes visible again, and every 5 minutes
+// while a badge page (or global search) is visible. Chips and
+// card muting update in place — never a re-render, never blocking
+// one. The backend mirrors the cache/TTL and does the actual
+// probing (per-stream manifest checks for Krira, host-level TCP
+// for IPTV — never a stream fetch, never an Xtream slot).
+const LAT_TTL_MS = 5 * 60 * 1000;
+const LAT_RETRY_MS = 15 * 1000;
+const latCache = new Map(); // kind:playlistId:id -> { ms, health, streams, at, complete }
+const latInFlight = { krira: false, iptv: false };
+let latPending = false;
+
+function normalizeHealth(h) {
+  return h === 'online' || h === 'offline' ? h : 'unknown';
+}
+
+// Aggregate per-stream health ({health, ms} entries) into the
+// channel verdict + counts. Offline only when every stream is
+// offline; online when at least one stream is online; unknown
+// otherwise (offline + unknown is not offline — the unknown
+// stream may still play). ms is the fastest online stream's.
+function aggregateHealth(streams) {
+  const list = Array.isArray(streams) ? streams : [];
+  let online = 0;
+  let offline = 0;
+  let unknown = 0;
+  let ms = null;
+  list.forEach((st) => {
+    const h = normalizeHealth(st && st.health);
+    if (h === 'online') {
+      online++;
+      if (st.ms != null && isFinite(st.ms) && (ms == null || st.ms < ms)) ms = st.ms;
+    } else if (h === 'offline') offline++;
+    else unknown++;
+  });
+  const health = list.length && offline === list.length ? 'offline'
+    : online > 0 ? 'online' : 'unknown';
+  return { health, online, offline, unknown, total: list.length, ms };
+}
+
+// The chip for one card/row. `entry` is the cached probe result
+// (or null); `feedStreams` is the channel's raw feed streams when
+// the caller has them, so a tokenless stream counts as
+// feed-known offline even before any probe lands. Returns the
+// chip text/class/title plus whether the card itself mutes.
+function healthChipState(entry, feedStreams) {
+  let streams = entry && Array.isArray(entry.streams) && entry.streams.length
+    ? entry.streams : null;
+  if (!streams && Array.isArray(feedStreams) && feedStreams.length) {
+    streams = feedStreams.map((s) => ({
+      health: streamAvailable(s) ? 'unknown' : 'offline', ms: null,
+    }));
+  }
+  if (streams) {
+    const agg = aggregateHealth(streams);
+    if (agg.health === 'offline') {
+      return {
+        text: 'Offline', cls: 'offline', cardOffline: true,
+        title: agg.total > 1 ? 'All ' + agg.total + ' streams offline' : 'Stream offline',
+      };
+    }
+    if (agg.online > 0 && agg.offline > 0) {
+      return {
+        text: agg.online + '/' + (agg.online + agg.offline) + ' online',
+        cls: 'mixed', cardOffline: false,
+        title: agg.online + ' of ' + agg.total + ' streams online, '
+          + agg.offline + ' offline'
+          + (agg.unknown ? ', ' + agg.unknown + ' unknown' : ''),
+      };
+    }
+    if (agg.online > 0) {
+      if (agg.ms != null) {
+        return {
+          text: Math.round(agg.ms) + 'ms',
+          cls: agg.ms < 150 ? 'fast' : agg.ms > 600 ? 'slow' : '',
+          cardOffline: false, title: 'Stream online — channel latency',
+        };
+      }
+      return { text: 'Online', cls: 'online', cardOffline: false, title: 'Stream online' };
+    }
+    if (agg.offline > 0) {
+      // Some streams known offline, the rest unproven: say so
+      // without muting the card (it may still play).
+      return {
+        text: agg.offline + ' offline', cls: 'mixed', cardOffline: false,
+        title: agg.offline + ' of ' + agg.total + ' streams offline, '
+          + agg.unknown + ' unknown',
+      };
+    }
+    return { text: '—', cls: '', cardOffline: false, title: 'Channel health unknown' };
+  }
+  // Host-level result (IPTV) or nothing yet.
+  const health = normalizeHealth(entry && entry.health);
+  if (health === 'offline') {
+    return { text: 'Offline', cls: 'offline', cardOffline: true, title: 'Host offline' };
+  }
+  if (health === 'online') {
+    if (entry.ms != null && isFinite(entry.ms)) {
+      return {
+        text: Math.round(entry.ms) + 'ms',
+        cls: entry.ms < 150 ? 'fast' : entry.ms > 600 ? 'slow' : '',
+        cardOffline: false, title: 'Host online — channel latency',
+      };
+    }
+    return { text: 'Online', cls: 'online', cardOffline: false, title: 'Host online' };
+  }
+  return { text: '—', cls: '', cardOffline: false, title: 'Channel health unknown' };
+}
+
+function latKey(kind, playlistId, id) {
+  return kind + ':' + (playlistId || '') + ':' + id;
+}
+function healthEntryFor(kind, playlistId, id) {
+  return latCache.get(latKey(kind, playlistId, id)) || null;
+}
+// Whether the card/row for this badge should render muted now
+// (cached verdict or feed-known tokenless), before any probe.
+function cardOfflineFor(kind, playlistId, id, feedStreams) {
+  return healthChipState(healthEntryFor(kind, playlistId, id), feedStreams).cardOffline;
+}
+// A cached entry is stale when forced, past the TTL, or — for a
+// partially unchecked result — past the short retry window, so
+// streams the backend cap skipped get probed on the next pass
+// instead of waiting out the TTL.
+function latEntryStale(entry, now, force) {
+  if (!entry || force) return true;
+  return now - entry.at >= (entry.complete ? LAT_TTL_MS : LAT_RETRY_MS);
+}
+function latBadgeHtml(kind, playlistId, id, opts) {
+  const o = opts || {};
+  const chip = healthChipState(healthEntryFor(kind, playlistId, id), o.feedStreams);
+  // The feed-known seed (tokenless = offline) rides on the element
+  // so in-place repaints keep it without a re-render.
+  const feed = Array.isArray(o.feedStreams) && o.feedStreams.length
+    ? o.feedStreams.map((s) => (streamAvailable(s) ? 'u' : 'f')).join('') : '';
+  const cls = 'lat-badge' + (o.inline ? ' inline' : '') + (chip.cls ? ' ' + chip.cls : '');
+  return `<span class="${cls}" data-lat-badge data-lat-kind="${esc(kind)}" data-lat-playlist="${esc(playlistId || '')}" data-lat-id="${esc(id)}" data-lat-feed="${feed}" title="${esc(chip.title)}">${esc(chip.text)}</span>`;
+}
+function paintLatBadge(el, entry) {
+  const feed = el.dataset.latFeed
+    ? [...el.dataset.latFeed].map((c) => ({ has_token: c !== 'f' })) : null;
+  const chip = healthChipState(entry, feed);
+  el.textContent = chip.text;
+  el.title = chip.title;
+  el.classList.toggle('fast', chip.cls === 'fast');
+  el.classList.toggle('slow', chip.cls === 'slow');
+  el.classList.toggle('offline', chip.cls === 'offline');
+  el.classList.toggle('mixed', chip.cls === 'mixed');
+  el.classList.toggle('online', chip.cls === 'online');
+  const card = el.closest ? el.closest('.card, .gs-row, .event-row') : null;
+  if (card && card.classList) card.classList.toggle('is-offline', chip.cardOffline);
+}
+function updateLatBadges(kind, playlistId, id) {
+  const entry = healthEntryFor(kind, playlistId, id);
+  document.querySelectorAll('[data-lat-badge]').forEach((el) => {
+    if (el.dataset.latKind === kind
+        && el.dataset.latId === String(id)
+        && (el.dataset.latPlaylist || '') === String(playlistId || '')) {
+      paintLatBadge(el, entry);
+    }
+  });
+}
+// Ingest one backend result into the cache + repaint its badges.
+function ingestLatResult(kind, playlistId, r) {
+  if (!r || r.id == null) return;
+  const streams = Array.isArray(r.streams) ? r.streams : [];
+  const entry = {
+    ms: r.ms != null && isFinite(r.ms) ? r.ms : null,
+    health: normalizeHealth(r.health),
+    streams,
+    at: Date.now(),
+    // IPTV host results are always complete; a Krira result is
+    // complete only when every stream was actually checked.
+    complete: kind === 'iptv'
+      || (streams.length > 0 && streams.every((st) => st.checked !== false)),
+  };
+  latCache.set(latKey(kind, playlistId, r.id), entry);
+  updateLatBadges(kind, playlistId, r.id);
+}
+// A race/player verdict for one Krira stream updates the card
+// cache immediately (the card the user returns to reflects what
+// playback just proved). ms null keeps the probed connect time —
+// race latency is resolve+manifest, a different measure.
+function noteStreamHealth(channelId, index, total, health, ms) {
+  const key = latKey('krira', '', channelId);
+  let entry = latCache.get(key);
+  if (!entry) {
+    entry = { ms: null, health: 'unknown', streams: [], at: Date.now(), complete: false };
+    latCache.set(key, entry);
+  }
+  const count = Math.max(total || 0, index + 1, entry.streams.length);
+  // Seed slots the probe cache has not covered yet from the feed:
+  // a tokenless stream is feed-known offline, so noting one
+  // stream's race verdict never loses another's offline state.
+  const feedCh = state.channels.find(
+    (ch) => String(ch.id != null ? ch.id : ch.name) === String(channelId));
+  const feedStreams = feedCh && Array.isArray(feedCh.streams) ? feedCh.streams : null;
+  while (entry.streams.length < count) {
+    const i = entry.streams.length;
+    const tokenless = feedStreams && feedStreams[i]
+      && !streamAvailable(feedStreams[i]);
+    entry.streams.push({
+      index: i, ms: null,
+      health: tokenless ? 'offline' : 'unknown',
+      checked: !!tokenless,
+    });
+  }
+  const prev = entry.streams[index] || {};
+  entry.streams[index] = {
+    index,
+    ms: ms != null ? ms : (prev.ms != null ? prev.ms : null),
+    health: normalizeHealth(health),
+    checked: true,
+  };
+  const agg = aggregateHealth(entry.streams);
+  entry.health = agg.health;
+  entry.ms = agg.ms;
+  entry.complete = entry.streams.every((st) => st.checked !== false);
+  updateLatBadges('krira', '', channelId);
+}
+function chunks(list, n) {
+  const out = [];
+  for (let i = 0; i < list.length; i += n) out.push(list.slice(i, i + n));
+  return out;
+}
+
+async function measureLatency(force) {
+  if (document.hidden || isFullOpen()) return;
+  const now = Date.now();
+  const kriraIds = new Set();
+  const iptvByPlaylist = new Map();
+  document.querySelectorAll('[data-lat-badge]').forEach((el) => {
+    if (el.closest && el.closest('.hidden')) return;
+    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (r && (r.bottom < -200 || r.top > (window.innerHeight || 800) + 200)) return;
+    const kind = el.dataset.latKind;
+    const pid = el.dataset.latPlaylist || '';
+    const id = el.dataset.latId;
+    const hit = healthEntryFor(kind, pid, id);
+    if (hit && !latEntryStale(hit, now, force)) {
+      paintLatBadge(el, hit);
+      return;
+    }
+    if (kind === 'krira') kriraIds.add(id);
+    else {
+      if (!iptvByPlaylist.has(pid)) iptvByPlaylist.set(pid, new Set());
+      iptvByPlaylist.get(pid).add(id);
+    }
+  });
+  const jobs = [];
+  if (kriraIds.size) {
+    if (latInFlight.krira) latPending = true;
+    else {
+      latInFlight.krira = true;
+      jobs.push((async () => {
+        try {
+          // 24 channels per call: every stream is probed now, and
+          // the backend caps stream probes per call — smaller
+          // chunks keep one call from queueing a whole grid.
+          for (const chunk of chunks([...kriraIds], 24)) {
+            const res = await invoke('channel_latency', { channelIds: chunk });
+            (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('krira', '', r));
+          }
+        } catch { /* chips keep their last verdict */ } finally {
+          latInFlight.krira = false;
+          if (latPending) { latPending = false; scheduleLatencyMeasure(); }
+        }
+      })());
+    }
+  }
+  if (iptvByPlaylist.size) {
+    if (latInFlight.iptv) latPending = true;
+    else {
+      latInFlight.iptv = true;
+      jobs.push((async () => {
+        try {
+          for (const [pid, ids] of iptvByPlaylist) {
+            for (const chunk of chunks([...ids], 80)) {
+              const res = await invoke('iptv_ping', { playlistId: pid, itemIds: chunk });
+              (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('iptv', pid, r));
+            }
+          }
+        } catch { /* chips keep their last verdict */ } finally {
+          latInFlight.iptv = false;
+          if (latPending) { latPending = false; scheduleLatencyMeasure(); }
+        }
+      })());
+    }
+  }
+  await Promise.all(jobs);
+}
+const scheduleLatencyMeasure = debounce(() => { measureLatency(false); }, 60);
+// Periodic refresh: every TTL while a badge surface is visible,
+// force re-probing the viewport (the backend cache expires on
+// the same TTL, so this is one probe per stream per 5 minutes).
+setInterval(() => {
+  if (document.hidden) return;
+  const searchOpen = els.globalSearchResults
+    && !els.globalSearchResults.classList.contains('hidden');
+  if (state.tab === 'channels' || state.tab === 'iptv' || searchOpen) {
+    measureLatency(true);
+  }
+}, LAT_TTL_MS);
+if (els.mainScroll) {
+  els.mainScroll.addEventListener('scroll', debounce(() => scheduleLatencyMeasure(), 300), { passive: true });
+}
+// Coming back to the window re-checks stale chips (fresh ones
+// stay cached — no probe storm on every alt-tab).
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) scheduleLatencyMeasure();
+});
+
+// --- universal search (titlebar) ----------------------------------------------
+// Grouped dropdown: Matches / Channels / IPTV / Highlights. Local
+// groups come from in-memory state (channels + highlights lazy-load
+// on first open); IPTV hits come from search_iptv across every
+// playlist and merge in when they land (sequence-guarded). Keyboard
+// up/down/enter/esc, Ctrl+K focuses. Page searches stay as they are.
+let gsSeq = 0;
+let gsItems = [];
+let gsActive = -1;
+let gsLazyDone = false;
+
+function gsClose() {
+  if (els.globalSearchResults) els.globalSearchResults.classList.add('hidden');
+  if (els.globalSearchInput) els.globalSearchInput.setAttribute('aria-expanded', 'false');
+  gsActive = -1;
+}
+function gsEnsureLoaded() {
+  if (gsLazyDone) return;
+  gsLazyDone = true;
+  if (!state.loaded.channels) loadChannels(false);
+  if (!state.loaded.highlights) loadHighlights(false);
+}
+function gsLocalGroups(q) {
+  const groups = [];
+  const matches = [];
+  ['live', 'upcoming', 'ended'].forEach((status) => {
+    (state.events[status] || []).forEach((ev) => {
+      const hay = [
+        ev.team1 && ev.team1.name, ev.team2 && ev.team2.name,
+        ev.tournament && ev.tournament.name, ev.sport && ev.sport.name,
+      ].filter(Boolean).join(' ').toLowerCase();
+      if (hay.includes(q)) {
+        const { title } = eventTitleSub(ev);
+        const evStreams = Array.isArray(ev.streams) ? ev.streams : [];
+        matches.push({
+          name: title,
+          sub: `${status === 'live' ? 'Live' : status === 'upcoming' ? 'Upcoming' : 'Ended'} · ${(ev.tournament && ev.tournament.name) || ''} · ${fmtTime(ev)}`,
+          offline: evStreams.length > 0 && !evStreams.some(streamAvailable),
+          action: () => playEventFastest(ev),
+        });
+      }
+    });
+  });
+  if (matches.length) groups.push({ title: 'Matches', items: matches.slice(0, 8) });
+  const channels = state.channels
+    .filter((ch) => ((ch.name || '') + ' ' + (ch.category || '')).toLowerCase().includes(q))
+    .slice(0, 8)
+    .map((ch) => ({
+      name: ch.name || 'Channel',
+      sub: ch.category || '',
+      healthKey: {
+        kind: 'krira', playlistId: '',
+        id: ch.id != null ? ch.id : ch.name,
+        feedStreams: Array.isArray(ch.streams) ? ch.streams : null,
+      },
+      action: () => openChannelStreams(ch),
+    }));
+  if (channels.length) groups.push({ title: 'Channels', items: channels });
+  const favItems = iptvFavList(null)
+    .filter((f) => ((f.name || '') + ' ' + (f.group || '')).toLowerCase().includes(q))
+    .slice(0, 8)
+    .map((f) => {
+      const siblings = iptvFavList(f.playlistId).map(iptvFavItem);
+      const at = siblings.findIndex((it) => String(it.id) === String(f.itemId));
+      return {
+        name: f.name || 'Channel',
+        sub: [f.playlistTitle || 'IPTV', f.group, 'Favourite'].filter(Boolean).join(' · '),
+        healthKey: { kind: 'iptv', playlistId: f.playlistId, id: f.itemId },
+        action: () => playIptvItem(iptvFavItem(f), 'live', f.playlistTitle || 'IPTV', f.playlistId,
+          iptvZapContext(siblings, f.playlistTitle || 'IPTV', f.playlistId, Math.max(0, at))),
+      };
+    });
+  if (favItems.length) groups.push({ title: 'Favourites', items: favItems });
+  const highlights = state.highlights
+    .filter((h) => {
+      const f = hlFields(h);
+      return [f.title, f.t1, f.t2, f.tourn].join(' ').toLowerCase().includes(q);
+    })
+    .slice(0, 8)
+    .map((h) => {
+      const f = hlFields(h);
+      return {
+        name: f.title,
+        sub: [f.tourn, f.date ? String(f.date).slice(0, 10) : ''].filter(Boolean).join(' · '),
+        action: () => playHighlight(h),
+      };
+    });
+  if (highlights.length) groups.push({ title: 'Highlights', items: highlights });
+  return groups;
+}
+function gsRender(groups, query, iptvPending) {
+  const box = els.globalSearchResults;
+  if (!box) return;
+  gsItems = [];
+  box.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  groups.forEach((g) => {
+    if (!g.items.length) return;
+    const group = document.createElement('div');
+    group.className = 'gs-group';
+    const title = document.createElement('div');
+    title.className = 'gs-group-title';
+    title.textContent = g.title;
+    group.appendChild(title);
+    g.items.forEach((item) => {
+      const idx = gsItems.length;
+      gsItems.push(item);
+      const row = document.createElement('button');
+      row.type = 'button';
+      const hk = item.healthKey || null;
+      const rowOffline = item.offline
+        || (hk && cardOfflineFor(hk.kind, hk.playlistId, hk.id, hk.feedStreams));
+      row.className = 'gs-row' + (idx === gsActive ? ' active' : '')
+        + (rowOffline ? ' is-offline' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(idx === gsActive));
+      row.innerHTML = `<span class="gs-row-main"><span class="gs-row-name" style="display:block">${esc(item.name)}</span>`
+        + (item.sub ? `<span class="gs-row-sub" style="display:block">${esc(item.sub)}</span>` : '')
+        + '</span>'
+        + (hk
+          ? latBadgeHtml(hk.kind, hk.playlistId, hk.id,
+            { inline: true, feedStreams: hk.feedStreams })
+          : item.offline
+            ? '<span class="lat-badge inline offline">Offline</span>' : '');
+      row.addEventListener('mouseenter', () => gsSetActive(idx));
+      row.addEventListener('click', () => gsActivate(idx));
+      group.appendChild(row);
+    });
+    frag.appendChild(group);
+  });
+  if (!gsItems.length) {
+    const empty = document.createElement('div');
+    empty.className = 'gs-empty';
+    empty.textContent = iptvPending
+      ? 'Searching…'
+      : `No results for “${query.trim()}”.`;
+    frag.appendChild(empty);
+  }
+  box.appendChild(frag);
+  box.classList.remove('hidden');
+  if (els.globalSearchInput) els.globalSearchInput.setAttribute('aria-expanded', 'true');
+  // Search rows carry health chips too: measure the visible ones
+  // under the same viewport/cache discipline as the cards.
+  scheduleLatencyMeasure();
+}
+function gsSetActive(idx) {
+  gsActive = idx;
+  if (!els.globalSearchResults) return;
+  els.globalSearchResults.querySelectorAll('.gs-row').forEach((row, i) => {
+    row.classList.toggle('active', i === idx);
+    row.setAttribute('aria-selected', String(i === idx));
+    if (i === idx && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+  });
+}
+function gsActivate(idx) {
+  const item = gsItems[idx];
+  if (!item) return;
+  gsClose();
+  if (els.globalSearchInput) els.globalSearchInput.blur();
+  item.action();
+}
+async function gsRun(rawQuery) {
+  const seq = ++gsSeq;
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) { gsClose(); return; }
+  gsEnsureLoaded();
+  gsActive = -1;
+  let groups = gsLocalGroups(q);
+  gsRender(groups, rawQuery, true);
+  try {
+    const hits = await invoke('search_iptv', { query: rawQuery.trim() });
+    if (seq !== gsSeq) return;
+    const iptvItems = (Array.isArray(hits) ? hits : [])
+      // Favourites already listed from the local store: no duplicates.
+      .filter((hit) => !isIptvFav(hit.playlistId, hit.itemId))
+      .slice(0, 8).map((hit) => ({
+      name: hit.name || 'Channel',
+      sub: [hit.playlistName, hit.group].filter(Boolean).join(' · '),
+      healthKey: (hit.kind || 'live') === 'live'
+        ? { kind: 'iptv', playlistId: hit.playlistId, id: hit.itemId } : null,
+      action: () => playIptvItem(
+        { id: hit.itemId, name: hit.name, group: hit.group },
+        hit.kind || 'live', hit.playlistName || 'IPTV', hit.playlistId),
+    }));
+    if (iptvItems.length) {
+      // IPTV sits between Channels and Highlights.
+      const at = groups.findIndex((g) => g.title === 'Highlights');
+      const group = { title: 'IPTV', items: iptvItems };
+      if (at < 0) groups.push(group);
+      else groups.splice(at, 0, group);
+    }
+    gsRender(groups, rawQuery, false);
+  } catch {
+    if (seq === gsSeq) gsRender(groups, rawQuery, false);
+  }
+}
+function wireGlobalSearch() {
+  const input = els.globalSearchInput;
+  if (!input) return;
+  const debounced = debounce((v) => gsRun(v), 150);
+  input.addEventListener('input', () => debounced(input.value));
+  input.addEventListener('focus', () => {
+    gsEnsureLoaded();
+    if (input.value.trim()) gsRun(input.value);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!gsItems.length) return;
+      const next = e.key === 'ArrowDown'
+        ? Math.min(gsActive + 1, gsItems.length - 1)
+        : Math.max(gsActive - 1, 0);
+      gsSetActive(next);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      gsActivate(gsActive >= 0 ? gsActive : 0);
+    } else if (e.key === 'Escape') {
+      e.stopPropagation();
+      if (els.globalSearchResults && !els.globalSearchResults.classList.contains('hidden')) {
+        gsClose();
+      } else if (input.value) {
+        debounced.cancel();
+        input.value = '';
+        gsClose();
+      }
+    }
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!els.globalSearchResults || els.globalSearchResults.classList.contains('hidden')) return;
+    if (e.target && e.target.closest && e.target.closest('.tb-search')) return;
+    gsClose();
+  });
+}
+
+// --- settings: buffer / proxy / highlight cache / updates ---------------------
+function applyBufferPref() {
+  const P = playerApi();
+  if (P && typeof P.setBufferPref === 'function') {
+    try { P.setBufferPref(state.bufferPref); } catch { /* player stub */ }
+  }
+}
+
+let proxyDirty = false;
+function setProxyStatus(msg) {
+  if (els.proxyStatus) els.proxyStatus.textContent = msg;
+}
+async function loadProxySettings() {
+  if (!els.proxyEnabled || proxyDirty) return;
+  try {
+    const s = await invoke('get_proxy_settings');
+    els.proxyEnabled.checked = !!s.enabled;
+    els.proxyKind.value = s.kind === 'socks5' ? 'socks5' : 'http';
+    els.proxyHost.value = s.host || '';
+    els.proxyPort.value = s.port || 8080;
+    els.proxyUsername.value = s.username || '';
+    els.proxyPassword.value = '';
+    els.proxyPassword.placeholder = s.hasPassword
+      ? 'Leave blank to keep current password' : 'Optional';
+    setProxyStatus('');
+  } catch (e) {
+    setProxyStatus('Could not load proxy settings: ' + (e && e.message ? e.message : e));
+  }
+}
+async function saveProxySettings() {
+  const port = parseInt(els.proxyPort.value, 10);
+  const host = els.proxyHost.value.trim();
+  if (els.proxyEnabled.checked && !host) {
+    setProxyStatus('Enter a proxy host, or turn the proxy off.');
+    return;
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    setProxyStatus('Port must be between 1 and 65535.');
+    return;
+  }
+  if (els.proxySave) els.proxySave.disabled = true;
+  setProxyStatus('Saving…');
+  try {
+    await invoke('set_proxy_settings', {
+      settings: {
+        enabled: els.proxyEnabled.checked,
+        kind: els.proxyKind.value,
+        host,
+        port,
+        username: els.proxyUsername.value.trim(),
+        // Blank keeps the stored password (it is never sent here).
+        password: els.proxyPassword.value ? els.proxyPassword.value : null,
+      },
+    });
+    proxyDirty = false;
+    els.proxyPassword.value = '';
+    setProxyStatus('Proxy settings saved.');
+  } catch (e) {
+    setProxyStatus('Could not save proxy settings: ' + (e && e.message ? e.message : e));
+  } finally {
+    if (els.proxySave) els.proxySave.disabled = false;
+  }
+}
+
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return v + ' B';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
+  return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+async function loadHighlightCacheInfo() {
+  if (!els.highlightCacheInfo) return;
+  try {
+    const info = await invoke('highlight_cache_info');
+    const count = info.count || 0;
+    els.highlightCacheInfo.textContent = count
+      ? `${count} highlight${count === 1 ? '' : 's'} · ${fmtBytes(info.bytes)} of ${fmtBytes(info.capBytes)}`
+      : 'No highlights downloaded.';
+  } catch (e) {
+    els.highlightCacheInfo.textContent = 'Cache info unavailable: ' + (e && e.message ? e.message : e);
+  }
 }
 
 // --- refresh / settings --------------------------------------------------------
@@ -1971,7 +4405,7 @@ async function refreshAll() {
   els.refresh.classList.add('spinning');
   try {
     await invoke('refresh_feeds').catch(() => {});
-    state.loaded = { home: false, channels: false, highlights: false, scores: false };
+    state.loaded = { home: false, channels: false, highlights: false, scores: false, iptv: state.loaded.iptv };
     state.scoresCache = {};
     await loadEvents(true);
     if (state.tab === 'channels') await loadChannels(true);
@@ -1985,7 +4419,9 @@ async function refreshAll() {
 }
 
 function applySettingsToPlayer() {
-  if (window.VertexPlayer) window.VertexPlayer.setQualityPref(state.qualityPref, state.forceLow);
+  const P = playerApi();
+  if (P && P.setQualityPref) P.setQualityPref(state.qualityPref, state.forceLow);
+  applyBufferPref();
 }
 
 // --- wiring -------------------------------------------------------------------
@@ -1996,29 +4432,104 @@ els.scoreSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('cli
   state.scoreSport = b.dataset.sport;
   els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
   loadScores(false);
+  scheduleNavReplace();
 }));
+// Home / Highlights page searches (created here — index.html ships
+// only Channels / IPTV): same shell, right of the chips/toolbar row.
+if (els.homeFilterRow && !$('homeSearch')) {
+  els.homeFilterRow.appendChild(makePageSearch('homeSearch', 'Search matches…', 'Search matches'));
+}
+els.homeSearch = $('homeSearch');
+els.homeSearchClear = $('homeSearchClear');
+if (els.viewHighlights && !$('hlSearch')) {
+  const row = document.createElement('div');
+  row.className = 'filter-row';
+  row.appendChild(makePageSearch('hlSearch', 'Search highlights…', 'Search highlights'));
+  els.viewHighlights.insertBefore(row, els.viewHighlights.firstChild);
+}
+els.hlSearch = $('hlSearch');
+els.hlSearchClear = $('hlSearchClear');
+wirePageSearch(els.homeSearch, els.homeSearchClear, (value) => {
+  state.homeQuery = value;
+  renderEvents();
+  scheduleNavReplace();
+});
+wirePageSearch(els.hlSearch, els.hlSearchClear, (value) => {
+  state.hlQuery = value;
+  state.hlShown = 400;
+  renderHighlights();
+  scheduleNavReplace();
+});
 wirePageSearch(els.channelSearch, els.channelSearchClear, (value) => {
   state.channelQuery = value;
   renderChannels();
+  scheduleNavReplace();
 });
 wirePageSearch(els.iptvSearch, els.iptvSearchClear, (value) => {
   state.iptv.query = value;
   if (state.iptv.browse) renderIptvBrowse();
+  scheduleNavReplace();
 });
+wireGlobalSearch();
 els.favFilter.addEventListener('click', () => {
   // Favourites lives in the sidebar on every tab. From another tab it
   // jumps home and turns the filter on; on Home it toggles.
   const toHome = state.tab !== 'home';
   if (toHome) goTab('home');
   state.favOnly = toHome ? true : !state.favOnly;
-  els.favFilter.classList.toggle('active', state.favOnly);
-  els.favFilter.setAttribute('aria-pressed', String(state.favOnly));
+  syncFavBtn();
   if (state.tab === 'home') renderEvents();
   else if (state.tab === 'channels') renderChannels();
+  scheduleNavReplace();
 });
 els.refresh.addEventListener('click', refreshAll);
 if (els.btnBack) els.btnBack.addEventListener('click', goBack);
 if (els.btnForward) els.btnForward.addEventListener('click', goForward);
+// Mini restore moves the nav pointer onto the player entry (the
+// player's own handler exits mini; registration order makes this
+// run after it — either order lands in the same place).
+const miniRestoreBtn = $('p-mini-restore');
+if (miniRestoreBtn) miniRestoreBtn.addEventListener('click', () => restorePlayerEntry());
+const miniBtn = $('p-mini');
+if (miniBtn) {
+  miniBtn.addEventListener('click', () => {
+    if (!isMiniOpen() && navStack[navIdx] && navStack[navIdx].kind !== 'player') {
+      restorePlayerEntry();
+    }
+  });
+}
+// Global back/forward: Alt+arrows, BrowserBack/Forward keys, mouse
+// side buttons 3/4. Transient layers first (navBackAction). The
+// player's own BrowserBack handler preventDefaults, so a full-player
+// BrowserBack closes once, never twice. Ctrl+K focuses search.
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+    if (isFullOpen()) return; // titlebar search is hidden in the full player
+    e.preventDefault();
+    if (els.globalSearchInput) {
+      els.globalSearchInput.focus();
+      if (els.globalSearchInput.select) els.globalSearchInput.select();
+    }
+    return;
+  }
+  if (e.defaultPrevented) return;
+  const back = (e.altKey && e.key === 'ArrowLeft') || e.key === 'BrowserBack';
+  const fwd = (e.altKey && e.key === 'ArrowRight') || e.key === 'BrowserForward';
+  if (!back && !fwd) return;
+  e.preventDefault();
+  if (back) navBackAction();
+  else navForwardAction();
+});
+window.addEventListener('mousedown', (e) => {
+  if (e.button === 3 || e.button === 4) {
+    e.preventDefault();
+    if (e.button === 3) navBackAction();
+    else navForwardAction();
+  }
+});
+window.addEventListener('auxclick', (e) => {
+  if (e.button === 3 || e.button === 4) e.preventDefault();
+});
 els.qualityPref.value = state.qualityPref;
 els.forceLow.checked = state.forceLow;
 els.qualityPref.addEventListener('change', () => {
@@ -2033,6 +4544,64 @@ els.forceLow.addEventListener('change', () => {
   applySettingsToPlayer();
   toast(state.forceLow ? 'Force low quality on' : 'Force low quality off');
 });
+if (els.bufferPref) {
+  els.bufferPref.value = ['low', 'balanced', 'high'].includes(state.bufferPref)
+    ? state.bufferPref : 'balanced';
+  state.bufferPref = els.bufferPref.value;
+  els.bufferPref.addEventListener('change', () => {
+    state.bufferPref = els.bufferPref.value;
+    try { localStorage.setItem('vertex.bufferPref', state.bufferPref); } catch { /* private mode */ }
+    applyBufferPref();
+    toast('Buffer size: ' + state.bufferPref);
+  });
+}
+[els.proxyEnabled, els.proxyKind, els.proxyHost, els.proxyPort, els.proxyUsername, els.proxyPassword]
+  .forEach((el) => {
+    if (el) el.addEventListener('input', () => { proxyDirty = true; });
+    if (el) el.addEventListener('change', () => { proxyDirty = true; });
+  });
+if (els.proxySave) els.proxySave.addEventListener('click', saveProxySettings);
+if (els.highlightCacheClear) {
+  els.highlightCacheClear.addEventListener('click', async () => {
+    els.highlightCacheClear.disabled = true;
+    try {
+      await invoke('clear_highlight_cache');
+      hlCacheState.clear();
+      hlProgress.clear();
+      if (state.loaded.highlights) renderHighlights();
+      await loadHighlightCacheInfo();
+      toast('Highlight cache cleared.');
+    } catch (e) {
+      toast('Could not clear highlight cache: ' + (e && e.message ? e.message : e));
+    } finally {
+      els.highlightCacheClear.disabled = false;
+    }
+  });
+}
+if (els.updateCheckBtn) {
+  els.updateCheckBtn.addEventListener('click', async () => {
+    // Updater.init() wires this button itself when the real updater
+    // is present; this handler is the fallback for the stub, so a
+    // click never checks twice.
+    if (els.updateCheckBtn.dataset.updaterWired) return;
+    if (els.updateStatus) els.updateStatus.textContent = 'Checking for updates…';
+    try {
+      const info = window.Updater && typeof window.Updater.check === 'function'
+        ? await window.Updater.check(true) : null;
+      // The updater owns #updateStatus when it writes there; only
+      // fill the line when it left our placeholder untouched (stub).
+      if (els.updateStatus && els.updateStatus.textContent === 'Checking for updates…') {
+        els.updateStatus.textContent = info && info.available
+          ? 'Update available' + (info.latest ? ': ' + info.latest : '') + '.'
+          : 'You are up to date.';
+      }
+    } catch (e) {
+      if (els.updateStatus) {
+        els.updateStatus.textContent = 'Update check failed: ' + (e && e.message ? e.message : e);
+      }
+    }
+  });
+}
 
 // --- IPTV wiring (v0.3.3) -----------------------------------------------------
 // The two "add" buttons open the matching form; the empty-state
@@ -2091,6 +4660,11 @@ function iptvShowForm(which) {
   els.m3uError.classList.add('hidden');
   els.xtError.classList.add('hidden');
   showIptvSub(which);
+  // The form is a nav place: Back returns to the list, Forward
+  // re-opens the form (its DOM persists).
+  const entry = viewEntry('iptv', which);
+  entry.ui.editing = null;
+  pushNav(entry);
 }
 
 // Edit: the same form as New, prefilled from the playlist's public
@@ -2124,6 +4698,7 @@ function openIptvEdit(pl) {
     $('btnXtreamSave').textContent = 'Save changes';
     $('btnXtreamCancel').textContent = 'Cancel';
     showIptvSub('xtream');
+    pushNav(viewEntry('iptv', 'xtream'));
   } else {
     els.m3uName.value = pl.title || '';
     els.m3uUrl.value = pl.url || '';
@@ -2135,6 +4710,7 @@ function openIptvEdit(pl) {
     $('btnM3uSave').textContent = 'Save changes';
     $('btnM3uCancel').textContent = 'Cancel';
     showIptvSub('m3u');
+    pushNav(viewEntry('iptv', 'm3u'));
   }
 }
 
@@ -2143,9 +4719,9 @@ $('btnIptvEmptyM3u').addEventListener('click', () => iptvShowForm('m3u'));
 $('btnIptvAddXtream').addEventListener('click', () => iptvShowForm('xtream'));
 $('btnIptvEmptyXtream').addEventListener('click', () => iptvShowForm('xtream'));
 // Cancel/Back: no invoke, nothing stored — the playlist is untouched.
-$('btnM3uCancel').addEventListener('click', () => { iptvResetForms(); showIptvSub('list'); loadIptvPlaylists(); });
-$('btnXtreamCancel').addEventListener('click', () => { iptvResetForms(); showIptvSub('list'); loadIptvPlaylists(); });
-$('btnIptvBack').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
+$('btnM3uCancel').addEventListener('click', () => { iptvResetForms(); iptvGoList(); loadIptvPlaylists(); });
+$('btnXtreamCancel').addEventListener('click', () => { iptvResetForms(); iptvGoList(); loadIptvPlaylists(); });
+$('btnIptvBack').addEventListener('click', () => { iptvGoList(); loadIptvPlaylists(); });
 $('btnIptvRestore').addEventListener('click', async () => {
   const btn = $('btnIptvRestore');
   btn.disabled = true;
@@ -2175,6 +4751,7 @@ els.iptvSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('clic
   state.iptv.openGroup = null;
   state.iptv.openSeries = null;
   renderIptvBrowse();
+  scheduleNavReplace();
 }));
 
 $('btnM3uSave').addEventListener('click', async () => {
@@ -2199,8 +4776,7 @@ $('btnM3uSave').addEventListener('click', async () => {
     }
     toast(editingId ? `Playlist updated — ${saved.count} channels.` : `Playlist added — ${saved.count} channels.`);
     iptvResetForms();
-    showIptvSub('list');
-    await loadIptvPlaylists();
+    iptvFinishForm();
   } catch (e) {
     // Validation failed in Rust: the stored playlist is untouched and
     // the form (with its prefill) stays open for correction.
@@ -2243,8 +4819,7 @@ $('btnXtreamSave').addEventListener('click', async () => {
     const exp = saved.expires_at ? ' · expires ' + fmtDateTime(saved.expires_at) : ' · no expiry reported';
     toast(editingId ? `Playlist updated — ${saved.count} channels${exp}.` : `Playlist added — ${saved.count} channels${exp}.`);
     iptvResetForms();
-    showIptvSub('list');
-    await loadIptvPlaylists();
+    iptvFinishForm();
   } catch (e) {
     // Validation failed in Rust: the stored playlist is untouched and
     // the form (with its prefill) stays open for correction.
@@ -2258,12 +4833,21 @@ $('btnXtreamSave').addEventListener('click', async () => {
 
 // --- start --------------------------------------------------------------------
 
-(async () => {
-  try {
-    state.version = await invoke('app_version');
-  } catch { /* keep the default */ }
-  els.aboutVersion.textContent = state.version;
-  if (els.sideVersion) els.sideVersion.textContent = state.version;
+(() => {
   syncNavButtons();
-  await loadEvents(false);
+  // app_version must not gate the first events load: fire both,
+  // paint the version labels whenever the answer lands.
+  invoke('app_version').then((v) => {
+    if (v) state.version = v;
+    els.aboutVersion.textContent = state.version;
+    if (els.sideVersion) els.sideVersion.textContent = state.version;
+  }).catch(() => { /* keep the default */ });
+  loadEvents(false);
+  applyBufferPref();
+  loadProxySettings();
+  loadHighlightCacheInfo();
+  // Quiet startup update check (manual check is the Settings button).
+  try {
+    if (window.Updater && typeof window.Updater.init === 'function') window.Updater.init();
+  } catch { /* updater stub */ }
 })();

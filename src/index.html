@@ -8,9 +8,39 @@
      never flashes the wrong appearance. Default dark. -->
 <script>try { var t = localStorage.getItem('vertex.theme'); if (t === null) { t = localStorage.getItem('krira.theme'); if (t !== null) localStorage.setItem('vertex.theme', t); } document.documentElement.dataset.theme = t || 'dark'; } catch (e) { document.documentElement.dataset.theme = 'dark'; }</script>
 <link rel="stylesheet" href="styles.css">
-<script src="vendor/hls.min.js"></script>
-<script src="vendor/dash.all.min.js"></script>
-<script src="vendor/mpegts.min.js"></script>
+<!-- Vendor lazy loader: window.__loadVendor(kind) with kind
+     'hls' | 'dash' | 'mpegts' returns a Promise for the engine
+     global (Hls / dashjs / mpegts), loading the vendor script on
+     demand only when the global is missing, and idle-preloads all
+     three after first paint. No vendor <script> tags in the head:
+     player.js and multiview.js load engines through this loader. -->
+<script>
+window.__loadVendor = (function () {
+  var SRC = { hls: 'vendor/hls.min.js', dash: 'vendor/dash.all.min.js', mpegts: 'vendor/mpegts.min.js' };
+  var GLOBAL = { hls: 'Hls', dash: 'dashjs', mpegts: 'mpegts' };
+  var pending = {};
+  function load(kind) {
+    if (!SRC[kind]) return Promise.reject(new Error('unknown vendor: ' + kind));
+    if (window[GLOBAL[kind]]) return Promise.resolve(window[GLOBAL[kind]]);
+    if (pending[kind]) return pending[kind];
+    pending[kind] = new Promise(function (resolve, reject) {
+      var el = document.createElement('script');
+      el.src = SRC[kind];
+      el.async = true;
+      el.onload = function () { resolve(window[GLOBAL[kind]]); };
+      el.onerror = function () { delete pending[kind]; reject(new Error('could not load ' + SRC[kind])); };
+      document.head.appendChild(el);
+    });
+    return pending[kind];
+  }
+  function preload() {
+    ['hls', 'dash', 'mpegts'].forEach(function (kind) { load(kind).catch(function () {}); });
+  }
+  if ('requestIdleCallback' in window) requestIdleCallback(preload, { timeout: 4000 });
+  else setTimeout(preload, 1500);
+  return load;
+})();
+</script>
 </head>
 <body>
 <!-- Sidebar collapse boot: apply the saved rail state before first
@@ -34,6 +64,16 @@
       <button id="btnRefresh" class="tb-btn" type="button" title="Refresh feeds" aria-label="Refresh feeds">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.4 8.1 16.4 1.3 21.2 1.3 19.63 4.64A10.6 10.6 0 0 1 17.3 21.18"/><path d="M7.6 15.9 7.6 22.7 2.8 22.7 4.37 19.36A10.6 10.6 0 0 1 6.7 2.82"/></svg>
       </button>
+      <!-- Universal search (user placement: in the title bar, next to
+           back / forward). Compact pill that widens on focus; the
+           grouped results dropdown hangs below it. Wiring (matches,
+           channels, highlights, IPTV via search_iptv) is a later
+           phase — Phase 0 ships the shell + styles only. -->
+      <div class="tb-search" role="search">
+        <span class="tb-search-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg></span>
+        <input id="globalSearchInput" type="text" placeholder="Search matches, channels…" autocomplete="off" aria-label="Search matches, channels, highlights and playlists" aria-expanded="false">
+        <div id="globalSearchResults" class="tb-search-results hidden" role="listbox" aria-label="Search results"></div>
+      </div>
     </div>
     <div class="tb-spacer"></div>
     <div class="tb-right">
@@ -102,7 +142,7 @@
         <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg></span>
         <span class="nav-lbl">Settings</span>
       </button>
-      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.2</span></span>
+      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.3</span></span>
     </div>
   </aside>
   <div class="app-main">
@@ -385,20 +425,84 @@
               <option value="480">480p</option>
             </select>
           </label>
+          <label class="set-row" for="bufferPref">
+            <span class="set-label">Buffer size</span>
+            <span class="set-desc">How much stream to keep ahead. High is steadier on slow connections but starts slower; Low starts fastest.</span>
+            <select id="bufferPref" class="set-select">
+              <option value="low">Low</option>
+              <option value="balanced" selected>Balanced</option>
+              <option value="high">High</option>
+            </select>
+          </label>
           <label class="set-row" for="forceLow">
             <span class="set-label">Force low quality</span>
             <span class="set-desc">Always play the lowest available level — saves data on slow connections.</span>
             <input id="forceLow" type="checkbox" class="set-check">
           </label>
         </div>
+        <!-- Network (approved mockup screenshots/proxy-setting-mockup.png):
+             switch, type, host, port, username, password. Wiring to
+             get_proxy_settings / set_proxy_settings is a later phase. -->
+        <div class="settings-card">
+          <h2>Network</h2>
+          <label class="set-row" for="proxyEnabled">
+            <span class="set-label">Use proxy</span>
+            <span class="set-desc">Route streams through a proxy server.</span>
+            <input id="proxyEnabled" type="checkbox" class="set-switch">
+          </label>
+          <label class="set-row" for="proxyKind">
+            <span class="set-label">Proxy type</span>
+            <span class="set-desc">HTTP / SOCKS5.</span>
+            <select id="proxyKind" class="set-select">
+              <option value="http">HTTP</option>
+              <option value="socks5">SOCKS5</option>
+            </select>
+          </label>
+          <label class="set-row" for="proxyHost">
+            <span class="set-label">Host</span>
+            <span class="set-desc">proxy.example.com</span>
+            <input id="proxyHost" class="iptv-input" type="text" placeholder="proxy.example.com" autocomplete="off">
+          </label>
+          <label class="set-row" for="proxyPort">
+            <span class="set-label">Port</span>
+            <span class="set-desc">8080</span>
+            <input id="proxyPort" class="iptv-input" type="number" min="1" max="65535" placeholder="8080" autocomplete="off">
+          </label>
+          <label class="set-row" for="proxyUsername">
+            <span class="set-label">Username</span>
+            <span class="set-desc">Optional.</span>
+            <input id="proxyUsername" class="iptv-input" type="text" placeholder="Optional" autocomplete="off">
+          </label>
+          <label class="set-row" for="proxyPassword">
+            <span class="set-label">Password</span>
+            <span class="set-desc">Stored on this computer only, never shown.</span>
+            <input id="proxyPassword" class="iptv-input" type="password" placeholder="Leave blank to keep current password" autocomplete="off">
+          </label>
+          <div class="set-actions">
+            <button id="proxySave" class="btn primary" type="button">Save proxy settings</button>
+            <span id="proxyStatus" class="set-status" role="status"></span>
+          </div>
+        </div>
+        <div class="settings-card">
+          <h2>Storage</h2>
+          <div class="set-row">
+            <span class="set-label">Downloaded highlights</span>
+            <span class="set-desc" id="highlightCacheInfo">No highlights downloaded.</span>
+            <button id="highlightCacheClear" class="btn" type="button">Clear cache</button>
+          </div>
+        </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.2</span></p>
+          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.3</span></p>
           <p class="muted">Live events, channels, highlights and scores, plus your own IPTV playlists, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
           <p class="muted">Streams are third-party. VertexTV does not host any stream — links come from third-party sources freely available on the internet. Some streams go offline; if one fails, try another.</p>
           <p class="muted">No account, no sign-in. Favourites are stored only on this computer.</p>
+          <div class="set-actions">
+            <button id="updateCheckBtn" class="btn" type="button">Check for updates</button>
+            <span id="updateStatus" class="set-status" role="status"></span>
+          </div>
         </div>
       </div>
     </section>
@@ -410,6 +514,21 @@
      bottom bars over the video, app title bar above — see player.js).
      No native title tooltips anywhere in the player (they render as
      solid black boxes in WebKitGTK); buttons keep aria-labels only. -->
+<!-- MULTI-VIEW (Phase-0 shell): grid of up to 4 tiles + toolbar.
+     Hidden until window.MultiView.open() (multiview.js) shows it;
+     the player root below stays the single-stream player. -->
+<div id="multiview" hidden>
+  <div class="mv-toolbar">
+    <span class="mv-title">Multi-view</span>
+    <span class="spacer"></span>
+    <button id="multiviewLayoutBtn" class="btn mv-tool-btn" type="button" aria-label="Toggle multi-view layout">1+1</button>
+    <button id="multiviewClose" class="btn mv-tool-btn" type="button" aria-label="Close multi-view">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div id="multiviewGrid" class="mv-grid mv-layout-2x2"></div>
+</div>
+
 <div id="player-root" hidden>
   <div class="player-shell">
     <video id="video" playsinline></video>
@@ -510,6 +629,8 @@
 
 <div id="toast" class="hidden"></div>
 <script src="player.js"></script>
+<script src="multiview.js"></script>
+<script src="updater.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 [package]
 name = "vertextv"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "VertexTV for Windows/Linux — live events, channels, highlights and scores, plus your own IPTV playlists (M3U + Xtream Codes), with HLS playback through a loopback proxy. Tauri v2."
 license = "MIT"
@@ -15,10 +15,12 @@ tauri-build = { version = "2", features = [] }
 # this is a no-op there). rustls-tls-native-roots: trust the OS cert
 # store (and SSL_CERT_FILE), so a MITM egress CA is trusted here while
 # normal public CAs are trusted on the user's PC.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "system-proxy", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "system-proxy", "http2", "socks", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["full"] }
 url = "2"
 # Crypto for the feed/token envelope (AES-256-CBC + SHA-256, AES-GCM for
@@ -36,3 +38,4 @@ uuid = { version = "1", features = ["v4"] }
 [profile.release]
 lto = true
 codegen-units = 1
+strip = true

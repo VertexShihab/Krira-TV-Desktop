@@ -73,20 +73,64 @@ const CHANNELS_MIRROR_CACHE_FILE: &str = "channels_mirror_cache.json";
 const HIGHLIGHTS_CACHE_FILE: &str = "highlights_cache.json";
 const SCORES_CACHE_FILE: &str = "scores_cache.json";
 
-/// One HTTP client shared by feeds + resolve (30 s timeout, system proxy).
+/// One HTTP client shared by feeds + resolve (30 s timeout). Held in
+/// an `RwLock` so the proxy settings (`net.rs`) can rebuild and swap
+/// it at runtime: [`ApiClient::client`] clones the current client
+/// (cheap — reqwest clients are `Arc`-backed), and a request already
+/// in flight keeps the clone it started with.
 pub struct ApiClient {
-    pub client: reqwest::Client,
+    client: std::sync::RwLock<reqwest::Client>,
 }
 
 impl ApiClient {
+    /// Build with the persisted proxy settings applied. The
+    /// constructor takes no `cache_dir` (its `main.rs` call site is
+    /// fixed), so `proxy.json` is read from the default app-data dir
+    /// — the same directory `main.rs` uses as `cache_dir` (see
+    /// `net::default_app_data_dir`). No saved settings = the
+    /// system-proxy environment is honoured, as before; a saved
+    /// disabled setting = explicit `.no_proxy()`; a saved enabled
+    /// setting routes through that proxy. A stored configuration
+    /// that cannot build falls back to the system-proxy behaviour
+    /// rather than panicking on a hand-edited file.
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .user_agent(CHROME_UA)
-            .build()
-            .expect("reqwest client builds");
-        Self { client }
+        let settings = crate::net::startup_proxy_settings();
+        let client = build_api_client(settings.as_ref()).unwrap_or_else(|_| {
+            eprintln!("[vertex] stored proxy settings are invalid, using system proxy");
+            build_api_client(None).expect("reqwest client builds")
+        });
+        Self {
+            client: std::sync::RwLock::new(client),
+        }
     }
+
+    /// The current client (a clone; see the struct docs).
+    pub fn client(&self) -> reqwest::Client {
+        self.client.read().unwrap().clone()
+    }
+
+    /// Swap in a rebuilt client (proxy settings changed). Requests
+    /// already holding a clone finish on the old route.
+    pub fn swap_client(&self, client: reqwest::Client) {
+        *self.client.write().unwrap() = client;
+    }
+}
+
+/// Build the feed/resolve client with the given proxy settings
+/// applied (`None` = no saved settings, system proxy honoured; see
+/// `net::apply_proxy_settings`). Split out of `ApiClient::new` so
+/// `set_proxy_settings` can build the replacement before swapping.
+pub(crate) fn build_api_client(
+    settings: Option<&crate::net::StoredProxySettings>,
+) -> Result<reqwest::Client, String> {
+    crate::net::apply_proxy_settings(
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent(CHROME_UA),
+        settings,
+    )?
+    .build()
+    .map_err(|_| "could not build the HTTP client".to_string())
 }
 
 pub fn now_secs() -> u64 {
@@ -258,12 +302,19 @@ impl RuntimeConfig {
     }
 
     /// Edge host for the iptv `/v1/iptv/resolve` attempt: the config's
-    /// `primary_origin` when set, else the API base.
+    /// `primary_origin` when set, else the API base. The config
+    /// sometimes carries `primary_origin` as a bare host with no
+    /// scheme — prepend `https://` then, or every edge attempt
+    /// builds a schemeless URL reqwest rejects.
     pub fn edge_host(&self) -> String {
-        if !self.primary_origin.is_empty() {
-            self.primary_origin.trim_end_matches('/').to_string()
+        let origin = self.primary_origin.trim().trim_end_matches('/');
+        if origin.is_empty() {
+            return self.api_base_url.trim_end_matches('/').to_string();
+        }
+        if origin.contains("://") {
+            origin.to_string()
         } else {
-            self.api_base_url.trim_end_matches('/').to_string()
+            format!("https://{}", origin.trim_start_matches('/'))
         }
     }
 
@@ -308,6 +359,96 @@ fn write_cache(cache_dir: &Path, file: &str, data: &serde_json::Value) {
 
 fn cache_is_fresh(fetched_at: u64) -> bool {
     now_secs().saturating_sub(fetched_at) < CACHE_TTL_SECS
+}
+
+// ---------------------------------------------------------------------------
+// In-memory feed cache
+// ---------------------------------------------------------------------------
+//
+// The disk cache alone meant every resolve re-read, re-parsed and
+// re-merged the feed JSON (the merged live/channels feeds are the
+// big ones). These statics keep the parsed feeds — and the merged
+// results — in memory for the same 1-hour TTL the disk cache uses,
+// keyed by cache dir so tests with temp dirs never see the app's
+// entries. `force` loads bypass the read and replace the entry, so
+// `refresh_feeds` / `get_live_events(force)` are the invalidation
+// path. Entries carry the underlying fetch time, so a merged result
+// built from a 59-minute-old disk cache expires 1 minute later, not
+// a fresh hour after the merge. Memory only, like everything else
+// feed-shaped: the merged feeds contain stream tokens and are never
+// written anywhere new (the disk cache already holds the same
+// decrypted JSON).
+
+/// Parsed feed JSON by (cache_dir, cache file) with its fetch time.
+type FeedMemCache = std::sync::Mutex<
+    std::collections::HashMap<(std::path::PathBuf, String), (serde_json::Value, u64)>,
+>;
+
+fn feed_mem_cache() -> &'static FeedMemCache {
+    static CACHE: std::sync::OnceLock<FeedMemCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn feed_mem_get(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> {
+    let cache = feed_mem_cache().lock().unwrap();
+    match cache.get(&(cache_dir.to_path_buf(), file.to_string())) {
+        Some((data, fetched_at)) if cache_is_fresh(*fetched_at) => {
+            Some((data.clone(), *fetched_at))
+        }
+        _ => None,
+    }
+}
+
+fn feed_mem_put(cache_dir: &Path, file: &str, data: &serde_json::Value, fetched_at: u64) {
+    feed_mem_cache().lock().unwrap().insert(
+        (cache_dir.to_path_buf(), file.to_string()),
+        (data.clone(), fetched_at),
+    );
+}
+
+/// Merged live result by cache dir, with the unix time it expires
+/// (oldest input fetch + TTL; sooner when the mirror was missing —
+/// see `load_merged_live_feeds`).
+type MergedLiveMemCache = std::sync::Mutex<
+    std::collections::HashMap<std::path::PathBuf, (LiveEventsResult, serde_json::Value, u64)>,
+>;
+
+fn merged_live_mem_cache() -> &'static MergedLiveMemCache {
+    static CACHE: std::sync::OnceLock<MergedLiveMemCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Merged channels feed by cache dir, with its expiry (same rule as
+/// the merged live cache).
+type MergedChannelsMemCache =
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (serde_json::Value, u64)>>;
+
+fn merged_channels_mem_cache() -> &'static MergedChannelsMemCache {
+    static CACHE: std::sync::OnceLock<MergedChannelsMemCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// How long a primary-only merged result (mirror fetch failed) is
+/// kept in memory before the mirror is retried. Short, so a mirror
+/// outage does not hide mirror tokens for the full hour; the primary
+/// itself stays disk-cached either way.
+const MERGED_NO_MIRROR_TTL_SECS: u64 = 60;
+
+/// Expiry for a merged result: the oldest input's fetch time + the
+/// cache TTL, capped to a short retry window when the mirror is
+/// missing.
+fn merged_expiry(primary_fetched_at: u64, mirror_fetched_at: Option<u64>) -> u64 {
+    match mirror_fetched_at {
+        Some(m) => primary_fetched_at.min(m) + CACHE_TTL_SECS,
+        None => now_secs() + MERGED_NO_MIRROR_TTL_SECS,
+    }
+}
+
+#[cfg(test)]
+fn clear_feed_mem_caches() {
+    feed_mem_cache().lock().unwrap().clear();
+    merged_live_mem_cache().lock().unwrap().clear();
+    merged_channels_mem_cache().lock().unwrap().clear();
 }
 
 /// Fetch one feed file from the CDN (primary repo, mirror on failure),
@@ -459,7 +600,34 @@ pub async fn load_channels_feed_mirror(
     fetch_feed_from_repo(client, FEED_MIRROR_REPO, "/channels.json").await
 }
 
-/// Load a feed, using the 1-hour disk cache unless `force`.
+/// Load a feed, using the 1-hour caches (memory, then disk) unless
+/// `force`. Returns the feed and when it was fetched.
+async fn load_feed_at(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    cache_file: &str,
+    path: &str,
+    force: bool,
+) -> Result<(serde_json::Value, u64), String> {
+    if !force {
+        if let Some(hit) = feed_mem_get(cache_dir, cache_file) {
+            return Ok(hit);
+        }
+        if let Some((cached, fetched_at)) = read_cache(cache_dir, cache_file) {
+            if cache_is_fresh(fetched_at) {
+                feed_mem_put(cache_dir, cache_file, &cached, fetched_at);
+                return Ok((cached, fetched_at));
+            }
+        }
+    }
+    let json = fetch_feed(client, path).await?;
+    write_cache(cache_dir, cache_file, &json);
+    let fetched_at = now_secs();
+    feed_mem_put(cache_dir, cache_file, &json, fetched_at);
+    Ok((json, fetched_at))
+}
+
+/// Load a feed, using the 1-hour caches unless `force`.
 async fn load_feed(
     client: &reqwest::Client,
     cache_dir: &Path,
@@ -467,16 +635,9 @@ async fn load_feed(
     path: &str,
     force: bool,
 ) -> Result<serde_json::Value, String> {
-    if !force {
-        if let Some((cached, fetched_at)) = read_cache(cache_dir, cache_file) {
-            if cache_is_fresh(fetched_at) {
-                return Ok(cached);
-            }
-        }
-    }
-    let json = fetch_feed(client, path).await?;
-    write_cache(cache_dir, cache_file, &json);
-    Ok(json)
+    Ok(load_feed_at(client, cache_dir, cache_file, path, force)
+        .await?
+        .0)
 }
 
 pub async fn load_config_feed(
@@ -506,9 +667,10 @@ pub async fn load_live_feed(
     load_feed(client, cache_dir, LIVE_CACHE_FILE, "/live.json", force).await
 }
 
-/// Load one repo's feed file, using the 1-hour disk cache unless
-/// `force`, fetching the newest copy across CDN hosts on a miss
-/// (see `fetch_feed_freshest`).
+/// Load one repo's feed file, using the 1-hour caches (memory, then
+/// disk) unless `force`, fetching the newest copy across CDN hosts
+/// on a miss (see `fetch_feed_freshest`). Returns the feed and when
+/// it was fetched.
 async fn load_repo_feed_freshest(
     client: &reqwest::Client,
     cache_dir: &Path,
@@ -516,17 +678,23 @@ async fn load_repo_feed_freshest(
     repo: &str,
     path: &str,
     force: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, u64), String> {
     if !force {
+        if let Some(hit) = feed_mem_get(cache_dir, cache_file) {
+            return Ok(hit);
+        }
         if let Some((cached, fetched_at)) = read_cache(cache_dir, cache_file) {
             if cache_is_fresh(fetched_at) {
-                return Ok(cached);
+                feed_mem_put(cache_dir, cache_file, &cached, fetched_at);
+                return Ok((cached, fetched_at));
             }
         }
     }
     let json = fetch_feed_freshest(client, repo, path).await?;
     write_cache(cache_dir, cache_file, &json);
-    Ok(json)
+    let fetched_at = now_secs();
+    feed_mem_put(cache_dir, cache_file, &json, fetched_at);
+    Ok((json, fetched_at))
 }
 
 pub async fn load_highlights_feed(
@@ -898,32 +1066,52 @@ pub async fn load_merged_live_feeds(
     cache_dir: &Path,
     force: bool,
 ) -> Result<(LiveEventsResult, serde_json::Value), String> {
-    let primary = load_repo_feed_freshest(
-        client,
-        cache_dir,
-        LIVE_CACHE_FILE,
-        FEED_PRIMARY_REPO,
-        "/live.json",
-        force,
-    )
-    .await?;
-    let mirror = load_repo_feed_freshest(
-        client,
-        cache_dir,
-        LIVE_MIRROR_CACHE_FILE,
-        FEED_MIRROR_REPO,
-        "/live.json",
-        force,
-    )
-    .await;
-    let mirror = match mirror {
-        Ok(m) => Some(m),
+    if !force {
+        let cache = merged_live_mem_cache().lock().unwrap();
+        if let Some((result, feed, expires_at)) = cache.get(cache_dir) {
+            if now_secs() < *expires_at {
+                return Ok((result.clone(), feed.clone()));
+            }
+        }
+    }
+    // Primary and mirror load concurrently (each already races its
+    // CDN hosts): a cold load costs the slower repo, not the sum.
+    let (primary, mirror) = tokio::join!(
+        load_repo_feed_freshest(
+            client,
+            cache_dir,
+            LIVE_CACHE_FILE,
+            FEED_PRIMARY_REPO,
+            "/live.json",
+            force,
+        ),
+        load_repo_feed_freshest(
+            client,
+            cache_dir,
+            LIVE_MIRROR_CACHE_FILE,
+            FEED_MIRROR_REPO,
+            "/live.json",
+            force,
+        ),
+    );
+    let (primary, primary_fetched_at) = primary?;
+    let (mirror, mirror_fetched_at) = match mirror {
+        Ok((m, at)) => (Some(m), Some(at)),
         Err(e) => {
             eprintln!("[vertex] mirror live feed unavailable, primary only: {e}");
-            None
+            (None, None)
         }
     };
-    Ok(merge_live_feeds(&primary, mirror.as_ref()))
+    let (result, feed) = merge_live_feeds(&primary, mirror.as_ref());
+    merged_live_mem_cache().lock().unwrap().insert(
+        cache_dir.to_path_buf(),
+        (
+            result.clone(),
+            feed.clone(),
+            merged_expiry(primary_fetched_at, mirror_fetched_at),
+        ),
+    );
+    Ok((result, feed))
 }
 
 /// Merge two raw `channels.json` values the same way as live feeds:
@@ -943,7 +1131,8 @@ pub fn merge_channels_feeds(
     };
     let mut out = primary.clone();
     let Some(m) = mirror else {
-        return annotate_channel_tokens(&mut out, &sources);
+        annotate_channel_tokens(&mut out, &sources);
+        return out;
     };
     let primary_cats = primary
         .get("categories")
@@ -1025,7 +1214,8 @@ pub fn merge_channels_feeds(
         }
     }
     out["categories"] = serde_json::Value::Array(merged_cats);
-    annotate_channel_tokens(&mut out, &sources)
+    annotate_channel_tokens(&mut out, &sources);
+    out
 }
 
 /// Which feed a channel stream's token came from, keyed by
@@ -1059,13 +1249,13 @@ fn channel_token_source_map(
 }
 
 /// Add `has_token` / `token_source` to every channel stream in a
-/// (merged) channels feed, using the provenance map built from both
-/// feeds. A stream with a token but no map entry (primary-only path)
-/// is labelled `"primary"`.
+/// (merged) channels feed, in place, using the provenance map built
+/// from both feeds. A stream with a token but no map entry
+/// (primary-only path) is labelled `"primary"`.
 fn annotate_channel_tokens(
     feed: &mut serde_json::Value,
     sources: &std::collections::HashMap<(String, String), String>,
-) -> serde_json::Value {
+) {
     if let Some(cats) = feed.get_mut("categories").and_then(|v| v.as_array_mut()) {
         for cat in cats.iter_mut() {
             if let Some(channels) = cat.get_mut("channels").and_then(|v| v.as_array_mut()) {
@@ -1090,42 +1280,60 @@ fn annotate_channel_tokens(
             }
         }
     }
-    feed.clone()
 }
 
 /// Load both repos' channels feeds and merge them (mirror soft-fails
-/// to primary-only, as with live feeds).
+/// to primary-only, as with live feeds). Primary and mirror load
+/// concurrently; the merged result is kept in memory for the cache
+/// TTL so resolves do not re-read/re-parse/re-merge per call.
 pub async fn load_merged_channels_feed(
     client: &reqwest::Client,
     cache_dir: &Path,
     force: bool,
 ) -> Result<serde_json::Value, String> {
-    let primary = load_repo_feed_freshest(
-        client,
-        cache_dir,
-        CHANNELS_CACHE_FILE,
-        FEED_PRIMARY_REPO,
-        "/channels.json",
-        force,
-    )
-    .await?;
-    let mirror = load_repo_feed_freshest(
-        client,
-        cache_dir,
-        CHANNELS_MIRROR_CACHE_FILE,
-        FEED_MIRROR_REPO,
-        "/channels.json",
-        force,
-    )
-    .await;
-    let mirror = match mirror {
-        Ok(m) => Some(m),
+    if !force {
+        let cache = merged_channels_mem_cache().lock().unwrap();
+        if let Some((feed, expires_at)) = cache.get(cache_dir) {
+            if now_secs() < *expires_at {
+                return Ok(feed.clone());
+            }
+        }
+    }
+    let (primary, mirror) = tokio::join!(
+        load_repo_feed_freshest(
+            client,
+            cache_dir,
+            CHANNELS_CACHE_FILE,
+            FEED_PRIMARY_REPO,
+            "/channels.json",
+            force,
+        ),
+        load_repo_feed_freshest(
+            client,
+            cache_dir,
+            CHANNELS_MIRROR_CACHE_FILE,
+            FEED_MIRROR_REPO,
+            "/channels.json",
+            force,
+        ),
+    );
+    let (primary, primary_fetched_at) = primary?;
+    let (mirror, mirror_fetched_at) = match mirror {
+        Ok((m, at)) => (Some(m), Some(at)),
         Err(e) => {
             eprintln!("[vertex] mirror channels feed unavailable, primary only: {e}");
-            None
+            (None, None)
         }
     };
-    Ok(merge_channels_feeds(&primary, mirror.as_ref()))
+    let feed = merge_channels_feeds(&primary, mirror.as_ref());
+    merged_channels_mem_cache().lock().unwrap().insert(
+        cache_dir.to_path_buf(),
+        (
+            feed.clone(),
+            merged_expiry(primary_fetched_at, mirror_fetched_at),
+        ),
+    );
+    Ok(feed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,7 +1353,7 @@ pub async fn get_live_events(
     force: bool,
 ) -> Result<LiveEventsResult, String> {
     let (result, _merged) =
-        load_merged_live_feeds(&state.api.client, &state.cache_dir, force).await?;
+        load_merged_live_feeds(&state.api.client(), &state.cache_dir, force).await?;
     Ok(result)
 }
 
@@ -1163,7 +1371,7 @@ pub async fn get_live_events(
 /// `data`-wrapped feed is accepted as well.
 #[tauri::command]
 pub async fn get_channels(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
-    let feed = load_merged_channels_feed(&state.api.client, &state.cache_dir, false).await?;
+    let feed = load_merged_channels_feed(&state.api.client(), &state.cache_dir, false).await?;
     let source = feed.get("data").unwrap_or(&feed);
     let playlists = source
         .get("playlists")
@@ -1185,7 +1393,7 @@ pub async fn get_channels(state: State<'_, crate::AppState>) -> Result<serde_jso
 pub async fn get_highlights(
     state: State<'_, crate::AppState>,
 ) -> Result<serde_json::Value, String> {
-    load_highlights_feed(&state.api.client, &state.cache_dir, false).await
+    load_highlights_feed(&state.api.client(), &state.cache_dir, false).await
 }
 
 /// Decrypted `001_config.json` as a JSON value, plus the dynamic-key
@@ -1197,8 +1405,8 @@ pub async fn get_highlights(
 /// RE task; this only surfaces the state.
 #[tauri::command]
 pub async fn get_config(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
-    let mut feed = load_config_feed(&state.api.client, &state.cache_dir, false).await?;
-    let cfg = load_runtime_config(&state.api.client, &state.cache_dir).await;
+    let mut feed = load_config_feed(&state.api.client(), &state.cache_dir, false).await?;
+    let cfg = load_runtime_config(&state.api.client(), &state.cache_dir).await;
     let (required, available) = crate::resolve::dynamic_keys_status(&cfg);
     if let Some(obj) = feed.as_object_mut() {
         obj.insert(
@@ -1228,14 +1436,14 @@ pub async fn get_scores(
     let sport = sport.trim().to_ascii_lowercase();
     match sport.as_str() {
         "football" => {
-            let cfg = load_runtime_config(&state.api.client, &state.cache_dir).await;
+            let cfg = load_runtime_config(&state.api.client(), &state.cache_dir).await;
             let vps_url = format!(
                 "{}/api/scores_realtime.php",
                 cfg.api_base_url.trim_end_matches('/')
             );
             let vps = state
                 .api
-                .client
+                .client()
                 .get(&vps_url)
                 .send()
                 .await
@@ -1252,6 +1460,7 @@ pub async fn get_scores(
                     Ok(body) => match decrypt_feed(&body) {
                         Ok(json) => {
                             write_cache(&state.cache_dir, SCORES_CACHE_FILE, &json);
+                            feed_mem_put(&state.cache_dir, SCORES_CACHE_FILE, &json, now_secs());
                             return Ok(json);
                         }
                         Err(e) => eprintln!("[vertex] scores VPS decrypt failed: {e}"),
@@ -1261,7 +1470,7 @@ pub async fn get_scores(
                 Err(e) => eprintln!("[vertex] scores VPS failed, CDN fallback: {e}"),
             }
             load_feed(
-                &state.api.client,
+                &state.api.client(),
                 &state.cache_dir,
                 SCORES_CACHE_FILE,
                 "/scores.json",
@@ -1271,7 +1480,7 @@ pub async fn get_scores(
         }
         "cricket" => {
             load_feed(
-                &state.api.client,
+                &state.api.client(),
                 &state.cache_dir,
                 "scores_cricket_cache.json",
                 "/scores_cricket.json",
@@ -1281,7 +1490,7 @@ pub async fn get_scores(
         }
         "other" => {
             load_feed(
-                &state.api.client,
+                &state.api.client(),
                 &state.cache_dir,
                 "scores_other_cache.json",
                 "/scores_other.json",
@@ -1295,35 +1504,53 @@ pub async fn get_scores(
     }
 }
 
-/// Refetch every feed bypassing the cache. Live + channels go
+/// Refetch every feed bypassing the caches. Live + channels go
 /// through the merged loaders (both repos, newest copy per repo), so
 /// the refresh also refreshes the token source; the rest use the
-/// single-repo fetch as before.
+/// single-repo fetch as before. All five loads run concurrently —
+/// they write distinct cache files — and the force loads replace
+/// the in-memory cache entries, so this is also the mem-cache
+/// invalidation path. Result lists keep the fixed label order
+/// regardless of completion order.
 #[tauri::command]
 pub async fn refresh_feeds(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
+    let client = state.api.client();
+    let cache_dir = &state.cache_dir;
+    // One single-repo feed, force-fetched and cached (disk + memory).
+    async fn refresh_one(
+        client: &reqwest::Client,
+        cache_dir: &Path,
+        path: &str,
+        file: &str,
+    ) -> Result<(), String> {
+        let json = fetch_feed(client, path).await?;
+        write_cache(cache_dir, file, &json);
+        feed_mem_put(cache_dir, file, &json, now_secs());
+        Ok(())
+    }
+    let (live, channels, config, highlights, scores) = tokio::join!(
+        load_merged_live_feeds(&client, cache_dir, true),
+        load_merged_channels_feed(&client, cache_dir, true),
+        refresh_one(&client, cache_dir, "/001_config.json", CONFIG_CACHE_FILE),
+        refresh_one(
+            &client,
+            cache_dir,
+            "/highlights.json",
+            HIGHLIGHTS_CACHE_FILE
+        ),
+        refresh_one(&client, cache_dir, "/scores.json", SCORES_CACHE_FILE),
+    );
     let mut refreshed: Vec<&str> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-    // Live + channels first (the merged loaders write both repos'
-    // cache files).
-    match load_merged_live_feeds(&state.api.client, &state.cache_dir, true).await {
-        Ok(_) => refreshed.push("live"),
-        Err(e) => errors.push(format!("live: {e}")),
-    }
-    match load_merged_channels_feed(&state.api.client, &state.cache_dir, true).await {
-        Ok(_) => refreshed.push("channels"),
-        Err(e) => errors.push(format!("channels: {e}")),
-    }
-    // Config first (the resolve chain reads its hosts), then the lists.
-    for (label, path, file) in [
-        ("config", "/001_config.json", CONFIG_CACHE_FILE),
-        ("highlights", "/highlights.json", HIGHLIGHTS_CACHE_FILE),
-        ("scores", "/scores.json", SCORES_CACHE_FILE),
+    for (label, result) in [
+        ("live", live.map(|_| ())),
+        ("channels", channels.map(|_| ())),
+        ("config", config),
+        ("highlights", highlights),
+        ("scores", scores),
     ] {
-        match fetch_feed(&state.api.client, path).await {
-            Ok(json) => {
-                write_cache(&state.cache_dir, file, &json);
-                refreshed.push(label);
-            }
+        match result {
+            Ok(()) => refreshed.push(label),
             Err(e) => errors.push(format!("{label}: {e}")),
         }
     }
@@ -1685,7 +1912,7 @@ mod tests {
 
     #[test]
     fn app_version_matches_cargo() {
-        assert_eq!(app_version(), "0.4.2");
+        assert_eq!(app_version(), "0.4.3");
     }
 
     #[tokio::test]
@@ -1695,7 +1922,7 @@ mod tests {
         // `resolve_stream`: the primary repo's live tokens are
         // currently all empty while the mirror's are populated.
         // Prints counts only, never tokens or URLs.
-        let client = ApiClient::new().client;
+        let client = ApiClient::new().client();
         let dir = std::env::temp_dir().join("vertex-live-test-primary");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
@@ -1773,7 +2000,7 @@ mod tests {
         // WORKER B audit (2026-12-02): structure only — counts, titles,
         // field names/shapes. NEVER prints tokens or URLs.
         use std::collections::{BTreeMap, HashMap, HashSet};
-        let client = ApiClient::new().client;
+        let client = ApiClient::new().client();
         fn has(s: &serde_json::Value, k: &str) -> bool {
             s.get(k)
                 .and_then(|v| v.as_str())
@@ -2029,7 +2256,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_feeds_fetch_and_decrypt() {
-        let client = ApiClient::new().client;
+        let client = ApiClient::new().client();
         let dir = std::env::temp_dir().join("vertex-live-test-feeds");
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = fetch_feed(&client, "/001_config.json")
@@ -2091,7 +2318,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn step0_mixed_availability_scan() {
-        let client = ApiClient::new().client;
+        let client = ApiClient::new().client();
         let dir = std::env::temp_dir().join("vertex-mixed-scan");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
@@ -2139,7 +2366,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn step0_fresh_token_hunt() {
-        let client = ApiClient::new().client;
+        let client = ApiClient::new().client();
         fn has_token(s: &serde_json::Value) -> bool {
             s.get("stream_url")
                 .and_then(|v| v.as_str())
@@ -2221,5 +2448,137 @@ mod tests {
                 println!("HUNT repo={repo} host={host_name}: server_time={server_time}{summary}");
             }
         }
+    }
+    #[test]
+    fn edge_host_prepends_https_to_bare_primary_origin() {
+        // Bare host (the measured config shape): scheme prepended.
+        let mut cfg = RuntimeConfig {
+            primary_origin: "edge.example.com".to_string(),
+            ..RuntimeConfig::default()
+        };
+        assert_eq!(cfg.edge_host(), "https://edge.example.com");
+        cfg.primary_origin = "edge.example.com/".to_string();
+        assert_eq!(cfg.edge_host(), "https://edge.example.com");
+        cfg.primary_origin = "//edge.example.com".to_string();
+        assert_eq!(cfg.edge_host(), "https://edge.example.com");
+        // Already schemed: untouched apart from the trailing slash.
+        cfg.primary_origin = "https://edge.example.com/".to_string();
+        assert_eq!(cfg.edge_host(), "https://edge.example.com");
+        cfg.primary_origin = "http://edge.example.com:8080".to_string();
+        assert_eq!(cfg.edge_host(), "http://edge.example.com:8080");
+        // Empty: API base fallback, as before.
+        cfg.primary_origin = String::new();
+        assert_eq!(cfg.edge_host(), cfg.api_base_url.trim_end_matches('/'));
+    }
+
+    /// Synthetic channels feed: `cats` categories x `per` channels,
+    /// one token-bearing stream each (token values are placeholders).
+    fn synthetic_channels_feed(cats: usize, per: usize) -> serde_json::Value {
+        let categories: Vec<serde_json::Value> = (0..cats)
+            .map(|c| {
+                let channels: Vec<serde_json::Value> = (0..per)
+                    .map(|i| {
+                        serde_json::json!({
+                            "id": format!("ch-{c}-{i}"),
+                            "name": format!("Channel {c}-{i}"),
+                            "streams": [{
+                                "id": "s1",
+                                "title": "HD",
+                                "stream_url": "placeholder-token",
+                            }],
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"name": format!("Cat {c}"), "channels": channels})
+            })
+            .collect();
+        serde_json::json!({"status": true, "categories": categories})
+    }
+
+    #[tokio::test]
+    async fn merged_channels_mem_cache_serves_without_disk() {
+        clear_feed_mem_caches();
+        let dir = std::env::temp_dir().join("vertex-feeds-test-memcache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Fresh disk caches for both repos: the first load reads and
+        // merges them, the second must come from memory alone.
+        let feed = synthetic_channels_feed(3, 4);
+        write_cache(&dir, CHANNELS_CACHE_FILE, &feed);
+        write_cache(&dir, CHANNELS_MIRROR_CACHE_FILE, &feed);
+        let client = ApiClient::new().client();
+        let first = load_merged_channels_feed(&client, &dir, false)
+            .await
+            .expect("first merged load");
+        assert_eq!(
+            first["categories"][0]["channels"][0]["streams"][0]["has_token"],
+            serde_json::json!(true)
+        );
+        // Disk gone: a non-force load still succeeds from memory...
+        std::fs::remove_dir_all(&dir).unwrap();
+        let second = load_merged_channels_feed(&client, &dir, false)
+            .await
+            .expect("mem-cached merged load");
+        assert_eq!(first, second);
+        // Expiry rules: a stale per-feed entry is not served, and a
+        // merged result expires with its oldest input (or quickly
+        // when the mirror was missing).
+        feed_mem_put(
+            &dir,
+            CHANNELS_CACHE_FILE,
+            &feed,
+            now_secs() - CACHE_TTL_SECS - 1,
+        );
+        assert!(feed_mem_get(&dir, CHANNELS_CACHE_FILE).is_none());
+        let now = now_secs();
+        assert_eq!(
+            merged_expiry(now - 100, Some(now - 10)),
+            now - 100 + CACHE_TTL_SECS
+        );
+        assert!(merged_expiry(now, None) <= now + MERGED_NO_MIRROR_TTL_SECS);
+        clear_feed_mem_caches();
+    }
+
+    /// Timing probe (ignored; run with --ignored --nocapture):
+    /// cold merged-channels load (disk read + parse + merge, the
+    /// pre-mem-cache resolve path) vs warm (memory hit). Synthetic
+    /// feed sized well past the real one (~142 channels) so the
+    /// numbers are measurable; prints both, asserts nothing.
+    #[tokio::test]
+    #[ignore]
+    async fn merged_channels_load_timing_probe() {
+        let dir = std::env::temp_dir().join("vertex-feeds-test-timing");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let feed = synthetic_channels_feed(40, 50); // 2000 channels
+        write_cache(&dir, CHANNELS_CACHE_FILE, &feed);
+        write_cache(&dir, CHANNELS_MIRROR_CACHE_FILE, &feed);
+        let client = ApiClient::new().client();
+        let mut cold = Vec::new();
+        for _ in 0..5 {
+            clear_feed_mem_caches();
+            let t = std::time::Instant::now();
+            let _ = load_merged_channels_feed(&client, &dir, false)
+                .await
+                .unwrap();
+            cold.push(t.elapsed());
+        }
+        let mut warm = Vec::new();
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            let _ = load_merged_channels_feed(&client, &dir, false)
+                .await
+                .unwrap();
+            warm.push(t.elapsed());
+        }
+        cold.sort();
+        warm.sort();
+        println!(
+            "TIMING merged channels (2000 ch): cold median {:?}, warm median {:?}",
+            cold[cold.len() / 2],
+            warm[warm.len() / 2]
+        );
+        clear_feed_mem_caches();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

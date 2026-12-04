@@ -80,12 +80,21 @@ pub struct Resource {
 
 /// Shared proxy state. `std::sync::Mutex` is used (not tokio's) because
 /// playlist rewriting registers sub-tokens from inside a sync closure;
-/// the critical sections are single HashMap operations.
+/// the critical sections are single HashMap operations. The upstream
+/// client sits in an `RwLock` so the proxy settings (`net.rs`) can
+/// rebuild and swap it at runtime — [`ProxyState::client`] clones
+/// the current client, and a stream already in flight keeps the
+/// clone it started with.
 pub struct ProxyState {
-    pub client: reqwest::Client,
+    client: std::sync::RwLock<reqwest::Client>,
     pub port: Mutex<Option<u16>>,
     pub sessions: Mutex<HashMap<String, Session>>,
     pub resources: Mutex<HashMap<String, Resource>>,
+    /// Downloaded-highlight files served on `/file?token=…` (see
+    /// `register_file_session`): opaque token -> local MP4 path.
+    /// Shares the session `order` LRU with `sessions`, so file
+    /// sessions evict exactly like stream sessions.
+    pub files: Mutex<HashMap<String, std::path::PathBuf>>,
     pub order: Mutex<VecDeque<String>>,
     /// Resource tokens in least-recently-used order (front = oldest).
     /// Registration, dedupe hits and proxy fetches move a token to
@@ -96,35 +105,72 @@ pub struct ProxyState {
 }
 
 impl ProxyState {
+    /// Build with the persisted proxy settings applied, read from
+    /// the default app-data dir (the constructor takes no
+    /// `cache_dir`; see `net::default_app_data_dir` and the matching
+    /// note on `feeds::ApiClient::new`). An unbuildable stored
+    /// configuration falls back to the system-proxy behaviour
+    /// rather than panicking.
     pub fn new() -> Self {
+        let settings = crate::net::startup_proxy_settings();
+        let client = build_proxy_client(settings.as_ref()).unwrap_or_else(|_| {
+            eprintln!("[vertex] stored proxy settings are invalid, using system proxy");
+            build_proxy_client(None).expect("reqwest client builds")
+        });
         Self {
-            // Upstream hosts gate on the User-Agent (a bare reqwest UA
-            // gets a 403 from several stream hosts); the proxy sends
-            // the same browser UA as the feed/resolve client.
-            // NO total client timeout: reqwest's total deadline covers
-            // the whole body, and a live MPEG-TS upstream is an
-            // infinite body — the old 30 s client timeout (and the
-            // 20 s per-request one) cut every custom-IPTV .ts stream
-            // ~20 s in, measured on a local fixture (error at
-            // 20.02 s). Instead: a connect timeout plus a read-idle
-            // timeout (resets after every successful read, so a
-            // flowing live stream never trips it, a stalled one does).
-            // Finite bodies keep per-request total timeouts —
-            // `SEGMENT_TIMEOUT_SECS` / `MANIFEST_TIMEOUT_SECS` (see
-            // `upstream_total_timeout`).
-            client: reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
-                .read_timeout(std::time::Duration::from_secs(READ_IDLE_TIMEOUT_SECS))
-                .user_agent(crate::feeds::CHROME_UA)
-                .build()
-                .expect("reqwest client builds"),
+            client: std::sync::RwLock::new(client),
             port: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
+            files: Mutex::new(HashMap::new()),
             order: Mutex::new(VecDeque::new()),
             resource_order: Mutex::new(VecDeque::new()),
         }
     }
+
+    /// The current upstream client (a clone; see the struct docs).
+    pub fn client(&self) -> reqwest::Client {
+        self.client.read().unwrap().clone()
+    }
+
+    /// Swap in a rebuilt client (proxy settings changed). Streams
+    /// already holding a clone finish on the old route.
+    pub fn swap_client(&self, client: reqwest::Client) {
+        *self.client.write().unwrap() = client;
+    }
+}
+
+/// Build the loopback proxy's upstream client with the given proxy
+/// settings applied (`None` = no saved settings, system proxy
+/// honoured; see `net::apply_proxy_settings`). Split out of
+/// `ProxyState::new` so `set_proxy_settings` can build the
+/// replacement before swapping, and so the highlight downloader can
+/// stream through the same client shape.
+pub(crate) fn build_proxy_client(
+    settings: Option<&crate::net::StoredProxySettings>,
+) -> Result<reqwest::Client, String> {
+    // Upstream hosts gate on the User-Agent (a bare reqwest UA gets
+    // a 403 from several stream hosts); the proxy sends the same
+    // browser UA as the feed/resolve client.
+    // NO total client timeout: reqwest's total deadline covers the
+    // whole body, and a live MPEG-TS upstream is an infinite body —
+    // the old 30 s client timeout (and the 20 s per-request one) cut
+    // every custom-IPTV .ts stream ~20 s in, measured on a local
+    // fixture (error at 20.02 s). Instead: a connect timeout plus a
+    // read-idle timeout (resets after every successful read, so a
+    // flowing live stream never trips it, a stalled one does).
+    // Finite bodies keep per-request total timeouts —
+    // `SEGMENT_TIMEOUT_SECS` / `MANIFEST_TIMEOUT_SECS` (see
+    // `upstream_total_timeout`).
+    crate::net::apply_proxy_settings(
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            .read_timeout(std::time::Duration::from_secs(READ_IDLE_TIMEOUT_SECS))
+            .user_agent(crate::feeds::CHROME_UA),
+        settings,
+    )?
+    .build()
+    .map_err(|_| "could not build the HTTP client".to_string())
 }
 
 /// Max playback sessions kept (oldest evicted with its resources).
@@ -168,14 +214,39 @@ pub fn register_session(
             },
         );
     }
-    // Locks are taken one at a time (never nested across maps): the
-    // old code held `order` while locking `resources` here and held
-    // `resources` while locking `order` in register_resource — a
-    // lock-order inversion waiting for two concurrent rewrites.
+    push_session_order(state, &token);
+    (format!("{}/hls?token={token}", proxy_base(state)), token)
+}
+
+/// Register a downloaded highlight file as a playback session.
+/// Returns `(proxy_url, token)` with the same opaque-token shape as
+/// stream sessions — `http://127.0.0.1:<port>/file?token=…` — so
+/// the frontend never sees the on-disk path. File sessions share
+/// the session LRU (`order`) and evict exactly like stream
+/// sessions; serving is local disk reads with Range support (see
+/// `serve_file`).
+pub fn register_file_session(state: &ProxyState, path: std::path::PathBuf) -> (String, String) {
+    let token = random_token();
+    {
+        let mut files = state.files.lock().unwrap();
+        files.insert(token.clone(), path);
+    }
+    push_session_order(state, &token);
+    (format!("{}/file?token={token}", proxy_base(state)), token)
+}
+
+/// Append a session token to the LRU order and evict the oldest
+/// sessions (stream or file) past `MAX_SESSIONS`, with their
+/// sub-resources. Locks are taken one at a time (never nested
+/// across maps): the old code held `order` while locking
+/// `resources` here and held `resources` while locking `order` in
+/// register_resource — a lock-order inversion waiting for two
+/// concurrent rewrites.
+fn push_session_order(state: &ProxyState, token: &str) {
     let mut evicted: Vec<String> = Vec::new();
     {
         let mut order = state.order.lock().unwrap();
-        order.push_back(token.clone());
+        order.push_back(token.to_string());
         while order.len() > MAX_SESSIONS {
             if let Some(old) = order.pop_front() {
                 evicted.push(old);
@@ -189,6 +260,12 @@ pub fn register_session(
                 sessions.remove(old);
             }
         }
+        {
+            let mut files = state.files.lock().unwrap();
+            for old in &evicted {
+                files.remove(old);
+            }
+        }
         let mut resources = state.resources.lock().unwrap();
         let mut resource_order = state.resource_order.lock().unwrap();
         let before = resources.len();
@@ -197,7 +274,6 @@ pub fn register_session(
             resource_order.retain(|t| resources.contains_key(t));
         }
     }
-    (format!("{}/hls?token={token}", proxy_base(state)), token)
 }
 
 /// Move a resource token to the back of the LRU order (most recently
@@ -318,29 +394,31 @@ pub fn resolve_url(base: &str, uri: &str) -> String {
 }
 
 /// True when the fetched body looks like a plaintext HLS playlist.
+/// Non-ASCII content is fine — channel/group titles in playlists are
+/// routinely UTF-8 (and a BOM may precede `#EXTM3U`); the old
+/// all-ASCII requirement rejected those playlists outright, so they
+/// were served to the player unrewritten. Lossy decoding keeps a
+/// stray invalid byte in a title from failing the check; the
+/// `#EXTM3U` prefix itself is ASCII and must match exactly.
 pub fn looks_like_playlist(body: &[u8]) -> bool {
-    body.len() <= 1_048_576
-        && body
-            .iter()
-            .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-        && std::str::from_utf8(body)
-            .map(|s| s.trim_start().starts_with("#EXTM3U"))
-            .unwrap_or(false)
-}
-
-/// True when the fetched body looks like a DASH manifest.
-pub fn looks_like_mpd(body: &[u8]) -> bool {
-    if body.len() > 1_048_576
-        || !body
-            .iter()
-            .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-    {
+    if body.len() > 1_048_576 {
         return false;
     }
-    let Ok(text) = std::str::from_utf8(body) else {
+    let text = String::from_utf8_lossy(body);
+    text.trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("#EXTM3U")
+}
+
+/// True when the fetched body looks like a DASH manifest. Same
+/// non-ASCII tolerance as `looks_like_playlist` (manifest labels /
+/// titles are UTF-8 in the wild).
+pub fn looks_like_mpd(body: &[u8]) -> bool {
+    if body.len() > 1_048_576 {
         return false;
-    };
-    let trimmed = text.trim_start();
+    }
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     trimmed.starts_with("<MPD") || (trimmed.starts_with("<?xml") && text.contains("<MPD"))
 }
 
@@ -806,8 +884,9 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-/// One HTTP/1.1 request. Only `GET /hls?token=…` is served; everything
-/// else is 404.
+/// One HTTP/1.1 request. Only `GET /hls?token=…` (upstream stream)
+/// and `GET /file?token=…` (downloaded highlight on local disk) are
+/// served; everything else is 404.
 async fn handle_head(
     stream: &mut TcpStream,
     state: Arc<ProxyState>,
@@ -825,11 +904,15 @@ async fn handle_head(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
-    if method != "GET" || !target.starts_with("/hls?") {
+    let is_file = target.starts_with("/file?");
+    if method != "GET" || !(is_file || target.starts_with("/hls?")) {
         respond(stream, 404, "text/plain", b"not found").await?;
         return Ok(true);
     }
-    let query = target.trim_start_matches("/hls?");
+    let query = target
+        .strip_prefix("/file?")
+        .or_else(|| target.strip_prefix("/hls?"))
+        .unwrap_or("");
     let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();
@@ -840,6 +923,21 @@ async fn handle_head(
             return Ok(true);
         }
     };
+    if is_file {
+        // Downloaded highlight: serve the local file with Range
+        // support. The token is the only thing the player knows;
+        // the path stays server-side.
+        let path = {
+            let files = state.files.lock().unwrap();
+            files.get(&token).cloned()
+        };
+        let Some(path) = path else {
+            respond(stream, 404, "text/plain", b"unknown token").await?;
+            return Ok(true);
+        };
+        touch_session_and_resource(&state, &token, None);
+        return serve_file(stream, &path, headers.get("range").map(|s| s.as_str())).await;
+    }
     // Resolve the token to an upstream URL (master session or
     // sub-resource, with DASH template substitution).
     let target = {
@@ -898,7 +996,7 @@ async fn handle_head(
     // Per-request total timeout for finite bodies (segments 20 s,
     // manifests 30 s); none for a live TS master stream — the
     // client's connect + read-idle timeouts bound that instead.
-    let mut req = state.client.get(&target.upstream);
+    let mut req = state.client().get(&target.upstream);
     if let Some(total) = upstream_total_timeout(target.is_manifest, target.is_live_ts) {
         req = req.timeout(total);
     }
@@ -1117,6 +1215,135 @@ async fn handle_head(
         &mut resp,
     )
     .await?;
+    Ok(true)
+}
+
+/// Parse a single-range `Range` header against a file length.
+/// Returns `Ok(Some((start, end)))` with `end` inclusive for a
+/// satisfiable range, `Ok(None)` when the header should be ignored
+/// (absent, unparsable, or multi-range — answering 200 with the
+/// whole file is always legal), and `Err(())` for a well-formed but
+/// unsatisfiable range (416).
+fn parse_range_header(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let Some(spec) = header.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        // Multi-range: not generated by a <video> element; serve
+        // the whole file instead of multipart/byteranges.
+        return Ok(None);
+    }
+    let Some((first, last)) = spec.split_once('-') else {
+        return Ok(None);
+    };
+    let (first, last) = (first.trim(), last.trim());
+    if len == 0 {
+        return Err(());
+    }
+    if first.is_empty() {
+        // Suffix range: the last N bytes.
+        let suffix: u64 = last.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = len.saturating_sub(suffix);
+        return Ok(Some((start, len - 1)));
+    }
+    let start: u64 = first.parse().map_err(|_| ())?;
+    if start >= len {
+        return Err(());
+    }
+    let end = if last.is_empty() {
+        len - 1
+    } else {
+        let end: u64 = last.parse().map_err(|_| ())?;
+        if end < start {
+            return Err(());
+        }
+        end.min(len - 1)
+    };
+    Ok(Some((start, end)))
+}
+
+/// Serve a downloaded highlight MP4 from local disk with Range
+/// support (206 + `Content-Range`, `Accept-Ranges: bytes`), so the
+/// video element can seek and read the moov atom at the tail
+/// without downloading the file through the proxy again. Streamed
+/// in 64 KiB chunks; the file is never loaded whole.
+async fn serve_file(
+    stream: &mut TcpStream,
+    path: &std::path::Path,
+    range_header: Option<&str>,
+) -> Result<bool, String> {
+    use tokio::io::{AsyncSeekExt, SeekFrom};
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(_) => {
+            // Cache cleared under a live session: a clean 404, and
+            // the path is never echoed.
+            respond(stream, 404, "text/plain", b"file not available").await?;
+            return Ok(true);
+        }
+    };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let (status, start, end) = match parse_range_header(range_header, len) {
+        Ok(Some((start, end))) => (206, start, end),
+        Ok(None) => (200, 0, len.saturating_sub(1)),
+        Err(()) => {
+            let head = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nContent-Range: bytes */{len}\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+            );
+            stream
+                .write_all(head.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            stream.flush().await.map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+    };
+    let body_len = if len == 0 { 0 } else { end - start + 1 };
+    let reason = if status == 206 {
+        "Partial Content"
+    } else {
+        "OK"
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: video/mp4\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\n"
+    );
+    if status == 206 {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{len}\r\n"));
+    }
+    head.push_str("Connection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    if body_len > 0 {
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut remaining = body_len;
+        let mut buf = vec![0u8; 65_536];
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = file
+                .read(&mut buf[..want])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                break; // file shrank under us; stop cleanly
+            }
+            stream
+                .write_all(&buf[..n])
+                .await
+                .map_err(|e| e.to_string())?;
+            remaining -= n as u64;
+        }
+    }
+    stream.flush().await.map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -2095,7 +2322,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn probe_proxy_client_negotiates_http2() {
-        let client = ProxyState::new().client;
+        let client = ProxyState::new().client();
         let resp = client
             .get(crate::feeds::CDN_BASE)
             .send()
@@ -2369,5 +2596,147 @@ mod tests {
             "PROBE resources: most recent variant token alive = {}",
             resources.contains_key(variant_tokens.last().unwrap())
         );
+    }
+    #[test]
+    fn playlist_and_mpd_sniffing_accept_non_ascii_bodies() {
+        // UTF-8 channel/group titles (the measured rejection: any
+        // non-ASCII byte used to fail the whole check).
+        let playlist = "#EXTM3U\n#EXTINF:-1 group-title=\"খেলা\",বাংলা চ্যানেল\nseg.ts\n";
+        assert!(looks_like_playlist(playlist.as_bytes()));
+        assert_eq!(sniff_kind(playlist.as_bytes()), StreamKind::Hls);
+        // BOM before #EXTM3U.
+        let bom_playlist = "\u{feff}#EXTM3U\nseg.ts\n";
+        assert!(looks_like_playlist(bom_playlist.as_bytes()));
+        let mpd = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MPD><Period><AdaptationSet label=\"العربية\"/></Period></MPD>";
+        assert!(looks_like_mpd(mpd.as_bytes()));
+        assert_eq!(sniff_kind(mpd.as_bytes()), StreamKind::Dash);
+        assert!(looks_like_mpd("<MPD>\u{00e9}</MPD>".as_bytes()));
+        // Still strict about the actual markers.
+        assert!(!looks_like_playlist("খেলা\nseg.ts\n".as_bytes()));
+        assert!(!looks_like_mpd("<html>খেলা</html>".as_bytes()));
+        assert!(!looks_like_playlist(&[0xff, 0xfe, 0x00, 0x01]));
+    }
+
+    #[test]
+    fn range_header_parsing() {
+        assert_eq!(parse_range_header(None, 100), Ok(None));
+        assert_eq!(parse_range_header(Some("bytes=0-"), 100), Ok(Some((0, 99))));
+        assert_eq!(
+            parse_range_header(Some("bytes=10-19"), 100),
+            Ok(Some((10, 19)))
+        );
+        assert_eq!(
+            parse_range_header(Some("bytes=90-999"), 100),
+            Ok(Some((90, 99)))
+        );
+        assert_eq!(
+            parse_range_header(Some("bytes=-10"), 100),
+            Ok(Some((90, 99)))
+        );
+        assert_eq!(
+            parse_range_header(Some("bytes=-999"), 100),
+            Ok(Some((0, 99)))
+        );
+        assert_eq!(parse_range_header(Some("bytes=100-"), 100), Err(()));
+        assert_eq!(parse_range_header(Some("bytes=50-40"), 100), Err(()));
+        assert_eq!(parse_range_header(Some("bytes=-0"), 100), Err(()));
+        assert_eq!(parse_range_header(Some("bytes=0-"), 0), Err(()));
+        // Ignored, not an error: multi-range and garbage.
+        assert_eq!(parse_range_header(Some("bytes=0-9,20-29"), 100), Ok(None));
+        assert_eq!(parse_range_header(Some("items=0-9"), 100), Ok(None));
+    }
+
+    /// Downloaded-highlight playback: /file serves the local MP4
+    /// with Range support — full body, tail range (moov read), and
+    /// 416 past the end. The proxy URL carries no path.
+    #[tokio::test]
+    async fn file_session_serves_local_mp4_with_ranges() {
+        let dir = std::env::temp_dir().join("vertex-hls-test-file-session");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hl1.mp4");
+        let mut fixture = Vec::new();
+        fixture.extend_from_slice(&24u32.to_be_bytes());
+        fixture.extend_from_slice(b"ftypisom");
+        fixture.extend(std::iter::repeat_n(7u8, 100_000));
+        fixture.extend_from_slice(b"moov-tail-marker");
+        std::fs::write(&path, &fixture).unwrap();
+        let total = fixture.len() as u64;
+
+        let state = Arc::new(ProxyState::new());
+        let port = start_proxy(Arc::clone(&state)).await.expect("proxy starts");
+        let (proxy_url, token) = register_file_session(&state, path.clone());
+        assert_eq!(
+            proxy_url,
+            format!("http://127.0.0.1:{port}/file?token={token}")
+        );
+        assert!(!proxy_url.contains("hl1.mp4"));
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client builds");
+        // Full body.
+        let resp = client.get(&proxy_url).send().await.expect("full fetch");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        let body = resp.bytes().await.expect("full body");
+        assert_eq!(body.len() as u64, total);
+        assert_eq!(&body[..], &fixture[..]);
+        // Tail range: exactly the last 16 bytes, 206 + Content-Range.
+        let resp = client
+            .get(&proxy_url)
+            .header("Range", format!("bytes={}-", total - 16))
+            .send()
+            .await
+            .expect("tail fetch");
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes {}-{}/{}", total - 16, total - 1, total).as_str())
+        );
+        let body = resp.bytes().await.expect("tail body");
+        assert_eq!(&body[..], b"moov-tail-marker");
+        // Suffix range.
+        let resp = client
+            .get(&proxy_url)
+            .header("Range", "bytes=-16")
+            .send()
+            .await
+            .expect("suffix fetch");
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(
+            &resp.bytes().await.expect("suffix body")[..],
+            b"moov-tail-marker"
+        );
+        // Past the end: 416 with Content-Range */len.
+        let resp = client
+            .get(&proxy_url)
+            .header("Range", format!("bytes={}-", total + 10))
+            .send()
+            .await
+            .expect("unsatisfiable fetch");
+        assert_eq!(resp.status().as_u16(), 416);
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("bytes */{total}").as_str())
+        );
+        // Unknown token: 404.
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/file?token=deadbeef"))
+            .send()
+            .await
+            .expect("unknown token fetch");
+        assert_eq!(resp.status().as_u16(), 404);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

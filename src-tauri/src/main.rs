@@ -16,9 +16,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod feeds;
+mod highlight;
 mod hls;
 mod iptv;
+mod net;
 mod resolve;
+mod update;
 
 use feeds::ApiClient;
 use hls::ProxyState;
@@ -128,6 +131,35 @@ fn migrate_legacy_state(app_data_dir: &std::path::Path) {
     }
 }
 
+/// Show a native OS notification (match reminders). Fully implemented
+/// in Phase 0 via the notification plugin; the frontend calls
+/// `invoke('send_notification', { title, body })`.
+#[tauri::command]
+fn send_notification(app: tauri::AppHandle, title: String, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+/// Open an external URL in the system browser (update download page).
+/// Only `https://github.com/` URLs are allowed — anything else is
+/// refused here, so a compromised feed or playlist can never turn
+/// this into an arbitrary-URL opener.
+#[tauri::command]
+fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if !url.starts_with("https://github.com/") {
+        return Err("only https://github.com/ URLs can be opened".to_string());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 fn main() {
     let cache_dir = default_app_data_dir();
     // Did any playlist state exist before this launch? Checked
@@ -155,6 +187,8 @@ fn main() {
     let resolver_state = resolve::load_device_state(&cache_dir);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             api: ApiClient::new(),
             proxy,
@@ -199,6 +233,23 @@ fn main() {
             iptv::iptv_series_episodes,
             iptv::iptv_epg,
             iptv::iptv_resolve_channel,
+            // Phase-0 contracts (stubs in update.rs / net.rs /
+            // highlight.rs / iptv.rs) + the two fully implemented
+            // helpers above.
+            update::check_update,
+            net::get_proxy_settings,
+            net::set_proxy_settings,
+            net::channel_latency,
+            highlight::highlight_cache_info,
+            highlight::download_highlight,
+            highlight::clear_highlight_cache,
+            highlight::highlight_cached,
+            iptv::iptv_catchup_programs,
+            iptv::iptv_resolve_catchup,
+            iptv::iptv_ping,
+            iptv::search_iptv,
+            send_notification,
+            open_external,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VertexTV");

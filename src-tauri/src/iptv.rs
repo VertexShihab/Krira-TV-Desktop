@@ -40,6 +40,14 @@
 //! The frontend never receives a password or a stream URL — playback
 //! goes through `iptv_resolve_channel`, which registers a loopback
 //! proxy session exactly like `resolve_channel` does.
+//!
+//! Catch-up (Xtream `tv_archive` channels), per-item latency badges
+//! and global search across imported playlists live at the end of
+//! this module: past programmes via `get_simple_data_table`
+//! (fallback `get_short_epg`), playback via the panel timeshift
+//! URL through the same proxy, latency via bare TCP connects (no
+//! stream GET, so no Xtream connection slot is consumed), and
+//! search over the in-memory catalogs only.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -230,10 +238,21 @@ pub struct IptvChannel {
     pub direct_source: String,
     /// "live" | "movie" | "series".
     pub kind: String,
+    /// Xtream `tv_archive`: the panel keeps a catch-up archive for
+    /// this channel. Always false for M3U / movie / series items
+    /// (catch-up is an Xtream live feature here).
+    pub has_archive: bool,
+    /// Xtream `tv_archive_duration`, in days. 0 = the panel did not
+    /// say (either no archive, or an archive of unknown depth — the
+    /// playlist's archive-duration setting / the panel's own EPG
+    /// retention then decides what `iptv_catchup_programs` returns).
+    pub archive_days: u32,
 }
 
 /// The frontend's view of one item: no stream URL (resolve is
-/// server-side), just identity + display fields.
+/// server-side), just identity + display fields. The archive fields
+/// are camelCase (`hasArchive` / `archiveDays`) per the catch-up
+/// contract; the older fields keep their snake_case wire names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IptvChannelView {
     pub id: String,
@@ -242,6 +261,10 @@ pub struct IptvChannelView {
     pub group: String,
     pub epg_id: String,
     pub kind: String,
+    #[serde(default, rename = "hasArchive")]
+    pub has_archive: bool,
+    #[serde(default, rename = "archiveDays")]
+    pub archive_days: u32,
 }
 
 /// One EPG programme (Xtream `get_short_epg`): now/next for a channel.
@@ -676,9 +699,30 @@ pub struct XtreamAccount {
 
 fn json_i64(v: &serde_json::Value) -> Option<i64> {
     match v {
-        serde_json::Value::Number(n) => n.as_i64(),
-        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
         _ => None,
+    }
+}
+
+/// Xtream `tv_archive` flag: panels send 1/0, "1"/"0" or a real
+/// boolean; a few send "true"/"false". Anything unrecognised is
+/// false — a channel must not grow a catch-up section the panel
+/// cannot serve.
+fn archive_flag(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        serde_json::Value::String(s) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        }
+        _ => false,
     }
 }
 
@@ -861,6 +905,12 @@ pub fn parse_xtream_live(
                 .unwrap_or("")
                 .to_string(),
             kind: "live".to_string(),
+            has_archive: item.get("tv_archive").map(archive_flag).unwrap_or(false),
+            archive_days: item
+                .get("tv_archive_duration")
+                .and_then(json_i64)
+                .map(|d| d.clamp(0, 365) as u32)
+                .unwrap_or(0),
         });
     }
     Ok(out)
@@ -919,6 +969,8 @@ pub fn parse_xtream_vod(
                 .unwrap_or("")
                 .to_string(),
             kind: "movie".to_string(),
+            has_archive: false,
+            archive_days: 0,
         });
     }
     Ok(out)
@@ -970,6 +1022,8 @@ pub fn parse_xtream_series(
             container_ext: String::new(),
             direct_source: String::new(),
             kind: "series".to_string(),
+            has_archive: false,
+            archive_days: 0,
         });
     }
     Ok(out)
@@ -1074,11 +1128,21 @@ fn epg_text(raw: &str) -> String {
 pub fn parse_short_epg(body: &str) -> Result<Vec<EpgProgram>, String> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|_| "server did not return a valid guide".to_string())?;
+    // Borrow the listings array instead of cloning it (a
+    // get_simple_data_table body can carry hundreds of programmes).
+    let empty: Vec<serde_json::Value> = Vec::new();
     let arr = value
         .get("epg_listings")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .unwrap_or(&empty);
+    Ok(epg_programs_from_listings(arr))
+}
+
+/// Map raw EPG listing objects to programmes (base64 title /
+/// description decoded, empty titles dropped, sorted by start).
+/// Shared by `get_short_epg` and the catch-up guide calls, whose
+/// listing objects have the same shape.
+fn epg_programs_from_listings(arr: &[serde_json::Value]) -> Vec<EpgProgram> {
     let mut out: Vec<EpgProgram> = arr
         .iter()
         .map(|p| EpgProgram {
@@ -1108,7 +1172,7 @@ pub fn parse_short_epg(body: &str) -> Result<Vec<EpgProgram>, String> {
         .filter(|p| !p.title.is_empty())
         .collect();
     out.sort_by_key(|p| p.start_timestamp);
-    Ok(out)
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,6 +1298,8 @@ pub fn parse_m3u_full(text: &str) -> (Vec<IptvChannel>, Vec<String>, usize) {
                 container_ext: String::new(),
                 direct_source: String::new(),
                 kind: "live".to_string(),
+                has_archive: false,
+                archive_days: 0,
             });
         } else if let Some(rest) = line.strip_prefix("#EXTVLCOPT:") {
             // Applies to the pending entry (must come before its URL).
@@ -1277,15 +1343,20 @@ pub fn group_channels(channels: &[IptvChannel]) -> Vec<(String, usize)> {
     let mut order: Vec<String> = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for ch in channels {
-        let g = if ch.group.is_empty() {
-            "Ungrouped".to_string()
+        // Borrow the group name; only a first-seen group allocates
+        // (a 10k-channel playlist used to clone every group string).
+        let g: &str = if ch.group.is_empty() {
+            "Ungrouped"
         } else {
-            ch.group.clone()
+            &ch.group
         };
-        if !counts.contains_key(&g) {
-            order.push(g.clone());
+        match counts.get_mut(g) {
+            Some(n) => *n += 1,
+            None => {
+                order.push(g.to_string());
+                counts.insert(g.to_string(), 1);
+            }
         }
-        *counts.entry(g).or_insert(0) += 1;
     }
     order
         .into_iter()
@@ -1305,6 +1376,8 @@ impl IptvChannel {
             group: self.group.clone(),
             epg_id: self.epg_id.clone(),
             kind: self.kind.clone(),
+            has_archive: self.has_archive,
+            archive_days: self.archive_days,
         }
     }
 }
@@ -1360,89 +1433,133 @@ async fn fetch_m3u_channels(
 }
 
 /// Fetch one Xtream catalog set (live / VOD / series) for a playlist.
-/// Each enabled type is fetched and stored before the next starts
-/// (iptvnator's sequential import). A failed type is an error naming
-/// the type — a half-imported playlist is never stored.
+/// The three types are fetched concurrently (each type's categories
+/// then streams stay sequential — the streams parse needs the
+/// category names, and three in-flight API calls is a polite load
+/// for a panel; these are `player_api.php` calls, not stream
+/// connections, so no connection slot is consumed). Results are
+/// still checked live -> movies -> series, so the error a user sees
+/// for a given failure is the same as the old sequential import,
+/// and a failed type is an error naming the type — a half-imported
+/// playlist is never stored.
 async fn fetch_xtream_catalog(
     client: &reqwest::Client,
     pl: &IptvPlaylist,
 ) -> Result<IptvCatalog, String> {
     let server = normalize_xtream_server(&pl.url);
     let ua = playlist_ua(pl);
-    let mut catalog = IptvCatalog::default();
-    let mut live_cats: HashMap<String, String> = HashMap::new();
-    if pl.enable_channels {
+
+    // One type's chain: categories, then streams parsed against them.
+    // `cat_label` / `streams_label` name the type in errors, matching
+    // the messages the sequential version produced exactly
+    // ("live categories failed: …", "live streams failed: …",
+    // "movies failed: …", "series failed: …").
+    /// Parser for one catalog type's streams body, against its
+    /// category-name map.
+    type CatalogParser<T> = fn(&str, &HashMap<String, String>) -> Result<Vec<T>, String>;
+
+    #[allow(clippy::too_many_arguments)] // one call per catalog type; a params struct would obscure it
+    async fn fetch_type<T>(
+        client: &reqwest::Client,
+        server: &str,
+        ua: &str,
+        pl: &IptvPlaylist,
+        categories_action: &str,
+        streams_action: &str,
+        cat_label: &str,
+        streams_label: &str,
+        parse: CatalogParser<T>,
+    ) -> Result<Vec<T>, String> {
         let body = fetch_text(
             client,
-            &xtream_api_url(&server, "get_live_categories", &pl.username, &pl.password),
-            &ua,
+            &xtream_api_url(server, categories_action, &pl.username, &pl.password),
+            ua,
         )
         .await
-        .map_err(|e| format!("live categories failed: {e}"))?;
-        for (id, name) in
-            parse_xtream_categories(&body).map_err(|e| format!("live categories failed: {e}"))?
-        {
-            live_cats.insert(id, name);
-        }
-        let body = fetch_text(
-            client,
-            &xtream_api_url(&server, "get_live_streams", &pl.username, &pl.password),
-            &ua,
-        )
-        .await
-        .map_err(|e| format!("live streams failed: {e}"))?;
-        catalog.channels = parse_xtream_live(&body, &live_cats)
-            .map_err(|e| format!("live streams failed: {e}"))?;
-    }
-    if pl.enable_movies {
-        let body = fetch_text(
-            client,
-            &xtream_api_url(&server, "get_vod_categories", &pl.username, &pl.password),
-            &ua,
-        )
-        .await
-        .map_err(|e| format!("movies failed: {e}"))?;
+        .map_err(|e| format!("{cat_label} failed: {e}"))?;
         let mut cats: HashMap<String, String> = HashMap::new();
         for (id, name) in
-            parse_xtream_categories(&body).map_err(|e| format!("movies failed: {e}"))?
+            parse_xtream_categories(&body).map_err(|e| format!("{cat_label} failed: {e}"))?
         {
             cats.insert(id, name);
         }
         let body = fetch_text(
             client,
-            &xtream_api_url(&server, "get_vod_streams", &pl.username, &pl.password),
-            &ua,
+            &xtream_api_url(server, streams_action, &pl.username, &pl.password),
+            ua,
         )
         .await
-        .map_err(|e| format!("movies failed: {e}"))?;
-        catalog.movies =
-            parse_xtream_vod(&body, &cats).map_err(|e| format!("movies failed: {e}"))?;
+        .map_err(|e| format!("{streams_label} failed: {e}"))?;
+        parse(&body, &cats).map_err(|e| format!("{streams_label} failed: {e}"))
     }
-    if pl.enable_series {
-        let body = fetch_text(
-            client,
-            &xtream_api_url(&server, "get_series_categories", &pl.username, &pl.password),
-            &ua,
-        )
-        .await
-        .map_err(|e| format!("series failed: {e}"))?;
-        let mut cats: HashMap<String, String> = HashMap::new();
-        for (id, name) in
-            parse_xtream_categories(&body).map_err(|e| format!("series failed: {e}"))?
-        {
-            cats.insert(id, name);
+
+    let live = async {
+        if pl.enable_channels {
+            Some(
+                fetch_type(
+                    client,
+                    &server,
+                    &ua,
+                    pl,
+                    "get_live_categories",
+                    "get_live_streams",
+                    "live categories",
+                    "live streams",
+                    parse_xtream_live,
+                )
+                .await,
+            )
+        } else {
+            None
         }
-        let body = fetch_text(
-            client,
-            &xtream_api_url(&server, "get_series", &pl.username, &pl.password),
-            &ua,
-        )
-        .await
-        .map_err(|e| format!("series failed: {e}"))?;
-        catalog.series =
-            parse_xtream_series(&body, &cats).map_err(|e| format!("series failed: {e}"))?;
-    }
-    Ok(catalog)
+    };
+    let movies = async {
+        if pl.enable_movies {
+            Some(
+                fetch_type(
+                    client,
+                    &server,
+                    &ua,
+                    pl,
+                    "get_vod_categories",
+                    "get_vod_streams",
+                    "movies",
+                    "movies",
+                    parse_xtream_vod,
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let series = async {
+        if pl.enable_series {
+            Some(
+                fetch_type(
+                    client,
+                    &server,
+                    &ua,
+                    pl,
+                    "get_series_categories",
+                    "get_series",
+                    "series",
+                    "series",
+                    parse_xtream_series,
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let (live, movies, series) = tokio::join!(live, movies, series);
+    // Checked in the old sequential order for stable error messages.
+    Ok(IptvCatalog {
+        channels: live.transpose()?.unwrap_or_default(),
+        movies: movies.transpose()?.unwrap_or_default(),
+        series: series.transpose()?.unwrap_or_default(),
+    })
 }
 
 fn cache_catalog(state: &crate::AppState, id: &str, catalog: IptvCatalog) {
@@ -1451,14 +1568,58 @@ fn cache_catalog(state: &crate::AppState, id: &str, catalog: IptvCatalog) {
     }
 }
 
-fn cached_catalog(state: &crate::AppState, id: &str) -> Option<IptvCatalog> {
+/// Run `f` against one playlist's cached catalog WITHOUT cloning
+/// it. The catalog cache lives in `AppState` (main.rs) as
+/// `HashMap<String, (IptvCatalog, u64)>`; wrapping the value in an
+/// `Arc` would need a type change there, so instead every reader
+/// extracts only what it needs under the lock (views for browse,
+/// one cloned item for resolve, hit rows for search, host names
+/// for ping) and the catalog itself is never copied. `f` must be
+/// quick and must not await — the cache lock is held across it.
+///
+/// `fresh_only` applies the catalog TTL (browse / resolve, which
+/// re-fetch on a miss). Search / ping / catch-up pass `false`: a
+/// stale-but-present catalog still names the right channels and
+/// hosts, and those commands must not trigger a surprise re-fetch.
+fn with_catalog<R>(
+    state: &crate::AppState,
+    id: &str,
+    fresh_only: bool,
+    f: impl FnOnce(&IptvCatalog) -> R,
+) -> Option<R> {
     let cache = state.iptv_catalogs.lock().ok()?;
     let (cat, fetched_at) = cache.get(id)?;
-    if now_secs().saturating_sub(*fetched_at) < CATALOG_TTL_SECS {
-        Some(cat.clone())
-    } else {
-        None
+    if fresh_only && now_secs().saturating_sub(*fetched_at) >= CATALOG_TTL_SECS {
+        return None;
     }
+    Some(f(cat))
+}
+
+/// Is a fresh (within-TTL) catalog cached for this playlist?
+fn catalog_is_fresh(state: &crate::AppState, id: &str) -> bool {
+    with_catalog(state, id, true, |_| ()).is_some()
+}
+
+/// Clone ONE item out of a cached catalog (resolve path) instead
+/// of cloning the whole catalog to find it. `kind` selects the
+/// list: "movie" -> movies, "series" -> series, anything else ->
+/// live channels. `None` = no cached catalog OR no such item; the
+/// caller distinguishes via `catalog_is_fresh` when it matters.
+fn find_cached_item(
+    state: &crate::AppState,
+    id: &str,
+    kind: &str,
+    item_id: &str,
+) -> Option<IptvChannel> {
+    with_catalog(state, id, false, |cat| {
+        let list = match kind {
+            "movie" => &cat.movies,
+            "series" => &cat.series,
+            _ => &cat.channels,
+        };
+        list.iter().find(|c| c.id == item_id).cloned()
+    })
+    .flatten()
 }
 
 /// Re-fetch one playlist's catalog (M3U re-download, Xtream re-call),
@@ -1472,7 +1633,7 @@ async fn refresh_playlist_catalog(
     if pl.kind == "xtream" {
         let server = normalize_xtream_server(&pl.url);
         let body = fetch_text(
-            &state.api.client,
+            &state.api.client(),
             &xtream_api_url(&server, "get_account_info", &pl.username, &pl.password),
             &playlist_ua(pl),
         )
@@ -1490,14 +1651,14 @@ async fn refresh_playlist_catalog(
             Some(acct.timezone)
         };
         pl.allowed_formats = acct.allowed_formats;
-        let catalog = fetch_xtream_catalog(&state.api.client, pl).await?;
+        let catalog = fetch_xtream_catalog(&state.api.client(), pl).await?;
         pl.count = catalog.channels.len();
         pl.movie_count = catalog.movies.len();
         pl.series_count = catalog.series.len();
         pl.updated_at = now_secs();
         cache_catalog(state, &pl.id.clone(), catalog);
     } else {
-        let (channels, epg_urls, _skipped) = fetch_m3u_channels(&state.api.client, pl).await?;
+        let (channels, epg_urls, _skipped) = fetch_m3u_channels(&state.api.client(), pl).await?;
         pl.count = channels.len();
         pl.epg_urls = epg_urls;
         pl.updated_at = now_secs();
@@ -1789,7 +1950,7 @@ pub async fn iptv_add_m3u(
         server_timezone: None,
         allowed_formats: Vec::new(),
     };
-    let (channels, epg_urls, skipped) = fetch_m3u_channels(&state.api.client, &pl).await?;
+    let (channels, epg_urls, skipped) = fetch_m3u_channels(&state.api.client(), &pl).await?;
     if channels.is_empty() {
         return Err(format!(
             "the M3U parsed to no playable channels{}",
@@ -1990,8 +2151,8 @@ pub async fn iptv_add_xtream(
         allowed_formats: Vec::new(),
     };
     // Validate against the live panel before storing anything.
-    validate_xtream_account(&state.api.client, &mut pl, now).await?;
-    let catalog = fetch_xtream_catalog(&state.api.client, &pl).await?;
+    validate_xtream_account(&state.api.client(), &mut pl, now).await?;
+    let catalog = fetch_xtream_catalog(&state.api.client(), &pl).await?;
     pl.count = catalog.channels.len();
     pl.movie_count = catalog.movies.len();
     pl.series_count = catalog.series.len();
@@ -2024,7 +2185,7 @@ pub async fn iptv_update_m3u(
         .find(|p| p.id == id)
         .ok_or_else(|| "no playlist with that id".to_string())?;
     let mut pl = apply_m3u_edit(existing, &title, &url, user_agent.as_deref(), enabled)?;
-    let (channels, epg_urls, skipped) = fetch_m3u_channels(&state.api.client, &pl).await?;
+    let (channels, epg_urls, skipped) = fetch_m3u_channels(&state.api.client(), &pl).await?;
     if channels.is_empty() {
         return Err(format!(
             "the M3U parsed to no playable channels{}",
@@ -2081,8 +2242,8 @@ pub async fn iptv_update_xtream(
         .ok_or_else(|| "no playlist with that id".to_string())?;
     let mut pl = apply_xtream_edit(existing, &form)?;
     let now = now_secs();
-    validate_xtream_account(&state.api.client, &mut pl, now).await?;
-    let catalog = fetch_xtream_catalog(&state.api.client, &pl).await?;
+    validate_xtream_account(&state.api.client(), &mut pl, now).await?;
+    let catalog = fetch_xtream_catalog(&state.api.client(), &pl).await?;
     pl.count = catalog.channels.len();
     pl.movie_count = catalog.movies.len();
     pl.series_count = catalog.series.len();
@@ -2187,27 +2348,33 @@ pub async fn iptv_browse(
     // Due-interval auto-refresh, same as the list view.
     maybe_auto_refresh(&state, &mut playlists).await;
     let pl = playlists.iter().find(|p| p.id == id).cloned().unwrap_or(pl);
-    let catalog = match cached_catalog(&state, &id) {
-        Some(c) => c,
-        None => {
-            let mut trial = pl.clone();
-            refresh_playlist_catalog(&state, &mut trial).await?;
-            let mut all = load_playlists(&state.cache_dir);
-            if let Some(slot) = all.iter_mut().find(|p| p.id == id) {
-                *slot = trial;
-            }
-            save_playlists(&state.cache_dir, &all);
-            cached_catalog(&state, &id).unwrap_or_default()
+    if !catalog_is_fresh(&state, &id) {
+        let mut trial = pl.clone();
+        refresh_playlist_catalog(&state, &mut trial).await?;
+        let mut all = load_playlists(&state.cache_dir);
+        if let Some(slot) = all.iter_mut().find(|p| p.id == id) {
+            *slot = trial;
         }
-    };
-    let groups = group_channels(&catalog.channels);
-    let total = catalog.channels.len();
+        save_playlists(&state.cache_dir, &all);
+    }
+    // Build the views under the cache lock — only the view rows
+    // (no stream URLs) are cloned out, never the whole catalog.
+    let (groups, channels, movies, series, total) = with_catalog(&state, &id, false, |catalog| {
+        (
+            group_channels(&catalog.channels),
+            catalog.channels.iter().map(|c| c.to_view()).collect(),
+            catalog.movies.iter().map(|c| c.to_view()).collect(),
+            catalog.series.iter().map(|c| c.to_view()).collect(),
+            catalog.channels.len(),
+        )
+    })
+    .unwrap_or_default();
     Ok(IptvBrowse {
         playlist: pl.to_public(),
         groups,
-        channels: catalog.channels.iter().map(|c| c.to_view()).collect(),
-        movies: catalog.movies.iter().map(|c| c.to_view()).collect(),
-        series: catalog.series.iter().map(|c| c.to_view()).collect(),
+        channels,
+        movies,
+        series,
         total,
     })
 }
@@ -2234,7 +2401,7 @@ pub async fn iptv_series_episodes(
     let server = normalize_xtream_server(&pl.url);
     let mut url = xtream_api_url(&server, "get_series_info", &pl.username, &pl.password);
     url.push_str(&format!("&series_id={sid}"));
-    let body = fetch_text(&state.api.client, &url, &playlist_ua(pl)).await?;
+    let body = fetch_text(&state.api.client(), &url, &playlist_ua(pl)).await?;
     parse_series_episodes(&body)
 }
 
@@ -2263,7 +2430,7 @@ pub async fn iptv_epg(
     let server = normalize_xtream_server(&pl.url);
     let mut url = xtream_api_url(&server, "get_short_epg", &pl.username, &pl.password);
     url.push_str(&format!("&stream_id={sid}&limit=10"));
-    let body = fetch_text(&state.api.client, &url, &playlist_ua(pl)).await?;
+    let body = fetch_text(&state.api.client(), &url, &playlist_ua(pl)).await?;
     parse_short_epg(&body)
 }
 
@@ -2290,47 +2457,46 @@ pub async fn iptv_resolve_channel(
     if !pl.enabled {
         return Err("this playlist is turned off — turn it on to play it".to_string());
     }
-    // The catalog must be in memory: browse (or a refresh) loads it.
-    // A cold start after a restart re-fetches it here instead of
-    // failing — the playlist is the source of truth, not the cache.
-    let catalog = match cached_catalog(&state, &playlist_id) {
-        Some(c) => c,
-        None => {
+    // The item must be findable in the in-memory catalog: browse
+    // (or a refresh) loads it. A cold start after a restart
+    // re-fetches it here instead of failing — the playlist is the
+    // source of truth, not the cache. Only the one item is cloned
+    // out of the cache, never the whole catalog. A series episode
+    // needs no catalog row (its URL is built from the episode id),
+    // so it skips the fetch entirely.
+    let needs_item = !(pl.kind == "xtream" && kind == "series");
+    let item = if needs_item {
+        if !catalog_is_fresh(&state, &playlist_id) {
             let mut trial = pl.clone();
             refresh_playlist_catalog(&state, &mut trial).await?;
-            cached_catalog(&state, &playlist_id).unwrap_or_default()
         }
+        // M3U items all live in the channels list, whatever `kind`
+        // the caller sent (the old whole-catalog lookup did the same).
+        let lookup_kind = if pl.kind == "xtream" { &kind } else { "live" };
+        find_cached_item(&state, &playlist_id, lookup_kind, &item_id)
+    } else {
+        None
     };
     let (url, headers, title, stream_type, ext_hint) = if pl.kind == "xtream" {
         let server = normalize_xtream_server(&pl.url);
         let format = resolve_xtream_format(&pl.allowed_formats, &pl.stream_type);
         match kind.as_str() {
             "movie" => {
-                let item = catalog
-                    .movies
-                    .iter()
-                    .find(|c| c.id == item_id)
-                    .ok_or_else(|| "movie not found in this playlist".to_string())?;
+                let item = item.ok_or_else(|| "movie not found in this playlist".to_string())?;
                 let sid = item
                     .stream_id
                     .ok_or_else(|| "movie has no stream id".to_string())?;
                 let ext = if item.container_ext.is_empty() {
                     "mp4".to_string()
                 } else {
-                    item.container_ext.clone()
+                    item.container_ext
                 };
                 let url = if item.direct_source.starts_with("http") {
-                    item.direct_source.clone()
+                    item.direct_source
                 } else {
                     xtream_movie_url(&server, &pl.username, &pl.password, sid, &ext)
                 };
-                (
-                    url,
-                    HashMap::new(),
-                    item.name.clone(),
-                    "movie".to_string(),
-                    ext,
-                )
+                (url, HashMap::new(), item.name, "movie".to_string(), ext)
             }
             "series" => {
                 let ep_id = item_id
@@ -2350,30 +2516,22 @@ pub async fn iptv_resolve_channel(
                 )
             }
             _ => {
-                let item = catalog
-                    .channels
-                    .iter()
-                    .find(|c| c.id == item_id)
-                    .ok_or_else(|| "channel not found in this playlist".to_string())?;
+                let item = item.ok_or_else(|| "channel not found in this playlist".to_string())?;
                 let sid = item
                     .stream_id
                     .ok_or_else(|| "channel has no stream id".to_string())?;
                 let url = if item.direct_source.starts_with("http") {
-                    item.direct_source.clone()
+                    item.direct_source
                 } else {
                     xtream_live_url(&server, &pl.username, &pl.password, sid, &format)
                 };
                 let mut headers = HashMap::new();
                 headers.insert("User-Agent".to_string(), playlist_ua(&pl));
-                (url, headers, item.name.clone(), "live".to_string(), format)
+                (url, headers, item.name, "live".to_string(), format)
             }
         }
     } else {
-        let item = catalog
-            .channels
-            .iter()
-            .find(|c| c.id == item_id)
-            .ok_or_else(|| "channel not found in this playlist".to_string())?;
+        let item = item.ok_or_else(|| "channel not found in this playlist".to_string())?;
         if item.url.trim().is_empty() {
             return Err("this channel has no stream URL".to_string());
         }
@@ -2381,11 +2539,11 @@ pub async fn iptv_resolve_channel(
         let ua = if item.user_agent.is_empty() {
             playlist_ua(&pl)
         } else {
-            item.user_agent.clone()
+            item.user_agent
         };
         headers.insert("User-Agent".to_string(), ua);
         if !item.referrer.is_empty() {
-            headers.insert("Referer".to_string(), item.referrer.clone());
+            headers.insert("Referer".to_string(), item.referrer);
         }
         let ext = item
             .url
@@ -2396,13 +2554,7 @@ pub async fn iptv_resolve_channel(
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        (
-            item.url.clone(),
-            headers,
-            item.name.clone(),
-            "live".to_string(),
-            ext,
-        )
+        (item.url, headers, item.name, "live".to_string(), ext)
     };
     let (url, drm) = crate::resolve::extract_drm(&url);
     // Kind by extension first (Xtream .ts / M3U .ts need the mpegts
@@ -2414,7 +2566,7 @@ pub async fn iptv_resolve_channel(
     } else if ext_hint.eq_ignore_ascii_case("mp4") {
         StreamKind::Mp4
     } else {
-        crate::resolve::sniff_kind(&state.api.client, &url, &headers, &stream_type).await
+        crate::resolve::sniff_kind(&state.api.client(), &url, &headers, &stream_type).await
     };
     let (proxy_url, _token) =
         hls::register_session(&state.proxy, url, headers, kind.clone(), drm.clone());
@@ -3122,5 +3274,1733 @@ mod tests {
         pl.enabled = true;
         pl.update_interval = "never".to_string();
         assert!(!refresh_due(&pl, now));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Catch-up (Xtream tv_archive / timeshift), per-item ping, global search.
+//
+// Catch-up: a live channel whose panel entry carries `tv_archive`
+// (parsed in `parse_xtream_live`, exposed to the frontend as
+// `hasArchive` / `archiveDays`) can list past programmes
+// (`iptv_catchup_programs`) and play one from its start
+// (`iptv_resolve_catchup`) through the standard Xtream timeshift
+// URL. Credentials never leave Rust: the timeshift URL is built
+// here and handed to the loopback proxy, exactly like
+// `iptv_resolve_channel`; errors never carry the URL (`net_err`).
+//
+// Ping: TCP-connect timing to the stream host — never an HTTP GET
+// of the stream, which would consume an Xtream connection slot.
+// Search: substring scan of the in-memory catalogs only.
+// ---------------------------------------------------------------------------
+
+/// One catch-up (archive) programme, camelCase on the JS side:
+/// `{ title, startUtc, endUtc, description }` (unix seconds, UTC).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatchupProgram {
+    pub title: String,
+    pub start_utc: i64,
+    pub end_utc: i64,
+    pub description: String,
+}
+
+/// One global-search hit inside an imported playlist, camelCase:
+/// `{ playlistId, playlistName, itemId, kind, name, group }`.
+/// `kind` is `"live"` | `"movie"` | `"series"`, matching the browse
+/// tabs; `itemId` is the catalog id `iptv_resolve_channel` takes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IptvSearchHit {
+    pub playlist_id: String,
+    pub playlist_name: String,
+    pub item_id: String,
+    pub kind: String,
+    pub name: String,
+    pub group: String,
+}
+
+/// Accept a stream id as the frontend may send it: the catalog id
+/// (`"live-42"`, as `iptv_epg` takes) or the bare number (`"42"`).
+fn parse_stream_id_arg(raw: &str) -> Result<i64, String> {
+    raw.trim()
+        .trim_start_matches("live-")
+        .parse::<i64>()
+        .map_err(|_| "bad channel id".to_string())
+}
+
+/// How far back catch-up programmes may start, in days. The
+/// channel's `tv_archive_duration` (panel truth) and the playlist's
+/// archive-duration setting (user's display cap, when numeric) both
+/// bound it — the smaller known value wins. `None` = neither is
+/// known ("auto" + a panel that omits the duration): the panel's
+/// own EPG retention is then the only bound, and whatever past
+/// programmes it returns are shown.
+fn archive_window_days(pl: &IptvPlaylist, channel: Option<&IptvChannel>) -> Option<u32> {
+    let from_channel = channel.map(|c| c.archive_days).filter(|d| *d > 0);
+    let from_setting = pl
+        .archive_duration
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|d| *d > 0);
+    match (from_channel, from_setting) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server-timezone conversion for timeshift URLs.
+//
+// The timeshift URL carries the programme start as wall-clock time
+// in the PANEL's timezone (`server_timezone` from `get_account_info`,
+// an IANA name like "Europe/London"), so a UTC start must be
+// converted. There is no tz-database crate among the direct
+// dependencies (and Cargo.toml is not this module's to change), so
+// the common panel timezones are handled here directly: fixed-offset
+// zones, the EU/UK, US, AU/NZ, Chile, Israel and Egypt DST rules,
+// and explicit offset forms ("UTC+6", "+06:00", "Etc/GMT-3").
+// An unrecognised name falls back to UTC — the programme may then
+// start at the wrong wall time on exotic panels; that limit is
+// documented rather than hidden. Rules are the current ones;
+// historical changes (pre-2020s) are not modelled, which cannot
+// matter for an archive that reaches back days, not years.
+// ---------------------------------------------------------------------------
+
+/// Days since 1970-01-01 -> (year, month, day). Howard Hinnant's
+/// civil-from-days algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// (year, month, day) -> days since 1970-01-01 (inverse of above).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Weekday of a day count, 0 = Sunday (1970-01-01 was a Thursday).
+fn weekday_from_days(days: i64) -> i64 {
+    (days + 4).rem_euclid(7)
+}
+
+/// Unix time of `hour_utc` on the n-th `weekday` (0 = Sunday) of a
+/// month; `n` = -1 means the last one.
+fn weekday_of_month_unix(year: i64, month: u32, weekday: i64, n: i64, hour_utc: i64) -> i64 {
+    let first = days_from_civil(year, month, 1);
+    let delta = (weekday - weekday_from_days(first)).rem_euclid(7);
+    let day = if n > 0 {
+        first + delta + 7 * (n - 1)
+    } else {
+        // Last: step to the first of next month, walk back.
+        let (ny, nm) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
+        let next_first = days_from_civil(ny, nm, 1);
+        let back = (weekday_from_days(next_first - 1) - weekday).rem_euclid(7);
+        next_first - 1 - back
+    };
+    day * 86_400 + hour_utc * 3600
+}
+
+fn year_of_unix(unix: i64) -> i64 {
+    civil_from_days(unix.div_euclid(86_400)).0
+}
+
+/// EU/UK rule: DST (+1h) from the last Sunday of March 01:00 UTC
+/// to the last Sunday of October 01:00 UTC.
+fn eu_offset(std_secs: i64, unix: i64) -> i64 {
+    let y = year_of_unix(unix);
+    let start = weekday_of_month_unix(y, 3, 0, -1, 1);
+    let end = weekday_of_month_unix(y, 10, 0, -1, 1);
+    if unix >= start && unix < end {
+        std_secs + 3600
+    } else {
+        std_secs
+    }
+}
+
+/// US rule: DST (+1h) from the second Sunday of March 02:00 local
+/// standard time to the first Sunday of November 02:00 local
+/// daylight time.
+fn us_offset(std_secs: i64, unix: i64) -> i64 {
+    let y = year_of_unix(unix);
+    let start = weekday_of_month_unix(y, 3, 0, 2, 2) - std_secs;
+    let end = weekday_of_month_unix(y, 11, 0, 1, 2) - (std_secs + 3600);
+    if unix >= start && unix < end {
+        std_secs + 3600
+    } else {
+        std_secs
+    }
+}
+
+/// Australia rule: DST (+1h) from the first Sunday of October
+/// 02:00 local standard to the first Sunday of April 03:00 local
+/// daylight (southern hemisphere — DST spans the new year).
+fn au_offset(std_secs: i64, unix: i64) -> i64 {
+    let y = year_of_unix(unix);
+    let start = weekday_of_month_unix(y, 10, 0, 1, 2) - std_secs;
+    let end = weekday_of_month_unix(y, 4, 0, 1, 3) - (std_secs + 3600);
+    if unix >= start || unix < end {
+        std_secs + 3600
+    } else {
+        std_secs
+    }
+}
+
+/// New Zealand rule: DST (+1h) from the last Sunday of September
+/// 02:00 local standard to the first Sunday of April 03:00 local
+/// daylight.
+fn nz_offset(std_secs: i64, unix: i64) -> i64 {
+    let y = year_of_unix(unix);
+    let start = weekday_of_month_unix(y, 9, 0, -1, 2) - std_secs;
+    let end = weekday_of_month_unix(y, 4, 0, 1, 3) - (std_secs + 3600);
+    if unix >= start || unix < end {
+        std_secs + 3600
+    } else {
+        std_secs
+    }
+}
+
+/// Chile rule (approximated to the Sunday boundary): DST (+1h)
+/// from the first Saturday of September 24:00 local standard to
+/// the first Saturday of April 24:00 local daylight.
+fn cl_offset(std_secs: i64, unix: i64) -> i64 {
+    let y = year_of_unix(unix);
+    // First Saturday 24:00 == the following Sunday 00:00.
+    let start = weekday_of_month_unix(y, 9, 6, 1, 24) - std_secs;
+    let end = weekday_of_month_unix(y, 4, 6, 1, 24) - (std_secs + 3600);
+    if unix >= start || unix < end {
+        std_secs + 3600
+    } else {
+        std_secs
+    }
+}
+
+/// Israel rule: DST (+1h) from the Friday before the last Sunday
+/// of March 02:00 local standard to the last Sunday of October
+/// 02:00 local daylight.
+fn il_offset(std_secs: i64, unix: i64) -> i64 {
+    let y = year_of_unix(unix);
+    let start = weekday_of_month_unix(y, 3, 5, -1, 2) - std_secs;
+    let end = weekday_of_month_unix(y, 10, 0, -1, 2) - (std_secs + 3600);
+    if unix >= start && unix < end {
+        std_secs + 3600
+    } else {
+        std_secs
+    }
+}
+
+/// Egypt rule (reintroduced 2023, approximated to the day
+/// boundary): DST (+1h) from the last Friday of April to the last
+/// Thursday of October.
+fn eg_offset(std_secs: i64, unix: i64) -> i64 {
+    let y = year_of_unix(unix);
+    let start = weekday_of_month_unix(y, 4, 5, -1, 0) - std_secs;
+    let end = weekday_of_month_unix(y, 10, 4, -1, 24) - (std_secs + 3600);
+    if unix >= start && unix < end {
+        std_secs + 3600
+    } else {
+        std_secs
+    }
+}
+
+/// Parse an explicit offset form: "UTC+6", "GMT-05:30", "+06:00",
+/// "-5". Returns seconds east of UTC. `etc_gmt` inverts the sign
+/// (the POSIX-style `Etc/GMT+6` means UTC-6).
+fn parse_offset_form(s: &str, etc_gmt: bool) -> Option<i64> {
+    let s = s.trim();
+    let (sign, rest) = match s.strip_prefix('+') {
+        Some(r) => (1i64, r),
+        None => (-1i64, s.strip_prefix('-')?),
+    };
+    let (h, m) = match rest.split_once(':') {
+        Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+        None => (rest.parse::<i64>().ok()?, 0),
+    };
+    if !(0..=14).contains(&h) || !(0..60).contains(&m) {
+        return None;
+    }
+    let secs = sign * (h * 3600 + m * 60);
+    Some(if etc_gmt { -secs } else { secs })
+}
+
+/// UTC offset (seconds) of a panel `server_timezone` at a unix
+/// instant, or `None` for a name this module does not know (the
+/// caller falls back to UTC). See the section comment for scope.
+fn timezone_offset_secs(name: &str, unix: i64) -> Option<i64> {
+    let raw = name.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    // Explicit offset forms first.
+    if matches!(
+        lower.as_str(),
+        "utc" | "gmt" | "etc/utc" | "etc/gmt" | "z" | "etc/zulu"
+    ) {
+        return Some(0);
+    }
+    if let Some(rest) = lower.strip_prefix("etc/gmt") {
+        return parse_offset_form(rest, true);
+    }
+    for prefix in ["utc", "gmt"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return parse_offset_form(rest, false);
+        }
+    }
+    if lower.starts_with('+') || lower.starts_with('-') {
+        return parse_offset_form(&lower, false);
+    }
+    const H: i64 = 3600;
+    // Fixed-offset zones (no DST under current rules).
+    Some(match lower.as_str() {
+        "asia/dhaka" | "asia/bishkek" | "asia/omsk" => 6 * H,
+        "asia/kolkata" | "asia/calcutta" | "asia/colombo" => 5 * H + 1800,
+        "asia/karachi" | "asia/tashkent" | "asia/almaty" | "asia/yekaterinburg" => 5 * H,
+        "asia/kathmandu" | "asia/katmandu" => 5 * H + 2700,
+        "asia/bangkok" | "asia/jakarta" | "asia/ho_chi_minh" | "asia/saigon"
+        | "asia/krasnoyarsk" | "asia/novosibirsk" => 7 * H,
+        "asia/singapore" | "asia/kuala_lumpur" | "asia/manila" | "asia/taipei"
+        | "asia/shanghai" | "asia/hong_kong" | "asia/chongqing" | "asia/ulaanbaatar"
+        | "asia/irkutsk" | "australia/perth" => 8 * H,
+        "asia/tokyo" | "asia/seoul" | "asia/yakutsk" => 9 * H,
+        "asia/dubai" | "asia/baku" | "asia/tbilisi" | "asia/yerevan" => 4 * H,
+        "asia/tehran" => 3 * H + 1800,
+        "asia/kabul" => 4 * H + 1800,
+        "asia/yangon" | "asia/rangoon" => 6 * H + 1800,
+        "asia/baghdad" | "asia/riyadh" | "asia/qatar" | "asia/kuwait" | "europe/moscow"
+        | "europe/minsk" | "europe/istanbul" | "asia/istanbul" | "africa/nairobi" => 3 * H,
+        "europe/kaliningrad" | "africa/johannesburg" => 2 * H,
+        "asia/vladivostok" | "australia/brisbane" | "pacific/port_moresby" => 10 * H,
+        "asia/magadan" => 11 * H,
+        "asia/kamchatka" | "pacific/fiji" => 12 * H,
+        "pacific/tongatapu" | "pacific/apia" => 13 * H,
+        "australia/darwin" => 9 * H + 1800,
+        // Morocco is UTC+1 except during Ramadan (UTC+0); +1 is the
+        // better approximation for most of the year.
+        "africa/lagos" | "africa/algiers" | "africa/tunis" | "africa/casablanca" => H,
+        "africa/accra" => 0,
+        "america/sao_paulo"
+        | "america/argentina/buenos_aires"
+        | "america/buenos_aires"
+        | "america/montevideo"
+        | "america/asuncion" => -3 * H,
+        "america/caracas"
+        | "america/la_paz"
+        | "america/guyana"
+        | "america/puerto_rico"
+        | "america/santo_domingo" => -4 * H,
+        "america/bogota" | "america/lima" | "america/panama" => -5 * H,
+        "america/mexico_city"
+        | "america/monterrey"
+        | "america/guatemala"
+        | "america/tegucigalpa"
+        | "america/managua"
+        | "america/el_salvador"
+        | "america/costa_rica" => -6 * H,
+        "america/phoenix" => -7 * H,
+        "pacific/honolulu" => -10 * H,
+        _ => return dst_zone_offset(&lower, unix),
+    })
+}
+
+/// DST-observing zones, by rule family. Split from
+/// `timezone_offset_secs` so the fixed table stays readable.
+fn dst_zone_offset(lower: &str, unix: i64) -> Option<i64> {
+    const H: i64 = 3600;
+    let offset = match lower {
+        // EU/UK rule, standard UTC+0.
+        "europe/london" | "europe/dublin" | "europe/lisbon" | "europe/jersey"
+        | "europe/guernsey" | "europe/isle_of_man" | "atlantic/faroe" | "atlantic/canary" => {
+            eu_offset(0, unix)
+        }
+        // EU rule, standard UTC+1.
+        "europe/paris" | "europe/berlin" | "europe/madrid" | "europe/rome" | "europe/amsterdam"
+        | "europe/brussels" | "europe/vienna" | "europe/warsaw" | "europe/prague"
+        | "europe/bratislava" | "europe/budapest" | "europe/stockholm" | "europe/oslo"
+        | "europe/copenhagen" | "europe/zurich" | "europe/luxembourg" | "europe/monaco"
+        | "europe/andorra" | "europe/gibraltar" | "europe/malta" | "europe/belgrade"
+        | "europe/zagreb" | "europe/ljubljana" | "europe/sarajevo" | "europe/skopje"
+        | "europe/podgorica" | "europe/tirana" => eu_offset(H, unix),
+        // EU rule, standard UTC+2 (Beirut follows similar dates).
+        "europe/athens" | "europe/bucharest" | "europe/helsinki" | "europe/sofia"
+        | "europe/kyiv" | "europe/kiev" | "europe/tallinn" | "europe/riga" | "europe/vilnius"
+        | "asia/nicosia" | "asia/beirut" => eu_offset(2 * H, unix),
+        // US rule by standard offset.
+        "america/new_york"
+        | "america/toronto"
+        | "america/detroit"
+        | "america/montreal"
+        | "america/nassau"
+        | "america/port-au-prince"
+        | "america/havana"
+        | "america/indianapolis" => us_offset(-5 * H, unix),
+        "america/chicago" | "america/winnipeg" => us_offset(-6 * H, unix),
+        "america/denver" | "america/edmonton" | "america/ciudad_juarez" => us_offset(-7 * H, unix),
+        "america/los_angeles" | "america/vancouver" | "america/tijuana" => us_offset(-8 * H, unix),
+        "america/anchorage" | "america/juneau" => us_offset(-9 * H, unix),
+        "america/adak" => us_offset(-10 * H, unix),
+        "america/halifax" => us_offset(-4 * H, unix),
+        "america/st_johns" => us_offset(-3 * H - 1800, unix),
+        // Southern hemisphere.
+        "australia/sydney" | "australia/melbourne" | "australia/canberra" | "australia/hobart" => {
+            au_offset(10 * H, unix)
+        }
+        "australia/adelaide" => au_offset(9 * H + 1800, unix),
+        "pacific/auckland" => nz_offset(12 * H, unix),
+        "america/santiago" => cl_offset(-4 * H, unix),
+        // Single-country rules.
+        "asia/jerusalem" | "asia/tel_aviv" => il_offset(2 * H, unix),
+        "africa/cairo" => eg_offset(2 * H, unix),
+        _ => return None,
+    };
+    Some(offset)
+}
+
+/// Format a unix instant as the timeshift wall-clock segment
+/// `YYYY-MM-DD:HH-MM` in the panel's timezone (UTC when the panel
+/// timezone is missing or unrecognised).
+fn format_server_time(start_utc: i64, timezone: Option<&str>) -> String {
+    let offset = timezone
+        .and_then(|tz| timezone_offset_secs(tz, start_utc))
+        .unwrap_or(0);
+    let local = start_utc + offset;
+    let days = local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}:{:02}-{:02}",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+/// Parse a panel EPG wall-clock string ("YYYY-MM-DD HH:MM[:SS]", in
+/// the panel's timezone) to unix UTC. Only a fallback for panels
+/// that omit `start_timestamp` / `end_timestamp`.
+fn parse_server_local(raw: &str, timezone: Option<&str>) -> Option<i64> {
+    let raw = raw.trim();
+    let (date, time) = raw.split_once([' ', 'T'])?;
+    let mut dp = date.split('-');
+    let (y, mo, d) = (
+        dp.next()?.parse::<i64>().ok()?,
+        dp.next()?.parse::<u32>().ok()?,
+        dp.next()?.parse::<u32>().ok()?,
+    );
+    let mut tp = time.split(':');
+    let (h, mi) = (
+        tp.next()?.parse::<i64>().ok()?,
+        tp.next()?.parse::<i64>().ok()?,
+    );
+    let s = tp.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    let naive = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s;
+    // Offset at the naive instant, refined once at the UTC instant
+    // (matters only within an hour of a DST transition).
+    let offset = timezone
+        .and_then(|tz| timezone_offset_secs(tz, naive))
+        .unwrap_or(0);
+    let utc = naive - offset;
+    let offset = timezone
+        .and_then(|tz| timezone_offset_secs(tz, utc))
+        .unwrap_or(0);
+    Some(naive - offset)
+}
+
+/// The standard Xtream timeshift URL:
+/// `{server}/timeshift/{u}/{p}/{duration_mins}/{YYYY-MM-DD:HH-MM}/{id}.{ext}`
+/// with the start in the panel's timezone. Credentials are encoded
+/// like the live URL's and the result must never be logged or sent
+/// to the frontend — it goes to the loopback proxy only.
+#[allow(clippy::too_many_arguments)] // mirrors xtream_live_url plus duration/start/timezone
+fn xtream_timeshift_url(
+    server: &str,
+    username: &str,
+    password: &str,
+    duration_mins: u32,
+    start_utc: i64,
+    timezone: Option<&str>,
+    stream_id: i64,
+    ext: &str,
+) -> String {
+    format!(
+        "{server}/timeshift/{}/{}/{duration_mins}/{}/{stream_id}.{ext}",
+        enc(username),
+        enc(password),
+        format_server_time(start_utc, timezone)
+    )
+}
+
+/// The panel timezone for a playlist: the stored `server_timezone`
+/// (filled by add / edit / refresh), else one best-effort
+/// `get_account_info` fetch for playlists stored before it was
+/// recorded. Failure is not fatal — the caller falls back to UTC.
+/// The fetched value is not persisted here; the next refresh stores
+/// it through the normal path.
+async fn playlist_timezone(client: &reqwest::Client, pl: &IptvPlaylist) -> Option<String> {
+    if let Some(tz) = pl.server_timezone.as_deref() {
+        if !tz.trim().is_empty() {
+            return Some(tz.to_string());
+        }
+    }
+    let server = normalize_xtream_server(&pl.url);
+    let body = fetch_text(
+        client,
+        &xtream_api_url(&server, "get_account_info", &pl.username, &pl.password),
+        &playlist_ua(pl),
+    )
+    .await
+    .ok()?;
+    let acct = parse_xtream_account(&body).ok()?;
+    if acct.timezone.trim().is_empty() {
+        None
+    } else {
+        Some(acct.timezone)
+    }
+}
+
+/// Parse a catch-up EPG body. `get_simple_data_table` normally
+/// returns the same `{"epg_listings": [...]}` shape as
+/// `get_short_epg` (base64 title/description included); a few
+/// panels return the bare array. Both are accepted.
+fn parse_catchup_body(body: &str) -> Result<Vec<EpgProgram>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "server did not return a valid guide".to_string())?;
+    if let Some(arr) = value.as_array() {
+        return Ok(epg_programs_from_listings(arr));
+    }
+    parse_short_epg(body)
+}
+
+/// Convert raw EPG programmes to catch-up rows: past (already
+/// started, including the programme currently airing — playing it
+/// from its start is the point of catch-up), inside the archive
+/// window, newest first. Missing timestamps fall back to the
+/// wall-clock strings; a missing end falls back to the next
+/// programme's start, then to one hour. Duplicates (panels repeat
+/// rows across the simple-table / short-EPG boundary) collapse.
+fn catchup_from_epg(
+    progs: Vec<EpgProgram>,
+    now_utc: i64,
+    window_days: Option<u32>,
+    timezone: Option<&str>,
+) -> Vec<CatchupProgram> {
+    let mut rows: Vec<CatchupProgram> = progs
+        .into_iter()
+        .filter_map(|p| {
+            let start = if p.start_timestamp > 0 {
+                p.start_timestamp
+            } else {
+                parse_server_local(&p.start, timezone)?
+            };
+            let end = if p.end_timestamp > 0 {
+                p.end_timestamp
+            } else {
+                parse_server_local(&p.end, timezone).unwrap_or(0)
+            };
+            Some(CatchupProgram {
+                title: p.title,
+                start_utc: start,
+                end_utc: end,
+                description: p.description,
+            })
+        })
+        .collect();
+    rows.sort_by_key(|r| (r.start_utc, r.end_utc));
+    // Fill a missing/implausible end from the next start.
+    for i in 0..rows.len() {
+        if rows[i].end_utc <= rows[i].start_utc {
+            let next = rows.get(i + 1).map(|r| r.start_utc).unwrap_or(0);
+            rows[i].end_utc = if next > rows[i].start_utc {
+                next
+            } else {
+                rows[i].start_utc + 3600
+            };
+        }
+    }
+    let cutoff = window_days.map(|d| now_utc - i64::from(d) * 86_400);
+    let mut out: Vec<CatchupProgram> = Vec::new();
+    for row in rows {
+        if row.start_utc >= now_utc {
+            continue; // not started yet — not catch-up
+        }
+        if let Some(cutoff) = cutoff {
+            if row.start_utc < cutoff {
+                continue; // older than the archive window
+            }
+        }
+        if out.iter().any(|r: &CatchupProgram| {
+            r.start_utc == row.start_utc && r.end_utc == row.end_utc && r.title == row.title
+        }) {
+            continue;
+        }
+        out.push(row);
+    }
+    out.sort_by_key(|r| (std::cmp::Reverse(r.start_utc), std::cmp::Reverse(r.end_utc)));
+    // A simple data table can carry weeks of rows; the UI list
+    // only needs the most recent stretch.
+    out.truncate(500);
+    out
+}
+
+/// Fetch past programmes for one channel: `get_simple_data_table`
+/// first (the full guide table, past included), falling back to
+/// `get_short_epg` with a large limit on panels that do not serve
+/// the simple table (HTTP error, unparseable body, or an empty
+/// listing). If the simple table answered with data it is
+/// authoritative even when every row filters out (all future /
+/// all older than the window). Both failing is an error; the
+/// simple table succeeding empty while the fallback fails is an
+/// empty list, not an error.
+async fn fetch_catchup_programs(
+    client: &reqwest::Client,
+    pl: &IptvPlaylist,
+    stream_id: i64,
+    now_utc: i64,
+    window_days: Option<u32>,
+) -> Result<Vec<CatchupProgram>, String> {
+    let server = normalize_xtream_server(&pl.url);
+    let ua = playlist_ua(pl);
+    let timezone = playlist_timezone(client, pl).await;
+    let tz = timezone.as_deref();
+
+    let mut url = xtream_api_url(&server, "get_simple_data_table", &pl.username, &pl.password);
+    url.push_str(&format!("&stream_id={stream_id}"));
+    let simple = match fetch_text(client, &url, &ua).await {
+        Ok(body) => parse_catchup_body(&body),
+        Err(e) => Err(e),
+    };
+    match simple {
+        Ok(progs) if !progs.is_empty() => Ok(catchup_from_epg(progs, now_utc, window_days, tz)),
+        Ok(_) => {
+            // Empty listing: try the fallback, but an empty guide
+            // is a valid answer if the fallback also fails.
+            match fetch_short_epg_large(client, &server, &ua, pl, stream_id).await {
+                Ok(progs) => Ok(catchup_from_epg(progs, now_utc, window_days, tz)),
+                Err(_) => Ok(Vec::new()),
+            }
+        }
+        Err(_) => {
+            let progs = fetch_short_epg_large(client, &server, &ua, pl, stream_id)
+                .await
+                .map_err(|e| format!("catch-up guide failed: {e}"))?;
+            Ok(catchup_from_epg(progs, now_utc, window_days, tz))
+        }
+    }
+}
+
+/// `get_short_epg` with a limit large enough to reach back into
+/// the archive on panels that honour it (the now/next call uses
+/// limit=10; panels that cap the limit simply return what they
+/// return, and the window filter still applies).
+async fn fetch_short_epg_large(
+    client: &reqwest::Client,
+    server: &str,
+    ua: &str,
+    pl: &IptvPlaylist,
+    stream_id: i64,
+) -> Result<Vec<EpgProgram>, String> {
+    let mut url = xtream_api_url(server, "get_short_epg", &pl.username, &pl.password);
+    url.push_str(&format!("&stream_id={stream_id}&limit=200"));
+    let body = fetch_text(client, &url, ua).await?;
+    parse_catchup_body(&body)
+}
+
+/// Past programmes for one archive channel, newest first:
+/// `[{ title, startUtc, endUtc, description }]`. M3U playlists have
+/// no panel archive and return an empty list (not an error), as
+/// does a channel the panel marks `tv_archive` off. `stream_id`
+/// accepts the catalog id (`"live-42"`) or the bare number.
+#[tauri::command]
+pub async fn iptv_catchup_programs(
+    state: State<'_, crate::AppState>,
+    playlist_id: String,
+    stream_id: String,
+) -> Result<Vec<CatchupProgram>, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    let pl = playlists
+        .iter()
+        .find(|p| p.id == playlist_id)
+        .ok_or_else(|| "no playlist with that id".to_string())?
+        .clone();
+    if pl.kind != "xtream" {
+        return Ok(Vec::new());
+    }
+    if !pl.enabled {
+        return Err("this playlist is turned off — turn it on to use catch-up".to_string());
+    }
+    let sid = parse_stream_id_arg(&stream_id)?;
+    // Channel archive facts from the cached catalog when present:
+    // a channel the panel says has no archive returns empty
+    // without an API call. A cold catalog (restart race) still
+    // tries the panel — the frontend only offers catch-up on
+    // `hasArchive` rows it saw in browse.
+    let channel = find_cached_item(&state, &playlist_id, "live", &format!("live-{sid}"));
+    if let Some(ch) = &channel {
+        if !ch.has_archive {
+            return Ok(Vec::new());
+        }
+    }
+    let window = archive_window_days(&pl, channel.as_ref());
+    fetch_catchup_programs(&state.api.client(), &pl, sid, now_secs() as i64, window).await
+}
+
+/// Play one catch-up programme from `start_utc` for
+/// `duration_mins`: builds the panel timeshift URL (start in the
+/// panel's timezone, extension from the playlist's stream type
+/// resolved against the panel's advertised formats) and registers
+/// a loopback proxy session exactly like `iptv_resolve_channel`.
+/// The kind comes from the extension only — sniffing would GET
+/// the timeshift stream and burn a connection slot before the
+/// player even opens. Returns the same snake_case `ResolveResult`
+/// shape, with `stream_type: "catchup"`.
+#[tauri::command]
+pub async fn iptv_resolve_catchup(
+    state: State<'_, crate::AppState>,
+    playlist_id: String,
+    stream_id: String,
+    start_utc: i64,
+    duration_mins: u32,
+) -> Result<crate::resolve::ResolveResult, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    let pl = playlists
+        .iter()
+        .find(|p| p.id == playlist_id)
+        .ok_or_else(|| "no playlist with that id".to_string())?
+        .clone();
+    if pl.kind != "xtream" {
+        return Err("catch-up needs an Xtream Codes playlist".to_string());
+    }
+    if !pl.enabled {
+        return Err("this playlist is turned off — turn it on to play it".to_string());
+    }
+    let sid = parse_stream_id_arg(&stream_id)?;
+    if duration_mins == 0 {
+        return Err("catch-up programme has no duration".to_string());
+    }
+    if start_utc <= 0 || start_utc > now_secs() as i64 {
+        return Err("that programme has not started yet".to_string());
+    }
+    let client = state.api.client();
+    let timezone = playlist_timezone(&client, &pl).await;
+    let server = normalize_xtream_server(&pl.url);
+    let ext = resolve_xtream_format(&pl.allowed_formats, &pl.stream_type);
+    let url = xtream_timeshift_url(
+        &server,
+        &pl.username,
+        &pl.password,
+        duration_mins,
+        start_utc,
+        timezone.as_deref(),
+        sid,
+        &ext,
+    );
+    let kind = if ext.eq_ignore_ascii_case("m3u8") {
+        StreamKind::Hls
+    } else if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mkv") {
+        StreamKind::Mp4
+    } else {
+        // "ts" and anything else a panel advertises for live:
+        // timeshift serves the same raw TS as the live endpoint.
+        StreamKind::Ts
+    };
+    let title = find_cached_item(&state, &playlist_id, "live", &format!("live-{sid}"))
+        .map(|ch| ch.name)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Catch-up".to_string());
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), playlist_ua(&pl));
+    let (proxy_url, _token) = hls::register_session(&state.proxy, url, headers, kind.clone(), None);
+    Ok(crate::resolve::ResolveResult {
+        proxy_url,
+        title,
+        stream_type: "catchup".to_string(),
+        kind: kind.as_str().to_string(),
+        drm: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-item latency + host health (iptv_ping).
+//
+// One TCP connect per distinct stream host:port, timed. No bytes
+// are sent and the socket is dropped immediately, so no HTTP
+// request reaches the panel and no Xtream connection slot is
+// consumed (slots count stream sessions, not bare TCP connects).
+// Xtream items all share the panel host, so a whole playlist is
+// one measurement; M3U items measure their own stream URL's host.
+// Health is host-level only: a completed connect is `online`, a
+// connection refused by every resolved address is `offline`, and
+// DNS failures / timeouts stay `unknown` (inconclusive — a slow or
+// filtered host is not proof the channel is dead, and the channel
+// itself is never fetched). Results (including unknowns) are
+// cached for five minutes so re-rendering a channel list does not
+// re-probe. The probe is a direct TCP connect and does not follow
+// the app's proxy settings, so with a user proxy enabled it does
+// not run at all and reports unknown rather than false-offlining
+// every channel on a proxy-only network.
+// ---------------------------------------------------------------------------
+
+/// A stream endpoint to probe: (host, port). Dedupe is by
+/// host:port — the same host on another port is another endpoint.
+type PingEndpoint = (String, u16);
+
+const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const PING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const PING_CONCURRENCY: usize = 8;
+/// Upper bound on ids measured per call; ids past it come back
+/// unknown. The UI asks for visible rows, so this only guards a
+/// pathological caller.
+const PING_MAX_IDS: usize = 2000;
+
+/// (host, port) of a stream/server URL, with the scheme's default
+/// port when none is written. `None` for an unparseable URL or a
+/// URL with no host.
+fn endpoint_of_url(raw: &str) -> Option<PingEndpoint> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    // `host_str` keeps the brackets on an IPv6 literal ("[::1]");
+    // the resolver wants the bare address.
+    let host = url
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = url.port_or_known_default()?;
+    Some((host, port))
+}
+
+/// Distinct endpoints across the requested items, first-seen
+/// order — the dedupe that makes an Xtream playlist one probe.
+fn dedupe_endpoints(items: &[(String, Option<PingEndpoint>)]) -> Vec<PingEndpoint> {
+    let mut out: Vec<PingEndpoint> = Vec::new();
+    for (_, ep) in items {
+        if let Some(ep) = ep {
+            if !out.contains(ep) {
+                out.push(ep.clone());
+            }
+        }
+    }
+    out
+}
+
+type PingCache = HashMap<PingEndpoint, (std::time::Instant, Option<u32>, crate::net::Health)>;
+
+fn ping_cache() -> &'static std::sync::Mutex<PingCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PingCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Cached (latency, health) for an endpoint inside the TTL,
+/// `None` on a miss/expiry.
+fn ping_cache_lookup(
+    cache: &mut PingCache,
+    ep: &PingEndpoint,
+    now: std::time::Instant,
+) -> Option<(Option<u32>, crate::net::Health)> {
+    let (at, ms, health) = cache.get(ep).copied()?;
+    if now.duration_since(at) < PING_CACHE_TTL {
+        Some((ms, health))
+    } else {
+        cache.remove(ep);
+        None
+    }
+}
+
+fn ping_cache_store(
+    cache: &mut PingCache,
+    ep: PingEndpoint,
+    ms: Option<u32>,
+    health: crate::net::Health,
+    now: std::time::Instant,
+) {
+    // Bound growth from one-off M3U hosts: sweep expired entries
+    // once the cache is large.
+    if cache.len() > 512 {
+        cache.retain(|_, (at, _, _)| now.duration_since(*at) < PING_CACHE_TTL);
+    }
+    cache.insert(ep, (now, ms, health));
+}
+
+/// Time one TCP connect to an endpoint and classify host health.
+/// DNS is resolved first and not timed (the badge is connect
+/// latency, not resolver speed); each resolved address is tried
+/// in order. The whole probe — DNS included — is capped at
+/// `PING_TIMEOUT`. No bytes are sent. Connected = online;
+/// refused by every address = offline; anything else (DNS
+/// failure, timeout, other errors) = unknown.
+async fn measure_endpoint(ep: PingEndpoint) -> (Option<u32>, crate::net::Health) {
+    use crate::net::Health;
+    let probe = async {
+        let addrs: Vec<std::net::SocketAddr> =
+            match tokio::net::lookup_host((ep.0.as_str(), ep.1)).await {
+                Ok(addrs) => addrs.collect(),
+                Err(_) => return (None, Health::Unknown),
+            };
+        if addrs.is_empty() {
+            return (None, Health::Unknown);
+        }
+        let started = std::time::Instant::now();
+        let mut all_refused = true;
+        for addr in addrs {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(_stream) => {
+                    let ms = started.elapsed().as_millis() as u32;
+                    // Sub-millisecond (loopback/LAN) reads as 1, not
+                    // a badge that looks broken at "0 ms".
+                    return (Some(ms.max(1)), Health::Online);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
+                Err(_) => all_refused = false,
+            }
+        }
+        if all_refused {
+            (None, Health::Offline)
+        } else {
+            (None, Health::Unknown)
+        }
+    };
+    tokio::time::timeout(PING_TIMEOUT, probe)
+        .await
+        .unwrap_or((None, Health::Unknown))
+}
+
+/// Latency + host health per requested item id, in request order
+/// (duplicates included): `[{ id, ms, health, streams: [] }]`,
+/// `health: "unknown"` / `ms: null` when inconclusive — the probe
+/// timed out, or (M3U) the item is not in the cached catalog /
+/// its URL has no host, or a user proxy is enabled (direct TCP
+/// would bypass it). Xtream items probe the panel host (no
+/// catalog needed); M3U items probe their stream URL's host (so
+/// the catalog must be cached, which browse guarantees; a cold
+/// catalog yields unknown, never a surprise re-fetch).
+#[tauri::command]
+pub async fn iptv_ping(
+    state: State<'_, crate::AppState>,
+    playlist_id: String,
+    item_ids: Vec<String>,
+) -> Result<Vec<crate::net::ChannelLatency>, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    let pl = playlists
+        .iter()
+        .find(|p| p.id == playlist_id)
+        .ok_or_else(|| "no playlist with that id".to_string())?
+        .clone();
+
+    // Endpoint per requested id (past PING_MAX_IDS: unknown).
+    let mut items: Vec<(String, Option<PingEndpoint>)> = Vec::with_capacity(item_ids.len());
+    if pl.kind == "xtream" {
+        let ep = endpoint_of_url(&normalize_xtream_server(&pl.url));
+        for (i, id) in item_ids.iter().enumerate() {
+            items.push((id.clone(), if i < PING_MAX_IDS { ep.clone() } else { None }));
+        }
+    } else {
+        let wanted: std::collections::HashSet<&str> = item_ids
+            .iter()
+            .take(PING_MAX_IDS)
+            .map(|s| s.as_str())
+            .collect();
+        let by_id: HashMap<String, Option<PingEndpoint>> =
+            with_catalog(&state, &playlist_id, false, |cat| {
+                cat.channels
+                    .iter()
+                    .filter(|c| wanted.contains(c.id.as_str()))
+                    .map(|c| (c.id.clone(), endpoint_of_url(&c.url)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (i, id) in item_ids.iter().enumerate() {
+            let ep = if i < PING_MAX_IDS {
+                by_id.get(id).cloned().flatten()
+            } else {
+                None
+            };
+            items.push((id.clone(), ep));
+        }
+    }
+
+    // One measurement per distinct endpoint, cache first.
+    let endpoints = dedupe_endpoints(&items);
+    // A user proxy makes direct-TCP classification meaningless
+    // (it bypasses the proxy): report unknown without probing.
+    if crate::net::proxy_enabled(&state.cache_dir) {
+        return Ok(item_ids
+            .into_iter()
+            .map(|id| crate::net::ChannelLatency::host(id, None, crate::net::Health::Unknown))
+            .collect());
+    }
+    let mut results: HashMap<PingEndpoint, (Option<u32>, crate::net::Health)> = HashMap::new();
+    let mut misses: Vec<PingEndpoint> = Vec::new();
+    {
+        let now = std::time::Instant::now();
+        if let Ok(mut cache) = ping_cache().lock() {
+            for ep in &endpoints {
+                match ping_cache_lookup(&mut cache, ep, now) {
+                    Some(outcome) => {
+                        results.insert(ep.clone(), outcome);
+                    }
+                    None => misses.push(ep.clone()),
+                }
+            }
+        } else {
+            misses = endpoints.clone();
+        }
+    }
+    if !misses.is_empty() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(PING_CONCURRENCY));
+        let mut tasks = tokio::task::JoinSet::new();
+        for ep in misses {
+            let semaphore = std::sync::Arc::clone(&semaphore);
+            tasks.spawn(async move {
+                // A closed semaphore cannot happen (never closed);
+                // if it did, measuring anyway beats no badge.
+                let _permit = semaphore.acquire_owned().await.ok();
+                let outcome = measure_endpoint(ep.clone()).await;
+                (ep, outcome)
+            });
+        }
+        let now = std::time::Instant::now();
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok((ep, (ms, health))) = joined {
+                if let Ok(mut cache) = ping_cache().lock() {
+                    ping_cache_store(&mut cache, ep.clone(), ms, health, now);
+                }
+                results.insert(ep, (ms, health));
+            }
+        }
+    }
+
+    Ok(items
+        .into_iter()
+        .map(|(id, ep)| {
+            let (ms, health) = ep
+                .and_then(|ep| results.get(&ep).copied())
+                .unwrap_or((None, crate::net::Health::Unknown));
+            crate::net::ChannelLatency::host(id, ms, health)
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Global search across imported playlists (search_iptv).
+// ---------------------------------------------------------------------------
+
+/// Case-insensitive substring test. `needle_lower` must already be
+/// lowercased. The common case (ASCII query) scans bytes without
+/// allocating — ASCII bytes never occur inside a multi-byte UTF-8
+/// sequence, so byte windows are safe on any haystack. A non-ASCII
+/// query falls back to lowercasing the haystack.
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+/// Case-insensitive prefix test (same rules as `contains_ci`).
+fn starts_with_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        haystack
+            .as_bytes()
+            .get(..needle_lower.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()))
+    } else {
+        haystack.to_lowercase().starts_with(needle_lower)
+    }
+}
+
+const SEARCH_MAX_HITS: usize = 50;
+
+/// Scan catalogs for a name substring, case-insensitive. Prefix
+/// matches rank before mid-name matches; within a tier, playlist
+/// order then catalog order (channels, movies, series) is kept.
+/// Capped at 50 hits. Pure over the given catalogs so it is
+/// unit-testable without `AppState`.
+fn search_in_catalogs(catalogs: &[(&str, &str, &IptvCatalog)], query: &str) -> Vec<IptvSearchHit> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut prefix: Vec<IptvSearchHit> = Vec::new();
+    let mut substring: Vec<IptvSearchHit> = Vec::new();
+    'outer: for (playlist_id, playlist_name, catalog) in catalogs {
+        for item in catalog
+            .channels
+            .iter()
+            .chain(catalog.movies.iter())
+            .chain(catalog.series.iter())
+        {
+            if starts_with_ci(&item.name, &needle) {
+                if prefix.len() < SEARCH_MAX_HITS {
+                    prefix.push(IptvSearchHit {
+                        playlist_id: playlist_id.to_string(),
+                        playlist_name: playlist_name.to_string(),
+                        item_id: item.id.clone(),
+                        kind: item.kind.clone(),
+                        name: item.name.clone(),
+                        group: item.group.clone(),
+                    });
+                    if prefix.len() >= SEARCH_MAX_HITS {
+                        break 'outer;
+                    }
+                }
+            } else if substring.len() < SEARCH_MAX_HITS && contains_ci(&item.name, &needle) {
+                substring.push(IptvSearchHit {
+                    playlist_id: playlist_id.to_string(),
+                    playlist_name: playlist_name.to_string(),
+                    item_id: item.id.clone(),
+                    kind: item.kind.clone(),
+                    name: item.name.clone(),
+                    group: item.group.clone(),
+                });
+            }
+        }
+    }
+    prefix.extend(substring);
+    prefix.truncate(SEARCH_MAX_HITS);
+    prefix
+}
+
+/// Search every imported playlist's cached catalog (channels +
+/// movies + series) by name substring, case-insensitive, cap 50,
+/// prefix matches first. Only catalogs already in memory are
+/// scanned — a playlist that has not been browsed/refreshed since
+/// launch (or whose catalog was never fetched) is skipped rather
+/// than fetched, so search stays instant and never surprises the
+/// panel; opening the playlist once makes it searchable. Disabled
+/// playlists are skipped (their hits could not play). A stale
+/// catalog (past the browse TTL) still counts: the names are
+/// right, and resolve re-fetches before playing.
+#[tauri::command]
+pub async fn search_iptv(
+    state: State<'_, crate::AppState>,
+    query: String,
+) -> Result<Vec<IptvSearchHit>, String> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let playlists = load_playlists(&state.cache_dir);
+    let cache = match state.iptv_catalogs.lock() {
+        Ok(c) => c,
+        Err(_) => return Ok(Vec::new()),
+    };
+    // Playlist (stored) order, enabled only, cached catalogs only;
+    // the scan runs under the lock and clones only the hit rows.
+    let catalogs: Vec<(&str, &str, &IptvCatalog)> = playlists
+        .iter()
+        .filter(|pl| pl.enabled)
+        .filter_map(|pl| {
+            cache
+                .get(&pl.id)
+                .map(|(cat, _)| (pl.id.as_str(), pl.title.as_str(), cat))
+        })
+        .collect();
+    Ok(search_in_catalogs(&catalogs, &query))
+}
+
+#[cfg(test)]
+mod catchup_ping_search_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    fn item(id: &str, name: &str, kind: &str, group: &str) -> IptvChannel {
+        IptvChannel {
+            id: id.to_string(),
+            name: name.to_string(),
+            logo: String::new(),
+            group: group.to_string(),
+            url: String::new(),
+            user_agent: String::new(),
+            referrer: String::new(),
+            stream_id: None,
+            epg_id: String::new(),
+            container_ext: String::new(),
+            direct_source: String::new(),
+            kind: kind.to_string(),
+            has_archive: false,
+            archive_days: 0,
+        }
+    }
+
+    #[test]
+    fn archive_fields_parse_from_live_streams() {
+        let live = serde_json::json!([
+            {"name": "A", "stream_id": 1, "category_id": "1",
+             "tv_archive": 1, "tv_archive_duration": 7},
+            {"name": "B", "stream_id": 2, "category_id": "1",
+             "tv_archive": "1", "tv_archive_duration": "3"},
+            {"name": "C", "stream_id": 3, "category_id": "1",
+             "tv_archive": true, "tv_archive_duration": 14.0},
+            {"name": "D", "stream_id": 4, "category_id": "1",
+             "tv_archive": 0, "tv_archive_duration": 7},
+            {"name": "E", "stream_id": 5, "category_id": "1",
+             "tv_archive": "false", "tv_archive_duration": -2},
+            {"name": "F", "stream_id": 6, "category_id": "1"},
+            {"name": "G", "stream_id": 7, "category_id": "1",
+             "tv_archive": 1, "tv_archive_duration": 999}
+        ])
+        .to_string();
+        let chans = parse_xtream_live(&live, &HashMap::new()).expect("parses");
+        let got: Vec<(bool, u32)> = chans
+            .iter()
+            .map(|c| (c.has_archive, c.archive_days))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (true, 7),
+                (true, 3),
+                (true, 14),
+                (false, 7),
+                (false, 0),  // negative duration clamps to unknown
+                (false, 0),  // fields absent entirely
+                (true, 365)  // absurd duration clamps
+            ]
+        );
+        // The frontend view carries the camelCase contract names.
+        let view = serde_json::to_value(chans[0].to_view()).expect("view serializes");
+        assert_eq!(view["hasArchive"], serde_json::json!(true));
+        assert_eq!(view["archiveDays"], serde_json::json!(7));
+        // Movies / series / M3U items never claim an archive.
+        let vod = serde_json::json!([
+            {"name": "Film", "stream_id": 7, "category_id": "1",
+             "container_extension": "mp4", "tv_archive": 1, "tv_archive_duration": 7}
+        ])
+        .to_string();
+        let movies = parse_xtream_vod(&vod, &HashMap::new()).expect("parses");
+        assert!(!movies[0].has_archive && movies[0].archive_days == 0);
+    }
+
+    #[test]
+    fn archive_window_takes_the_smaller_known_bound() {
+        let mut pl = free_iptv_playlist(0);
+        pl.kind = "xtream".to_string();
+        let mut ch = item("live-1", "A", "live", "Sports");
+        ch.has_archive = true;
+        // Neither known ("auto" + panel silent): unbounded.
+        pl.archive_duration = "auto".to_string();
+        ch.archive_days = 0;
+        assert_eq!(archive_window_days(&pl, Some(&ch)), None);
+        // Channel only / setting only.
+        ch.archive_days = 7;
+        assert_eq!(archive_window_days(&pl, Some(&ch)), Some(7));
+        pl.archive_duration = "3".to_string();
+        ch.archive_days = 0;
+        assert_eq!(archive_window_days(&pl, Some(&ch)), Some(3));
+        // Both known: the smaller wins either way round.
+        ch.archive_days = 7;
+        assert_eq!(archive_window_days(&pl, Some(&ch)), Some(3));
+        pl.archive_duration = "14".to_string();
+        assert_eq!(archive_window_days(&pl, Some(&ch)), Some(7));
+        // No channel row (cold catalog): the setting alone bounds.
+        assert_eq!(archive_window_days(&pl, None), Some(14));
+    }
+
+    #[test]
+    fn stream_id_arg_accepts_catalog_id_and_bare_number() {
+        assert_eq!(parse_stream_id_arg("live-42").unwrap(), 42);
+        assert_eq!(parse_stream_id_arg("42").unwrap(), 42);
+        assert_eq!(parse_stream_id_arg(" 42 ").unwrap(), 42);
+        assert!(parse_stream_id_arg("live-").is_err());
+        assert!(parse_stream_id_arg("sky1").is_err());
+    }
+
+    #[test]
+    fn civil_date_roundtrip() {
+        for (y, m, d) in [
+            (1970, 1, 1),
+            (2024, 2, 29),
+            (2026, 12, 4),
+            (2000, 3, 1),
+            (1999, 12, 31),
+        ] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(weekday_from_days(0), 4); // Thursday
+    }
+
+    #[test]
+    fn timezone_offsets_and_dst_rules() {
+        // 2026-12-04 12:00 UTC and 2026-07-04 12:00 UTC.
+        let winter = 1_796_385_600;
+        let summer = 1_783_166_400;
+        // Fixed zones.
+        assert_eq!(timezone_offset_secs("Asia/Dhaka", winter), Some(6 * 3600));
+        assert_eq!(
+            timezone_offset_secs("Asia/Kathmandu", winter),
+            Some(5 * 3600 + 2700)
+        );
+        assert_eq!(timezone_offset_secs("UTC", winter), Some(0));
+        assert_eq!(timezone_offset_secs("UTC+6", winter), Some(6 * 3600));
+        assert_eq!(
+            timezone_offset_secs("GMT-05:30", winter),
+            Some(-(5 * 3600 + 1800))
+        );
+        assert_eq!(timezone_offset_secs("+06:00", winter), Some(6 * 3600));
+        // Etc/GMT signs are inverted (POSIX style).
+        assert_eq!(timezone_offset_secs("Etc/GMT-3", winter), Some(3 * 3600));
+        assert_eq!(timezone_offset_secs("Etc/GMT+5", winter), Some(-5 * 3600));
+        // EU/UK DST.
+        assert_eq!(timezone_offset_secs("Europe/London", winter), Some(0));
+        assert_eq!(timezone_offset_secs("Europe/London", summer), Some(3600));
+        assert_eq!(timezone_offset_secs("Europe/Paris", winter), Some(3600));
+        assert_eq!(timezone_offset_secs("Europe/Paris", summer), Some(2 * 3600));
+        // 2026-03-29: clocks go forward 01:00 UTC in London.
+        assert_eq!(
+            timezone_offset_secs("Europe/London", 1_774_744_200),
+            Some(0)
+        );
+        assert_eq!(
+            timezone_offset_secs("Europe/London", 1_774_747_800),
+            Some(3600)
+        );
+        // US DST, incl. the 2026-03-08 spring-forward morning
+        // (06:30 UTC = 01:30 EST, 07:30 UTC = 03:30 EDT).
+        assert_eq!(
+            timezone_offset_secs("America/New_York", winter),
+            Some(-5 * 3600)
+        );
+        assert_eq!(
+            timezone_offset_secs("America/New_York", summer),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            timezone_offset_secs("America/New_York", 1_772_951_400),
+            Some(-5 * 3600)
+        );
+        assert_eq!(
+            timezone_offset_secs("America/New_York", 1_772_955_000),
+            Some(-4 * 3600)
+        );
+        // Southern hemisphere: Sydney is on DST in December.
+        assert_eq!(
+            timezone_offset_secs("Australia/Sydney", winter),
+            Some(11 * 3600)
+        );
+        assert_eq!(
+            timezone_offset_secs("Australia/Sydney", summer),
+            Some(10 * 3600)
+        );
+        assert_eq!(
+            timezone_offset_secs("Pacific/Auckland", winter),
+            Some(13 * 3600)
+        );
+        // Unknown names are reported, not guessed.
+        assert_eq!(timezone_offset_secs("Mars/Olympus", winter), None);
+        assert_eq!(timezone_offset_secs("", winter), None);
+    }
+
+    #[test]
+    fn timeshift_url_uses_server_timezone_wall_clock() {
+        // 2026-12-04 12:00 UTC.
+        let start = 1_796_385_600;
+        let url = xtream_timeshift_url(
+            "http://panel.example.com:8080",
+            "u@x",
+            "p@ss",
+            60,
+            start,
+            Some("Asia/Dhaka"),
+            42,
+            "ts",
+        );
+        assert_eq!(
+            url,
+            "http://panel.example.com:8080/timeshift/u%40x/p%40ss/60/2026-12-04:18-00/42.ts"
+        );
+        // London in summer is UTC+1; in winter UTC.
+        assert_eq!(
+            format_server_time(1_783_166_400, Some("Europe/London")),
+            "2026-07-04:13-00"
+        );
+        assert_eq!(
+            format_server_time(start, Some("Europe/London")),
+            "2026-12-04:12-00"
+        );
+        // Date rolls over east of UTC late in the day.
+        assert_eq!(
+            format_server_time(start, Some("Pacific/Auckland")),
+            "2026-12-05:01-00"
+        );
+        // Missing / unknown timezone falls back to UTC.
+        assert_eq!(format_server_time(start, None), "2026-12-04:12-00");
+        assert_eq!(
+            format_server_time(start, Some("Mars/Olympus")),
+            "2026-12-04:12-00"
+        );
+        // Wall-clock strings parse back to the same instant.
+        assert_eq!(
+            parse_server_local("2026-07-04 13:00:00", Some("Europe/London")),
+            Some(1_783_166_400)
+        );
+        assert_eq!(
+            parse_server_local("2026-12-04 18:00", Some("Asia/Dhaka")),
+            Some(start)
+        );
+        assert_eq!(parse_server_local("not a date", None), None);
+    }
+
+    #[test]
+    fn catchup_conversion_filters_sorts_and_dedupes() {
+        let now = 1_796_385_600; // 2026-12-04 12:00 UTC
+        let prog = |title: &str, start: i64, end: i64| EpgProgram {
+            title: title.to_string(),
+            description: String::new(),
+            start: String::new(),
+            end: String::new(),
+            start_timestamp: start,
+            end_timestamp: end,
+        };
+        let rows = catchup_from_epg(
+            vec![
+                prog("Future", now + 3600, now + 7200),
+                prog("Too old", now - 10 * 86_400, now - 10 * 86_400 + 3600),
+                prog("Earlier", now - 7200, now - 3600),
+                prog("Current", now - 1800, now + 1800),
+                prog("Earlier", now - 7200, now - 3600), // duplicate row
+                prog("No end", now - 10_800, 0),
+            ],
+            now,
+            Some(7),
+            Some("UTC"),
+        );
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        // Newest first; future + out-of-window dropped; the
+        // currently-airing programme is included; duplicates gone.
+        assert_eq!(titles, vec!["Current", "Earlier", "No end"]);
+        // Missing end filled from the next programme's start.
+        assert_eq!(rows[2].end_utc, now - 7200);
+        // No window bound: the old programme survives.
+        let rows = catchup_from_epg(
+            vec![prog("Too old", now - 10 * 86_400, now - 10 * 86_400 + 3600)],
+            now,
+            None,
+            None,
+        );
+        assert_eq!(rows.len(), 1);
+        // Missing timestamps fall back to wall-clock strings in the
+        // panel timezone (18:00 Dhaka = 12:00 UTC = `now` - 2h here
+        // is 16:00 Dhaka).
+        let mut p = prog("String times", 0, 0);
+        p.start = "2026-12-04 16:00:00".to_string();
+        p.end = "2026-12-04 17:00:00".to_string();
+        let rows = catchup_from_epg(vec![p], now, Some(7), Some("Asia/Dhaka"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].start_utc, now - 7200);
+        assert_eq!(rows[0].end_utc, now - 3600);
+    }
+
+    // -- Fake panel -------------------------------------------------
+    //
+    // A loopback HTTP server answering `player_api.php` actions from
+    // a script. Fake credentials only; nothing here touches a real
+    // panel or a stored playlist.
+
+    fn fake_panel(script: Vec<(&'static str, u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake panel");
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { break };
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = req.lines().next().unwrap_or("").to_string();
+                seen.lock().unwrap().push(line.clone());
+                let (status, body) = script
+                    .iter()
+                    .find(|(needle, _, _)| line.contains(needle))
+                    .map(|(_, status, body)| (*status, body.clone()))
+                    .unwrap_or((404, "{}".to_string()));
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), requests)
+    }
+
+    fn fake_xtream_playlist(server: &str) -> IptvPlaylist {
+        let mut pl = free_iptv_playlist(0);
+        pl.kind = "xtream".to_string();
+        pl.url = server.to_string();
+        pl.username = "fake-user".to_string();
+        pl.password = "fake-pass".to_string();
+        pl.archive_duration = "auto".to_string();
+        pl.server_timezone = Some("Europe/London".to_string());
+        pl
+    }
+
+    fn epg_body(now: i64) -> String {
+        serde_json::json!({"epg_listings": [
+            {"title": B64.encode("Match Replay"),
+             "description": B64.encode("Full match"),
+             "start": "", "end": "",
+             "start_timestamp": now - 7200, "end_timestamp": now - 3600},
+            {"title": B64.encode("Future Show"),
+             "description": "",
+             "start": "", "end": "",
+             "start_timestamp": now + 3600, "end_timestamp": now + 7200},
+            {"title": "Ancient Show",
+             "description": "",
+             "start": "", "end": "",
+             "start_timestamp": now - 10 * 86_400,
+             "end_timestamp": now - 10 * 86_400 + 3600}
+        ]})
+        .to_string()
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client builds")
+    }
+
+    #[tokio::test]
+    async fn catchup_programs_from_fake_panel_simple_table() {
+        let now = 1_796_385_600;
+        let (server, requests) =
+            fake_panel(vec![("action=get_simple_data_table", 200, epg_body(now))]);
+        let pl = fake_xtream_playlist(&server);
+        let rows = fetch_catchup_programs(&test_client(), &pl, 42, now, Some(7))
+            .await
+            .expect("programs fetch");
+        // Base64 decoded; future + out-of-window rows filtered.
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Match Replay");
+        assert_eq!(rows[0].description, "Full match");
+        assert_eq!(rows[0].start_utc, now - 7200);
+        assert_eq!(rows[0].end_utc, now - 3600);
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("action=get_simple_data_table"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[0].contains("stream_id=42"), "{}", seen[0]);
+    }
+
+    #[tokio::test]
+    async fn catchup_programs_fall_back_to_short_epg() {
+        let now = 1_796_385_600;
+        // Panel does not serve the simple table (404); the large-
+        // limit short EPG answers instead.
+        let (server, requests) = fake_panel(vec![
+            ("action=get_simple_data_table", 404, "{}".to_string()),
+            ("action=get_short_epg", 200, epg_body(now)),
+        ]);
+        let pl = fake_xtream_playlist(&server);
+        let rows = fetch_catchup_programs(&test_client(), &pl, 42, now, Some(7))
+            .await
+            .expect("fallback fetch");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Match Replay");
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].contains("action=get_short_epg"), "{}", seen[1]);
+        assert!(seen[1].contains("limit=200"), "{}", seen[1]);
+    }
+
+    #[tokio::test]
+    async fn catchup_programs_errors_never_carry_credentials() {
+        let now = 1_796_385_600;
+        let (server, _requests) = fake_panel(vec![
+            ("action=get_simple_data_table", 500, "{}".to_string()),
+            ("action=get_short_epg", 500, "{}".to_string()),
+        ]);
+        let pl = fake_xtream_playlist(&server);
+        let err = fetch_catchup_programs(&test_client(), &pl, 42, now, Some(7))
+            .await
+            .expect_err("both failing is an error");
+        assert!(err.contains("catch-up guide failed"), "{err}");
+        assert!(!err.contains("fake-pass"), "password leaked: {err}");
+        assert!(!err.contains("127.0.0.1"), "panel URL leaked: {err}");
+        // Simple table empty + fallback failing = empty list.
+        let (server, _requests) = fake_panel(vec![
+            (
+                "action=get_simple_data_table",
+                200,
+                "{\"epg_listings\": []}".to_string(),
+            ),
+            ("action=get_short_epg", 500, "{}".to_string()),
+        ]);
+        let pl = fake_xtream_playlist(&server);
+        let rows = fetch_catchup_programs(&test_client(), &pl, 42, now, Some(7))
+            .await
+            .expect("empty guide is not an error");
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn ping_endpoint_parsing_and_dedupe() {
+        assert_eq!(
+            endpoint_of_url("https://cdn.example.com/live/x.m3u8"),
+            Some(("cdn.example.com".to_string(), 443))
+        );
+        assert_eq!(
+            endpoint_of_url("http://panel.example.com:8080"),
+            Some(("panel.example.com".to_string(), 8080))
+        );
+        assert_eq!(
+            endpoint_of_url("http://[::1]:8080/x.ts"),
+            Some(("::1".to_string(), 8080))
+        );
+        assert_eq!(endpoint_of_url("not a url"), None);
+        assert_eq!(endpoint_of_url(""), None);
+        let a = ("a.example.com".to_string(), 8080);
+        let b = ("b.example.com".to_string(), 80);
+        let items = vec![
+            ("live-1".to_string(), Some(a.clone())),
+            ("live-2".to_string(), Some(a.clone())),
+            ("live-3".to_string(), Some(b.clone())),
+            ("live-4".to_string(), None),
+            ("live-5".to_string(), Some(a.clone())),
+        ];
+        // Same host:port measured once, first-seen order kept.
+        assert_eq!(dedupe_endpoints(&items), vec![a, b]);
+    }
+
+    #[test]
+    fn ping_cache_hits_expires_and_caches_failures() {
+        use crate::net::Health;
+        let mut cache: PingCache = HashMap::new();
+        let ep = ("a.example.com".to_string(), 8080);
+        let t0 = std::time::Instant::now();
+        assert_eq!(ping_cache_lookup(&mut cache, &ep, t0), None);
+        ping_cache_store(&mut cache, ep.clone(), Some(42), Health::Online, t0);
+        assert_eq!(
+            ping_cache_lookup(&mut cache, &ep, t0),
+            Some((Some(42), Health::Online))
+        );
+        let later = t0 + PING_CACHE_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(ping_cache_lookup(&mut cache, &ep, later), None);
+        // Offline/unknown outcomes are cached too (no re-probe
+        // storm on a dead host), then expire for the refresh.
+        ping_cache_store(&mut cache, ep.clone(), None, Health::Offline, t0);
+        assert_eq!(
+            ping_cache_lookup(&mut cache, &ep, t0),
+            Some((None, Health::Offline))
+        );
+        assert_eq!(ping_cache_lookup(&mut cache, &ep, later), None);
+    }
+
+    #[tokio::test]
+    async fn ping_measures_tcp_connect_without_http() {
+        // A listening socket completes the TCP handshake from its
+        // backlog; the probe sends nothing and drops the socket.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (ms, health) = measure_endpoint(("127.0.0.1".to_string(), port)).await;
+        assert!(ms.is_some_and(|v| v >= 1), "loopback connect: {ms:?}");
+        assert_eq!(health, crate::net::Health::Online);
+        drop(listener);
+        // Nothing listening any more: refused = host offline, and
+        // no fake latency number.
+        let (ms, health) = measure_endpoint(("127.0.0.1".to_string(), port)).await;
+        assert_eq!(ms, None);
+        assert_eq!(health, crate::net::Health::Offline);
+    }
+
+    #[test]
+    fn search_matches_prefix_first_across_kinds_and_playlists() {
+        let cat_a = IptvCatalog {
+            channels: vec![
+                item("live-1", "Sky Sports 1", "live", "Sports"),
+                item("live-2", "sky news", "live", "News"),
+                item("live-3", "Discovery", "live", "Docs"),
+            ],
+            movies: vec![item("movie-1", "The Sky Movie", "movie", "Films")],
+            series: vec![item("series-1", "Skyline", "series", "Drama")],
+        };
+        let cat_b = IptvCatalog {
+            channels: vec![item("live-9", "Sky Arts", "live", "Arts")],
+            movies: Vec::new(),
+            series: Vec::new(),
+        };
+        let catalogs = vec![("pl-a", "Panel A", &cat_a), ("pl-b", "Panel B", &cat_b)];
+        let hits = search_in_catalogs(&catalogs, "SKY");
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        // Prefix matches first (playlist + catalog order), then
+        // mid-name matches; case-insensitive throughout.
+        assert_eq!(
+            names,
+            vec![
+                "Sky Sports 1",
+                "sky news",
+                "Skyline",
+                "Sky Arts",
+                "The Sky Movie"
+            ]
+        );
+        assert_eq!(hits[0].playlist_id, "pl-a");
+        assert_eq!(hits[0].playlist_name, "Panel A");
+        assert_eq!(hits[0].item_id, "live-1");
+        assert_eq!(hits[0].kind, "live");
+        assert_eq!(hits[0].group, "Sports");
+        assert_eq!(hits[4].kind, "movie");
+        // Empty / blank query and no-match query are empty, and a
+        // group name alone does not match (name search only).
+        assert!(search_in_catalogs(&catalogs, "").is_empty());
+        assert!(search_in_catalogs(&catalogs, "   ").is_empty());
+        assert!(search_in_catalogs(&catalogs, "zzz").is_empty());
+        assert!(search_in_catalogs(&catalogs, "Docs").is_empty());
+        // Non-ASCII query matches case-insensitively too.
+        let cat_c = IptvCatalog {
+            channels: vec![item("live-1", "Café Life", "live", "Docs")],
+            movies: Vec::new(),
+            series: Vec::new(),
+        };
+        let hits = search_in_catalogs(&[("pl-c", "Panel C", &cat_c)], "café");
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn search_caps_at_fifty_hits() {
+        let cat = IptvCatalog {
+            channels: (0..60)
+                .map(|i| item(&format!("live-{i}"), &format!("Show {i}"), "live", "All"))
+                .collect(),
+            movies: Vec::new(),
+            series: Vec::new(),
+        };
+        let hits = search_in_catalogs(&[("pl", "Panel", &cat)], "show");
+        assert_eq!(hits.len(), SEARCH_MAX_HITS);
+        assert_eq!(hits[0].name, "Show 0");
     }
 }

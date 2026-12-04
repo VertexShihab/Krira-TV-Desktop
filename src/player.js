@@ -149,6 +149,38 @@
   const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
   const SPEED_MIN = 0.25, SPEED_MAX = 4, SPEED_STEP = 0.25, SPEED_FINE = 0.1;
 
+  // Buffer-size preference (Settings > Buffer size, localStorage
+  // 'vertex.bufferPref': low | balanced | high). BALANCED IS THE
+  // v0.4.2 CONFIG EXACTLY for every engine — HLS { maxBufferLength: 30,
+  // liveSyncDurationCount: 3 }, DASH liveDelay 12 / buffer 30+18,
+  // mpegts with NO config object at all (null below). Low trades
+  // cushion for a faster start / closer live edge; High trades start
+  // latency for a deeper cushion on slow connections. Read at attach
+  // time (P._bufferPref), so a settings change applies to the next
+  // stream; P.setBufferPref also nudges a running DASH/HLS buffer.
+  const BUFFER_PREF_KEY = 'vertex.bufferPref';
+  const BUFFER_PRESETS = {
+    low: {
+      hls: { maxBufferLength: 10, maxMaxBufferLength: 20, liveSyncDurationCount: 2 },
+      dash: { liveDelay: 6, bufferTimeAtTopQuality: 12, bufferTimeDefault: 8 },
+      mpegts: { enableStashBuffer: true, stashInitialSize: 128 * 1024 },
+    },
+    balanced: {
+      hls: { maxBufferLength: 30, liveSyncDurationCount: 3 },
+      dash: { liveDelay: 12, bufferTimeAtTopQuality: 30, bufferTimeDefault: 18 },
+      mpegts: null, // no config argument: the v0.4.2 createPlayer call
+    },
+    high: {
+      hls: { maxBufferLength: 60, maxMaxBufferLength: 120, liveSyncDurationCount: 5 },
+      dash: { liveDelay: 20, bufferTimeAtTopQuality: 60, bufferTimeDefault: 40 },
+      mpegts: { enableStashBuffer: true, stashInitialSize: 1024 * 1024 },
+    },
+  };
+  // Timeshift: resuming this close to the live position is not
+  // "behind live" in any way the user can see — just play on.
+  const BEHIND_LIVE_MIN_S = 4;
+  const ZAP_DIGIT_WINDOW_MS = 1500; // digit-entry window for channel numbers
+
   const fmt = (s) => {
     if (!isFinite(s) || s < 0) s = 0;
     const h = Math.floor(s / 3600);
@@ -260,6 +292,18 @@
     _recoverBackoffMs: { inplace: RECOVER_INPLACE_BACKOFF_MS, reresolve: RECOVER_RERESOLVE_BACKOFF_MS },
     _recoverWindowMs: RECOVER_WINDOW_MS,
     _stopping: false,      // intentional teardown: ignore <video> errors
+    bufferPref: 'balanced', // Settings buffer size (see BUFFER_PRESETS)
+    _attachSeq: 0,         // bumped per attach + teardown: stale vendor-load continuations abort
+    _mediaPosAt: 0,        // Date.now() of the last mediaSession position sync (1 s throttle)
+    _mediaPosKey: null,    // last position state sent (dedupe identical states)
+    _zapDigits: '',        // channel number being typed ('' = none)
+    _zapTimer: null,       // digit-entry window timer
+    _pausePoint: null,     // { t } live position where the user paused (timeshift)
+    _behindLive: false,    // playing behind the live position on purpose (timeshift)
+    _behindPaintedS: -1,   // last behind-live second painted (avoid per-frame text writes)
+    _badgeDims: '',        // last videoWidth x videoHeight the quality badge painted
+    _paintQueued: false,   // a rAF-coalesced _paintTime is already scheduled
+    _liveDelayS: 0,        // DASH liveDelay the current stream attached with (live-position maths)
   };
 
   /* ------------------------------ chrome / idle ------------------------------ */
@@ -392,6 +436,8 @@
     P._resetRecovery();
     P._userPaused = false;
     P._stopping = false;
+    P._resetTimeshift();
+    P._zapCancel();
     els.root.hidden = false;
     els.root.classList.remove('idle');
     P.mini = false;
@@ -403,7 +449,13 @@
     P._syncPlayerTitlebar(); // trimmed app bar above the player (P-01)
     els.title.textContent = ctx.title || '';
     els.sub.textContent = ctx.sub || '';
+    els.liveBadge.textContent = 'LIVE';
     els.liveBadge.hidden = !ctx.isLive;
+    P._hideQualityBadge(); // until the new stream reports its size
+    // OS media keys (SMTC / mediaSession): register for this open and
+    // name what is playing; close() hands the keys back.
+    P._mediaRegister();
+    P._mediaUpdate();
     // Live streams have no meaningful seek, but the seek row STAYS
     // visible (P-03): the time label reads LIVE and the track is
     // display-only — hiding the whole row hid the clock too (D-09).
@@ -435,6 +487,8 @@
     }
     P._stopPlayback();
     P._resetRecovery();
+    P._zapCancel();
+    P._mediaClear(); // hand the OS media keys back to the system
     P._loadInFlight = false;
     P._hideError();
     P.closeMenu();
@@ -450,6 +504,12 @@
 
   P._stopPlayback = function () {
     P._stopping = true;
+    // Invalidate any attach still waiting on its vendor script: a
+    // close / server switch during the load must not let the stale
+    // continuation construct an engine over the new stream.
+    P._attachSeq++;
+    P._resetTimeshift();
+    P._hideQualityBadge();
     if (P._recoverTimer) { clearTimeout(P._recoverTimer); P._recoverTimer = null; }
     P._pendingRecovery = null;
     clearTimeout(P._stallTimer);
@@ -827,6 +887,9 @@
           const raw = (resolveErr && resolveErr.message ? resolveErr.message : String(resolveErr || 'resolve failed'))
             .replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
           stream.failReason = raw.slice(0, 60) || 'resolve failed';
+      // A hard block proves this server offline right now; other
+      // failures keep the prior verdict (inconclusive).
+      if (/\b403\b|\b404\b|forbidden|not found/i.test(raw)) stream.health = 'offline';
         }
         if (P._isProgressing()) {
           // Old stream still playing: a failed re-resolve must not
@@ -956,6 +1019,9 @@
   P._watchdogTick = function () {
     const v = els.video;
     if (els.root.hidden) return;
+    // Behind-live indicator keeps counting while paused behind live
+    // (timeupdate stops when paused; this 2 s tick does not).
+    if (P._behindLive) P._paintBehindLive();
     // `ended` on a live stream is the same dead-stream state as the
     // EOF self-pause (mpegts.js sets both as the buffer drains) —
     // it must reach the backstop below, not early-return past it.
@@ -1128,7 +1194,11 @@
       try {
         if (v.seekable && v.seekable.length) drift = v.seekable.end(v.seekable.length - 1) - (v.currentTime || 0);
       } catch (_) { /* seekable is best-effort */ }
-      if (drift > 30) P._resyncLive();
+      // Timeshifted behind live on purpose: the drift is the user's
+      // chosen position, not a stall symptom — never re-sync it away.
+      // (Playing behind live advances normally, so this trip only
+      // fires on a REAL stall; trip 1 / trip 3 still apply.)
+      if (drift > 30 && !P._behindLive) P._resyncLive();
       P._toast('Buffering…');
       P._armStallTimer(20000);
     } else {
@@ -1246,16 +1316,22 @@
 
   // Next stream worth trying after a resolve failure: the next
   // AVAILABLE server in picker order, wrapping once, skipping servers
-  // already tried this open. -1 when none is left.
+  // already tried this open. Known-offline servers are tried only
+  // when no other available server is left (a probe verdict can be
+  // stale, so they are deprioritised, never removed). -1 when none
+  // is left.
   P._nextAvailableStream = function (fromIndex) {
     const streams = P.ctx ? P.ctx.streams : [];
     if (!streams.length) return -1;
     const tried = P._failoverTried || new Set();
-    for (let step = 1; step <= streams.length; step++) {
-      const i = (fromIndex + step) % streams.length;
-      if (tried.has(i)) continue;
-      if (streams[i] && streams[i].available === false) continue;
-      return i;
+    for (const skipOffline of [true, false]) {
+      for (let step = 1; step <= streams.length; step++) {
+        const i = (fromIndex + step) % streams.length;
+        if (tried.has(i)) continue;
+        if (streams[i] && streams[i].available === false) continue;
+        if (skipOffline && streams[i] && streams[i].health === 'offline') continue;
+        return i;
+      }
     }
     return -1;
   };
@@ -1266,14 +1342,14 @@
   P.resortStreams = function () {
     if (!P.ctx || !P.ctx.streams) return;
     const cur = P.ctx.streams[P.ctx.streamIndex];
+    const rank = (o) => (o.available === false ? 3
+      : o.health === 'offline' ? 2 : o.latencyMs != null ? 0 : 1);
     P.ctx.streams.sort((a, b) => {
-      const la = a.latencyMs, lb = b.latencyMs;
-      if (a.available === false && b.available !== false) return 1;
-      if (a.available !== false && b.available === false) return -1;
-      if (la == null && lb == null) return 0;
-      if (la == null) return 1;
-      if (lb == null) return -1;
-      return la - lb;
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      if (a.latencyMs == null || b.latencyMs == null) return 0;
+      return a.latencyMs - b.latencyMs;
     });
     P.ctx.streamIndex = Math.max(0, P.ctx.streams.indexOf(cur));
     P._renderMenu();
@@ -1321,6 +1397,9 @@
       const raw = (e && e.message ? e.message : String(e || 'resolve failed'))
         .replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
       stream.failReason = raw.slice(0, 60) || 'resolve failed';
+      // A hard block proves this server offline right now; other
+      // failures keep the prior verdict (inconclusive).
+      if (/\b403\b|\b404\b|forbidden|not found/i.test(raw)) stream.health = 'offline';
       if (gen !== P._gen || els.root.hidden) return; // closed/switched while resolving
       P._loadInFlight = false;
       // Fail over to the next AVAILABLE server in picker order before
@@ -1354,10 +1433,14 @@
     // `resolved.drm` (when present) is the ClearKey material parsed
     // out of the stream URL — per-stream, memory only, never logged.
     const kind = (resolved.kind || '').toLowerCase();
-    if (kind === 'dash') P._attachDash(url, gen, resolved.drm);
+    // Awaited: the attach step lazy-loads its vendor engine first
+    // (window.__loadVendor), and _loadStream must not report "loaded"
+    // before the engine exists — recovery handlers and tests alike
+    // read P.hls / P.dash / P.mpegts right after this resolves.
+    if (kind === 'dash') await P._attachDash(url, gen, resolved.drm);
     else if (kind === 'mp4') P._attachMp4(url, gen);
-    else if (kind === 'ts') P._attachMpegTs(url, gen);
-    else P._attachHls(url, gen);
+    else if (kind === 'ts') await P._attachMpegTs(url, gen);
+    else await P._attachHls(url, gen);
   };
 
   // A stream this build cannot decrypt (no CDM / no EME / no keys) is a
@@ -1385,7 +1468,14 @@
     P._showErrorWith(title, body);
   };
 
-  P._attachHls = function (url, gen) {
+  P._attachHls = async function (url, gen) {
+    // Vendor lazy-load: the engine script may not be in the page yet.
+    // Generation + attach-sequence guard the await — a close or a
+    // server switch while the script loads aborts this attach instead
+    // of constructing an engine over whatever replaced it.
+    const seq = ++P._attachSeq;
+    await P._loadVendor('hls');
+    if (gen !== P._gen || seq !== P._attachSeq) return;
     P._stopping = false;
     const v = els.video;
     P.levels = null;
@@ -1394,8 +1484,9 @@
       // fragLoadingTimeOut is a real hls.js 1.6.x key (default 20 s):
       // a hung fragment fails fast at ~15 s so hls.js retries / drops
       // a level instead of hanging the loader. Other timeouts stay at
-      // their defaults (manifest/level 10 s).
-      const hls = new Hls({ maxBufferLength: 30, liveSyncDurationCount: 3, fragLoadingTimeOut: 15000 });
+      // their defaults (manifest/level 10 s). Buffer keys come from
+      // the Settings preset; balanced is the v0.4.2 pair exactly.
+      const hls = new Hls({ ...BUFFER_PRESETS[P._bufferPref()].hls, fragLoadingTimeOut: 15000 });
       P.hls = hls;
       hls.loadSource(url);
       hls.attachMedia(v);
@@ -1448,7 +1539,10 @@
   // never offer ClearKey as a candidate (the streams advertise
   // Widevine + PlayReady only). Any other scheme has no CDM in this
   // build and is reported as such — no license flow is attempted.
-  P._attachDash = function (url, gen, drm) {
+  P._attachDash = async function (url, gen, drm) {
+    const seq = ++P._attachSeq;
+    await P._loadVendor('dash');
+    if (gen !== P._gen || seq !== P._attachSeq) return;
     P._stopping = false;
     const v = els.video;
     P.levels = null;
@@ -1509,11 +1603,18 @@
     // `stableBufferTime` in dash.js 5.x — do not add it, it is a dead
     // setting here.
     if (typeof player.updateSettings === 'function') {
+      // Buffer keys from the Settings preset; balanced is the v0.4.2
+      // liveDelay 12 / buffer 30+18 exactly. liveCatchup starts ON
+      // and is switched off only while the user is timeshifted
+      // behind live (P._setBehindLive) so it cannot drag the
+      // playhead back to the edge.
+      const preset = BUFFER_PRESETS[P._bufferPref()].dash;
+      P._liveDelayS = preset.liveDelay;
       try {
         player.updateSettings({
           streaming: {
-            delay: { liveDelay: 12 },
-            buffer: { bufferTimeAtTopQuality: 30, bufferTimeDefault: 18 },
+            delay: { liveDelay: preset.liveDelay },
+            buffer: { bufferTimeAtTopQuality: preset.bufferTimeAtTopQuality, bufferTimeDefault: preset.bufferTimeDefault },
             liveCatchup: { enabled: true },
             abr: { initialBitrate: { video: 1000, audio: 128 } },
           },
@@ -1558,6 +1659,7 @@
 
   // Plain MP4 (highlights): the <video> element plays it natively.
   P._attachMp4 = function (url, gen) {
+    P._attachSeq++; // invalidate any vendor attach still loading
     P._stopping = false;
     const v = els.video;
     P.levels = null;
@@ -1578,7 +1680,10 @@
   // timer + watchdog stay the backstop, and _stopPlayback destroys
   // the player. Without MSE support the stream is reported
   // as unplayable instead of spinning forever.
-  P._attachMpegTs = function (url, gen) {
+  P._attachMpegTs = async function (url, gen) {
+    const seq = ++P._attachSeq;
+    await P._loadVendor('mpegts');
+    if (gen !== P._gen || seq !== P._attachSeq) return;
     P._stopping = false;
     const v = els.video;
     P.levels = null;
@@ -1590,7 +1695,15 @@
       );
       return;
     }
-    const player = mpegts.createPlayer({ type: 'mpegts', isLive: !!P.ctx.isLive, url });
+    // Buffer preset as the mpegts.js config argument. Balanced
+    // passes NO config (null preset) — the exact v0.4.2 call. Low /
+    // High only resize the IO stash (enableStashBuffer stays on:
+    // disabling it is a known mpegts.js stutter source, and the
+    // stash size is the conservative knob that still attaches).
+    const tsPreset = BUFFER_PRESETS[P._bufferPref()].mpegts;
+    const player = tsPreset
+      ? mpegts.createPlayer({ type: 'mpegts', isLive: !!P.ctx.isLive, url }, { ...tsPreset })
+      : mpegts.createPlayer({ type: 'mpegts', isLive: !!P.ctx.isLive, url });
     P.mpegts = player;
     player.attachMediaElement(v);
     player.load();
@@ -1730,6 +1843,10 @@
   };
 
   P._paintQuality = function () {
+    // Level switch (HLS LEVEL_SWITCHED / DASH QUALITY_CHANGE_RENDERED):
+    // the resolution badge follows the rendered size, and the sheet
+    // re-renders if it happens to be open.
+    P._paintQualityBadge();
     if (!P.menuOpen) return;
     P._renderMenu();
   };
@@ -1755,8 +1872,27 @@
 
   P._toggle = function () {
     const v = els.video;
-    if (v.paused) { P._userPaused = false; v.play().catch(() => P._autoplayBlocked()); }
-    else { P._userPaused = true; v.pause(); }
+    if (v.paused) {
+      const wasUserPaused = P._userPaused;
+      P._userPaused = false;
+      // Timeshift: a user pause on live HLS/DASH resumes where it
+      // paused (behind live) when the seekable window still holds
+      // the pause point; otherwise it jumps to live. No-op for VOD
+      // and for raw TS (see _timeshiftPause).
+      if (wasUserPaused) {
+        P._timeshiftResume();
+        // A user pause is not a stall: re-baseline the watchdog so
+        // the paused span cannot trip the ladder on the first tick
+        // after resume (behind-live included — the playhead then
+        // advances normally and the watchdog stays quiet).
+        P._rebaselineWatchdog();
+      }
+      v.play().catch(() => P._autoplayBlocked());
+    } else {
+      P._userPaused = true;
+      P._timeshiftPause();
+      v.pause();
+    }
   };
 
   P._paintPlay = function () {
@@ -1785,12 +1921,35 @@
     if (P.scrubbing) return;
     // One label, AniStation paintTime: `current / duration`; live has
     // no duration, so the label reads LIVE (the seek row stays visible
-    // for live — P-03).
-    const live = !isFinite(v.duration);
+    // for live — P-03). Timeshifted behind live it reads the offset
+    // instead and the track shows the position inside the seekable
+    // (DVR) window, so the row finally means something on live.
+    const live = !isFinite(v.duration) || !!(P.ctx && P.ctx.isLive);
+    if (live && P._behindLive) {
+      const win = P._liveWindow();
+      const behind = P._behindSeconds();
+      els.time.textContent = '-' + fmt(behind) + ' behind live';
+      const span = win ? P._livePosition(win) - win.start : 0;
+      const ratio = span > 0 ? Math.max(0, Math.min(1, (v.currentTime - win.start) / span)) : 0;
+      els.fill.style.width = (ratio * 100) + '%';
+      els.thumb.style.left = (ratio * 100) + '%';
+      return;
+    }
     els.time.textContent = live ? 'LIVE' : fmt(v.currentTime) + ' / ' + fmt(v.duration);
     const ratio = v.duration ? v.currentTime / v.duration : 0;
     els.fill.style.width = (ratio * 100) + '%';
     els.thumb.style.left = (ratio * 100) + '%';
+  };
+
+  // timeupdate fires ~4x/s and _paintTime writes text + two style
+  // widths; coalesce those paints onto animation frames so a burst
+  // of timeupdates paints once, in step with the compositor. Direct
+  // _paintTime calls (seek, metadata, scrub) stay synchronous.
+  P._schedulePaintTime = function () {
+    if (typeof requestAnimationFrame !== 'function') { P._paintTime(); return; }
+    if (P._paintQueued) return;
+    P._paintQueued = true;
+    requestAnimationFrame(() => { P._paintQueued = false; P._paintTime(); });
   };
 
   P._paintBuffer = function () {
@@ -1816,7 +1975,23 @@
 
   P.nudge = function (delta) {
     const v = els.video;
-    if (!isFinite(v.duration)) return; // live: nothing to seek in
+    if (!isFinite(v.duration)) {
+      // Live at the edge: nothing to seek in (unchanged). Timeshifted
+      // behind live, the seekable window IS seekable — Left/Right and
+      // the media seek keys move inside it, clamped to the window
+      // start and the live position (never past it into unbuffered
+      // future). Catching up to the live position ends timeshift.
+      if (!P._behindLive) return;
+      const win = P._liveWindow();
+      if (!win) return;
+      const livePos = P._livePosition(win);
+      v.currentTime = Math.max(win.start, Math.min(livePos, v.currentTime + delta));
+      P._flash(delta > 0 ? 'right' : 'left', delta > 0 ? '+' + delta + 's' : delta + 's');
+      if (livePos - v.currentTime < 2) P._setBehindLive(false);
+      else P._paintBehindLive();
+      P._rebaselineWatchdog(); // a deliberate seek is not a stall jump
+      return;
+    }
     v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + delta));
     P._flash(delta > 0 ? 'right' : 'left', delta > 0 ? '+' + delta + 's' : delta + 's');
   };
@@ -1899,6 +2074,8 @@
     els.root.classList.add('mini');
     els.miniTitle.textContent = (P.ctx && P.ctx.title) || '';
     els.miniBar.hidden = false;
+    P._badgeDims = ''; P._paintQualityBadge(); // hidden in mini
+    P._paintBehindLive();
     P.closeMenu();
     P._syncPlayerTitlebar();
     P._wake(true);
@@ -1908,6 +2085,8 @@
     P.mini = false;
     els.root.classList.remove('mini');
     els.miniBar.hidden = true;
+    P._badgeDims = ''; P._paintQualityBadge();
+    P._paintBehindLive();
     P._syncPlayerTitlebar();
     P._wake();
   };
@@ -2010,8 +2189,9 @@
 
   // One submenu option: name + optional description line, optional
   // Fastest badge, white-pill + check when active (AniStation .p-pop-opt).
-  P._popOpt = function (name, desc, active, attrs, badge) {
-    return '<button type="button" class="p-pop-opt' + (active ? ' active' : '') + '" ' + (attrs || '') + '>'
+  P._popOpt = function (name, desc, active, attrs, badge, cls) {
+    return '<button type="button" class="p-pop-opt' + (active ? ' active' : '')
+      + (cls ? ' ' + cls : '') + '" ' + (attrs || '') + '>'
       + '<span class="opt-txt"><span class="opt-name">' + escHtml(name) + '</span>'
       + (desc ? '<span class="opt-desc">' + escHtml(desc) + '</span>' : '') + '</span>'
       + (badge ? '<span class="pm-fastest">' + escHtml(badge) + '</span>' : '')
@@ -2044,11 +2224,25 @@
       const streams = P.ctx ? P.ctx.streams : [];
       html = streams.map((s, i) => {
         const lat = P._latencyText(s);
+        // Known-offline servers (probe verdict, race 403/404, or
+        // tokenless in the feed) are labelled Offline and muted
+        // monochrome. They stay SELECTABLE while they carry a
+        // stream URL — a probe can be stale, and trying is the
+        // only way to prove recovery; only tokenless servers
+        // refuse the tap (there is nothing to resolve).
+        const offline = s.available === false || s.health === 'offline';
         const desc = s.available === false
-          ? (s.failReason ? 'Unavailable — ' + s.failReason : 'Unavailable')
-          : (lat || (s.failReason ? 'Failed: ' + s.failReason : ''));
+          ? 'Offline — ' + (s.failReason || 'no stream URL in the feed')
+          : offline
+            ? 'Offline' + (s.failReason ? ' — ' + s.failReason : '')
+            : (lat || (s.failReason ? 'Failed: ' + s.failReason : ''));
+        const attrs = 'data-s="' + i + '"'
+          + (offline && s.available !== false
+            ? ' title="Offline — select to try anyway"' : '');
         return P._popOpt(s.label || ('Stream ' + (i + 1)), desc,
-          P.ctx.streamIndex === i, 'data-s="' + i + '"', s.fastest ? 'Fastest' : '');
+          P.ctx.streamIndex === i, attrs,
+          offline ? 'Offline' : s.fastest ? 'Fastest' : '',
+          offline ? 'is-offline' : '');
       }).join('');
     } else if (kind === 'speed') {
       html = SPEEDS.map((s) => P._popOpt(fmtSpeed(s), '',
@@ -2118,7 +2312,12 @@
   const KEYS_HELP = [
     ['Space / K', 'Play / pause'],
     ['Left / Right', 'Seek 10 seconds'],
-    ['Up / Down', 'Volume'],
+    // Up / Down is volume, EXCEPT on channel / IPTV lists where the
+    // app provides window.__zap — there it zaps channels (TV-style)
+    // and volume stays on the slider / mouse wheel.
+    ['Up / Down', 'Volume (zap channel on channel lists)'],
+    ['0-9', 'Go to channel number (channel lists)'],
+    ['Media keys', 'Play / pause / stop / seek / zap'],
     ['Click video', 'Toggle chrome (never pauses)'],
     ['Double-click sides', 'Seek 10 seconds'],
     ['Double-click centre', 'Fullscreen'],
@@ -2148,7 +2347,9 @@
       : 'Auto';
     html += P._setRow(SVG.gauge, 'Quality', qVal, 'quality');
     const cur = P.ctx && P.ctx.streams ? P.ctx.streams[P.ctx.streamIndex] : null;
-    html += P._setRow(SVG.server, 'Server', (cur && cur.label) || 'Auto', 'server');
+    const curOffline = cur && (cur.available === false || cur.health === 'offline');
+    html += P._setRow(SVG.server, 'Server',
+      ((cur && cur.label) || 'Auto') + (curOffline ? ' (Offline)' : ''), 'server');
     // Aspect ratio — fullscreen ONLY (AniStation v0.4.2): windowed A
     // does nothing and the row is hidden, like the button.
     if (P._fsOn) html += P._setRow(SVG.fullscreen, 'Aspect ratio', P.aspectRatio || '16:10', 'aspect');
@@ -2203,10 +2404,517 @@
     };
   };
 
+  /* ------------------------------ buffer preference / vendor ------------------------------ */
+
+  // Read at attach time: the Settings page owns localStorage
+  // 'vertex.bufferPref', this only validates + caches it. Unknown /
+  // missing values are Balanced (the v0.4.2 behaviour).
+  P._bufferPref = function () {
+    let pref = null;
+    try { pref = localStorage.getItem(BUFFER_PREF_KEY); } catch (_) { /* private mode */ }
+    if (!BUFFER_PRESETS[pref]) pref = 'balanced';
+    P.bufferPref = pref;
+    return pref;
+  };
+
+  // Settings wiring entry point. Persists the choice and applies it
+  // to the NEXT attach for every engine; a running DASH/HLS buffer is
+  // also nudged live (buffer sizes only — liveDelay /
+  // liveSyncDurationCount position targets move on next attach, so
+  // changing the setting never seeks the picture). Returns the
+  // normalised preference actually stored.
+  P.setBufferPref = function (pref) {
+    if (!BUFFER_PRESETS[pref]) pref = 'balanced';
+    P.bufferPref = pref;
+    try { localStorage.setItem(BUFFER_PREF_KEY, pref); } catch (_) { /* quota */ }
+    const preset = BUFFER_PRESETS[pref];
+    if (P.dash && typeof P.dash.updateSettings === 'function') {
+      try {
+        P.dash.updateSettings({
+          streaming: { buffer: { bufferTimeAtTopQuality: preset.dash.bufferTimeAtTopQuality, bufferTimeDefault: preset.dash.bufferTimeDefault } },
+        });
+      } catch (_) { /* next attach still applies it */ }
+    }
+    if (P.hls && P.hls.config) {
+      try {
+        P.hls.config.maxBufferLength = preset.hls.maxBufferLength;
+        if (preset.hls.maxMaxBufferLength) P.hls.config.maxMaxBufferLength = preset.hls.maxMaxBufferLength;
+      } catch (_) { /* next attach still applies it */ }
+    }
+    return pref;
+  };
+
+  // Vendor lazy-load (Phase-0 window.__loadVendor in index.html):
+  // resolves the engine global, loading its script on demand when
+  // the head tags are gone. A failed load resolves null and the
+  // attach step's existing unsupported-engine path reports it; a
+  // hung load is bounded by the stall timer _loadStream already
+  // armed before resolving. Callers generation-guard the await.
+  P._loadVendor = async function (kind) {
+    const GLOBAL = { hls: 'Hls', dash: 'dashjs', mpegts: 'mpegts' };
+    try {
+      if (typeof window.__loadVendor === 'function') await window.__loadVendor(kind);
+    } catch (_) { /* fall through: global check / unsupported path decides */ }
+    return window[GLOBAL[kind]] || null;
+  };
+
+  /* ------------------------------ media keys ------------------------------
+     AniFam's proven mediakeys.js pattern, folded into the player:
+     navigator.mediaSession (OS media overlay / SMTC on Windows
+     WebView2) registered on open and cleared on close so the keys go
+     back to whatever else is playing, plus a Media* keydown fallback
+     for engines without mediaSession (WebKitGTK). Play/pause route
+     through _toggle so timeshift resume and _userPaused stay
+     truthful; stop is the S-key behaviour (close, back to the list);
+     next/previous track zap channels and are only registered while
+     the app provides window.__zap. */
+
+  P._mediaSession = function () {
+    try {
+      const s = typeof navigator !== 'undefined' ? navigator.mediaSession : null;
+      return s && typeof s.setActionHandler === 'function' ? s : null;
+    } catch (_) { return null; }
+  };
+
+  P._mediaRegister = function () {
+    const session = P._mediaSession();
+    if (!session) return;
+    const zap = P._zap();
+    const handlers = {
+      play: () => { if (els.video.paused) P._toggle(); },
+      pause: () => { if (!els.video.paused) P._toggle(); },
+      stop: () => P.close(),
+      // No channel list, no next/previous handlers: the OS overlay
+      // must not offer track buttons that do nothing.
+      nexttrack: zap ? () => P._zapStep(1) : null,
+      previoustrack: zap ? () => P._zapStep(-1) : null,
+      seekbackward: (d) => P.nudge(-((d && d.seekOffset) || 10)),
+      seekforward: (d) => P.nudge((d && d.seekOffset) || 10),
+      seekto: (d) => { if (d && typeof d.seekTime === 'number') P._seekTo(d.seekTime); },
+    };
+    for (const action of Object.keys(handlers)) {
+      try { session.setActionHandler(action, handlers[action]); }
+      catch (_) { /* an engine that knows mediaSession but not this action */ }
+    }
+  };
+
+  // Name what is playing now (open, and after a zap). Re-registers
+  // first so next/previous track appear/disappear with __zap.
+  P._mediaUpdate = function (titleOverride) {
+    const session = P._mediaSession();
+    if (!session) return;
+    P._mediaRegister();
+    P._mediaPosKey = null; // new stream: the OS position starts over
+    const ctx = P.ctx || {};
+    const poster = typeof ctx.poster === 'string' ? ctx.poster : '';
+    try {
+      if (typeof MediaMetadata === 'function') {
+        session.metadata = new MediaMetadata({
+          title: titleOverride || ctx.title || 'VertexTV',
+          artist: ctx.sub || '',
+          album: 'VertexTV',
+          // Artwork must be fetchable by the OS shell; only https
+          // posters qualify (a loopback proxy URL would just fail).
+          artwork: poster.startsWith('https://') ? [{ src: poster }] : [],
+        });
+      }
+    } catch (_) { /* metadata is decoration; never break playback for it */ }
+    P._mediaSyncState();
+  };
+
+  P._mediaSyncState = function () {
+    const session = P._mediaSession();
+    if (!session) return;
+    try {
+      session.playbackState = els.root.hidden ? 'none' : (els.video.paused ? 'paused' : 'playing');
+    } catch (_) { /* read-only in some engines */ }
+    P._mediaSyncPosition(true);
+  };
+
+  // Position for the OS scrubber, throttled to 1 s and deduped
+  // (AniFam). VOD reports the element timeline; live reports the
+  // position inside the seekable DVR window with the live position
+  // as the end, so the scrubber sits at the right edge at live and
+  // behind it while timeshifted. seekto times are in this same
+  // window-relative scale (see _seekTo).
+  P._mediaSyncPosition = function (force) {
+    const session = P._mediaSession();
+    if (!session || typeof session.setPositionState !== 'function') return;
+    if (els.root.hidden || !P.ctx) return;
+    const v = els.video;
+    let duration, position;
+    if (isFinite(v.duration) && v.duration > 0) {
+      duration = v.duration;
+      position = v.currentTime || 0;
+    } else {
+      const win = P._liveWindow();
+      if (!win) return;
+      duration = P._livePosition(win) - win.start;
+      position = (v.currentTime || 0) - win.start;
+      if (!(duration > 0)) return;
+    }
+    const now = Date.now();
+    if (!force && now - P._mediaPosAt < 1000) return;
+    P._mediaPosAt = now;
+    const state = {
+      duration,
+      position: Math.max(0, Math.min(duration, position)),
+      playbackRate: v.playbackRate || 1,
+    };
+    const key = state.duration + '|' + state.position + '|' + state.playbackRate;
+    if (key === P._mediaPosKey) return;
+    P._mediaPosKey = key;
+    try { session.setPositionState(state); } catch (_) { /* decoration too */ }
+  };
+
+  // Player closed: hand the keys back to the rest of the system.
+  P._mediaClear = function () {
+    const session = P._mediaSession();
+    P._mediaPosKey = null;
+    if (!session) return;
+    for (const action of ['play', 'pause', 'stop', 'nexttrack', 'previoustrack', 'seekbackward', 'seekforward', 'seekto']) {
+      try { session.setActionHandler(action, null); } catch (_) { /* already gone */ }
+    }
+    try { session.metadata = null; session.playbackState = 'none'; }
+    catch (_) { /* nothing left to clear */ }
+  };
+
+  /* ------------------------------ channel zapping (player half) ------------------------------
+     The app owns the channel list: while a channel / IPTV list is
+     playing it sets window.__zap = { next(), prev(), goto(n),
+     label() }, each returning the new channel title or null when
+     there is nowhere to go, and clears it for matches/highlights.
+     ArrowUp = next channel, ArrowDown = previous (TV CH+/-); they
+     only zap while __zap is present — otherwise Up/Down stays
+     volume, exactly as before. On a channel list volume is the
+     slider / mouse wheel / M. Digit keys accumulate a channel
+     number for 1.5 s, then goto() it. */
+
+  P._zap = function () {
+    const z = typeof window !== 'undefined' ? window.__zap : null;
+    return z && typeof z.next === 'function' && typeof z.prev === 'function'
+      && typeof z.goto === 'function' ? z : null;
+  };
+
+  P._zapOverlay = function (text) {
+    P._wake();
+    P._toast(text, 2600); // brief channel-name overlay on the shared toast
+  };
+
+  // Returns true when the key was consumed by zapping.
+  P._zapStep = function (dir) {
+    const zap = P._zap();
+    if (!zap) return false;
+    P._zapCancel();
+    if (P.menuOpen) P.closeMenu(); // zapping dismisses the sheet
+    let title = null;
+    try { title = dir > 0 ? zap.next() : zap.prev(); }
+    catch (_) { return true; } // app-side failure must not fall through to volume
+    if (title) {
+      let label = null;
+      try { label = typeof zap.label === 'function' ? zap.label() : null; } catch (_) { label = null; }
+      // label() is the app's "number + title" form when it has one.
+      P._zapOverlay(label && label !== title ? label : title);
+      P._mediaUpdate(title);
+    } else {
+      P._zapOverlay('No more channels');
+    }
+    return true;
+  };
+
+  P._zapDigit = function (digit) {
+    if (!P._zap()) return false;
+    if (P._zapDigits.length < 4) P._zapDigits += digit;
+    P._zapOverlay('Channel ' + P._zapDigits);
+    clearTimeout(P._zapTimer);
+    P._zapTimer = setTimeout(() => P._zapCommit(), ZAP_DIGIT_WINDOW_MS);
+    return true;
+  };
+
+  P._zapCommit = function () {
+    const digits = P._zapDigits;
+    P._zapCancel();
+    const zap = P._zap();
+    if (!zap || !digits) return;
+    if (P.menuOpen) P.closeMenu();
+    const n = parseInt(digits, 10);
+    let title = null;
+    try { title = zap.goto(n); } catch (_) { title = null; }
+    if (title) {
+      P._zapOverlay(String(title).startsWith(digits) ? title : digits + ' — ' + title);
+      P._mediaUpdate(title);
+    } else {
+      P._zapOverlay('Channel ' + n + ' not found');
+    }
+  };
+
+  // Returns true when a pending digit entry was cancelled.
+  P._zapCancel = function () {
+    const had = !!P._zapDigits;
+    P._zapDigits = '';
+    if (P._zapTimer) { clearTimeout(P._zapTimer); P._zapTimer = null; }
+    return had;
+  };
+
+  /* ------------------------------ quality badge ------------------------------
+     Actual rendered resolution (videoWidth/videoHeight — what the
+     ABR really picked, not the menu's promise) on the Phase-0
+     .quality-badge chip, lifted above the bottom chrome and tagged
+     .p-chrome so idle hides it with the rest. Hidden while the size
+     is unknown and in mini mode (the 360px box has no room). */
+
+  P._qualityLabel = function (w, h) {
+    if (!(w > 0) && !(h > 0)) return '';
+    if (h >= 2160 || w >= 3840) return '4K';
+    if (h >= 1080 || w >= 1920) return 'FHD';
+    if (h >= 720 || w >= 1280) return 'HD';
+    return 'SD';
+  };
+
+  P._paintQualityBadge = function () {
+    const el = els.qualityBadge;
+    if (!el) return;
+    const v = els.video;
+    const w = v.videoWidth || 0, h = v.videoHeight || 0;
+    const dims = w + 'x' + h;
+    if (dims === P._badgeDims && !els.root.hidden && !P.mini) return;
+    P._badgeDims = dims;
+    const label = P._qualityLabel(w, h);
+    el.textContent = label ? label + (h ? ' ' + h + 'p' : '') : '';
+    el.hidden = !label || els.root.hidden || P.mini;
+  };
+
+  P._hideQualityBadge = function () {
+    P._badgeDims = '';
+    if (els.qualityBadge) els.qualityBadge.hidden = true;
+  };
+
+  /* ------------------------------ timeshift (pause live) ------------------------------
+     HLS/DASH only: pausing live records the pause point; resuming
+     plays on from there, behind the live position, with a
+     "Behind live" indicator + Go Live button, for as long as the
+     seekable (DVR) window still holds the point. If the point fell
+     out of the window, resume jumps to live (the old behaviour).
+     DASH liveCatchup is disabled while behind so dash.js cannot
+     drag the playhead back to the edge; hls.js has no equivalent
+     pull except its stall nudge toward liveSyncPosition, which only
+     fires on a real stall. The watchdog needs no special case for
+     playing behind live — the playhead advances normally — beyond
+     the resume re-baseline in _toggle and the trip-2 resync guard.
+     Raw TS limit: mpegts.js transmuxes to MSE with no seekable DVR
+     window, so there is nothing to timeshift in; pause keeps
+     filling the stash/MSE buffer exactly as before and resume
+     plays from the buffered position. No indicator, no breakage. */
+
+  // The element's seekable range, or null when there is no usable
+  // window (TS, pre-manifest, degenerate ranges).
+  P._liveWindow = function () {
+    const v = els.video;
+    try {
+      if (!v.seekable || !v.seekable.length) return null;
+      const start = v.seekable.start(0);
+      const end = v.seekable.end(v.seekable.length - 1);
+      if (!isFinite(start) || !isFinite(end) || end <= start) return null;
+      return { start, end };
+    } catch (_) { return null; }
+  };
+
+  // Where "live" playback sits inside the window: hls.js knows its
+  // sync target; DASH trails the edge by the attached liveDelay;
+  // anything else sits at the edge. (The raw seekable end is the
+  // playlist edge, ~a sync-duration AHEAD of normal playback, so
+  // measuring "behind" from it would call even live playback
+  // behind.)
+  P._livePosition = function (win) {
+    let pos = win.end;
+    if (P.hls && isFinite(P.hls.liveSyncPosition)) pos = P.hls.liveSyncPosition;
+    else if (P.dash) pos = win.end - (P._liveDelayS || 12);
+    return Math.max(win.start, Math.min(win.end, pos));
+  };
+
+  P._behindSeconds = function () {
+    const win = P._liveWindow();
+    if (!win) return 0;
+    return Math.max(0, P._livePosition(win) - (els.video.currentTime || 0));
+  };
+
+  P._setBehindLive = function (on) {
+    P._behindLive = !!on;
+    P._behindPaintedS = -1;
+    if (P.dash && typeof P.dash.updateSettings === 'function') {
+      try { P.dash.updateSettings({ streaming: { liveCatchup: { enabled: !on } } }); }
+      catch (_) { /* catchup toggle is best-effort */ }
+    }
+    if (els.liveBadge && P.ctx && P.ctx.isLive) {
+      els.liveBadge.textContent = on ? 'BEHIND LIVE' : 'LIVE';
+      els.liveBadge.hidden = false;
+    }
+    P._paintBehindLive();
+    P._paintTime();
+  };
+
+  // Teardown/open reset: flags + indicator only, no engine calls
+  // (the engine is being destroyed, or the new attach re-enables
+  // DASH liveCatchup itself).
+  P._resetTimeshift = function () {
+    P._behindLive = false;
+    P._pausePoint = null;
+    P._behindPaintedS = -1;
+    P._liveDelayS = 0;
+    if (els.liveBadge) els.liveBadge.textContent = 'LIVE';
+    P._paintBehindLive();
+    P._paintTime(); // clear any '-x behind live' seek-row label
+  };
+
+  P._timeshiftPause = function () {
+    // No !isFinite(duration) gate: MSE duration is finite on some
+    // engines / rolling-window manifests (WebKitGTK, EVENT-style
+    // HLS) even for a live channel, which silently disabled
+    // timeshift there. ctx.isLive + a real seekable window below
+    // is the actual condition; VOD highlights have isLive false.
+    const live = !!(P.ctx && P.ctx.isLive);
+    // HLS/DASH (incl. native HLS, which has a real seekable window);
+    // raw TS is excluded — see the limit note above.
+    if (live && !P.mpegts && (P.hls || P.dash || P._liveWindow())) {
+      P._pausePoint = { t: els.video.currentTime || 0 };
+    } else {
+      P._pausePoint = null;
+    }
+  };
+
+  // Returns true when the resume was handled as timeshift/live-jump.
+  P._timeshiftResume = function () {
+    const point = P._pausePoint;
+    P._pausePoint = null;
+    if (!point || !P.ctx || !P.ctx.isLive || P.mpegts) return false;
+    const win = P._liveWindow();
+    if (!win) { if (P._behindLive) P._setBehindLive(false); return false; }
+    const livePos = P._livePosition(win);
+    const behind = livePos - point.t;
+    if (point.t < win.start + 1) {
+      // The pause point slid out of the DVR window while paused:
+      // jump to live instead of seeking into evicted data.
+      els.video.currentTime = livePos;
+      P._setBehindLive(false);
+      P._toast('Jumped to live');
+      return true;
+    }
+    if (behind < BEHIND_LIVE_MIN_S && !P._behindLive) return false; // barely paused: just play on
+    if (Math.abs((els.video.currentTime || 0) - point.t) > 0.5) {
+      els.video.currentTime = point.t;
+    }
+    P._setBehindLive(true);
+    P._toast('Behind live by ' + fmt(behind));
+    return true;
+  };
+
+  // Go Live button: seek to the live position and play. Works from
+  // the paused-behind state too (the pause point is discarded).
+  P._goLive = function () {
+    const win = P._liveWindow();
+    P._pausePoint = null;
+    if (win) els.video.currentTime = P._livePosition(win);
+    P._setBehindLive(false);
+    P._rebaselineWatchdog();
+    P._userPaused = false;
+    if (els.video.paused) els.video.play().catch(() => P._autoplayBlocked());
+    P._toast('Live');
+    P._wake();
+  };
+
+  P._paintBehindLive = function () {
+    const bar = els.behindBar;
+    if (!bar) return;
+    if (!P._behindLive || els.root.hidden || P.mini) { bar.style.display = 'none'; return; }
+    const behind = P._behindSeconds();
+    // Caught up (speed > 1, or the window slid past us): timeshift
+    // is over, hand DASH liveCatchup back.
+    if (behind < 2 && !els.video.paused) { P._setBehindLive(false); return; }
+    bar.style.display = 'flex';
+    const whole = Math.floor(behind);
+    if (whole !== P._behindPaintedS && els.behindText) {
+      P._behindPaintedS = whole;
+      els.behindText.textContent = 'Behind live ' + fmt(behind);
+    }
+  };
+
+  // Absolute seek for the mediaSession seekto action. VOD: element
+  // timeline. Live: window-relative (the scale _mediaSyncPosition
+  // reports), clamped to [window start, live position]; scrubbing
+  // back from the OS overlay enters timeshift, scrubbing to the end
+  // returns to live. Raw TS has no window: ignored.
+  P._seekTo = function (t) {
+    const v = els.video;
+    if (isFinite(v.duration) && v.duration > 0) {
+      v.currentTime = Math.max(0, Math.min(v.duration, t));
+      return;
+    }
+    if (!P.ctx || !P.ctx.isLive || P.mpegts) return;
+    const win = P._liveWindow();
+    if (!win) return;
+    const livePos = P._livePosition(win);
+    const target = Math.max(win.start, Math.min(livePos, win.start + t));
+    v.currentTime = target;
+    P._setBehindLive(livePos - target >= BEHIND_LIVE_MIN_S);
+    P._rebaselineWatchdog();
+  };
+
+  // Deliberate position changes (user resume, timeshift seek, Go
+  // Live) are not stalls: restart the watchdog's advance clock from
+  // here so the paused/seek span cannot trip the ladder.
+  P._rebaselineWatchdog = function () {
+    const now = performance.now();
+    P._watchLastAdvance = now;
+    P._watchLastTime = els.video.currentTime || 0;
+    P._watchLastBuf = P._bufEnd();
+    P._watchPrevTime = els.video.currentTime || 0;
+    P._watchPrevAt = now;
+    P._watchLowRsSince = 0;
+    P._selfPausedSince = 0;
+  };
+
+  // Feature chrome the Phase-0 CSS already styles (.quality-badge)
+  // or that needs no stylesheet rule (behind-live pill, inline glass
+  // matching the toast/badge tokens). Built here because index.html
+  // / styles.css are other workers' files this round; both elements
+  // carry .p-chrome so idle hides them with the bars. No emoji.
+  P._buildFeatureChrome = function () {
+    if (typeof document.createElement !== 'function' || !els.shell
+      || typeof els.shell.appendChild !== 'function') return;
+    const badge = document.createElement('div');
+    badge.className = 'quality-badge p-chrome';
+    badge.style.cssText = 'bottom:104px;right:22px;z-index:6;';
+    badge.hidden = true;
+    els.shell.appendChild(badge);
+    els.qualityBadge = badge;
+
+    const bar = document.createElement('div');
+    bar.className = 'p-chrome';
+    bar.style.cssText = 'position:absolute;left:22px;bottom:104px;z-index:6;display:none;'
+      + 'align-items:center;gap:10px;padding:6px 6px 6px 14px;border-radius:999px;'
+      + 'background:rgba(0,0,0,.62);border:1px solid rgba(255,255,255,.16);'
+      + 'color:#F5F5F7;font-size:12px;font-weight:600;white-space:nowrap;';
+    const text = document.createElement('span');
+    text.textContent = 'Behind live';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Go Live';
+    btn.setAttribute('aria-label', 'Go to live');
+    btn.style.cssText = 'border:none;cursor:pointer;padding:5px 12px;border-radius:999px;'
+      + 'background:#F5F5F7;color:#000;font-size:12px;font-weight:700;';
+    btn.onclick = () => P._goLive();
+    if (typeof bar.appendChild === 'function') { bar.appendChild(text); bar.appendChild(btn); }
+    els.shell.appendChild(bar);
+    els.behindBar = bar;
+    els.behindText = text;
+    els.goLiveBtn = btn;
+  };
+
   /* ------------------------------ wiring ------------------------------ */
 
   function wire() {
     const v = els.video;
+    P._buildFeatureChrome(); // quality badge + behind-live pill
     els.back.innerHTML = SVG.chevronLeft;
     els.playBtn.innerHTML = SVG.play;
     els.muteBtn.innerHTML = SVG.volume;
@@ -2285,6 +2993,9 @@
       // the settings sheet can say "Stream started in Xs".
       if (P._diag && P._diag.tOpen && !P._diag.tFirstFrame) {
         P._diag.tFirstFrame = performance.now();
+        // Playback is the strongest health evidence there is.
+        const cur = P.ctx && P.ctx.streams ? P.ctx.streams[P.ctx.streamIndex] : null;
+        if (cur) cur.health = 'online';
         if (P.menuOpen) P._renderMenu();
       }
       // Re-arm the pre-play timer on every `playing`: a stall that
@@ -2297,9 +3008,23 @@
       P._setStage(null);
       P._hideError();
     });
-    v.addEventListener('loadedmetadata', () => { P._paintTime(); });
+    v.addEventListener('loadedmetadata', () => { P._paintTime(); P._paintQualityBadge(); });
+    // Rendered-size changes (ABR level switch, first frame): the
+    // quality badge follows the actual picture.
+    v.addEventListener('resize', () => P._paintQualityBadge());
+    // Media keys: playback state follows the element itself, so every
+    // route into playback (button, Space, click, autoplay, media
+    // key, PiP) stays in sync with the OS overlay.
+    v.addEventListener('play', () => P._mediaSyncState());
+    v.addEventListener('pause', () => P._mediaSyncState());
+    v.addEventListener('ended', () => P._mediaSyncState());
+    v.addEventListener('seeked', () => P._mediaSyncPosition(true));
+    v.addEventListener('ratechange', () => P._mediaSyncPosition(true));
     v.addEventListener('timeupdate', () => {
-      P._paintTime();
+      P._schedulePaintTime(); // rAF-coalesced (see _schedulePaintTime)
+      P._mediaSyncPosition(false); // 1 s throttle + dedupe inside
+      if (P._behindLive) P._paintBehindLive();
+      P._paintQualityBadge(); // no-op unless the rendered size changed
       // Progress truth at ~4 Hz: a recovery that succeeds without
       // playback ever stalling never refires `playing`, so this (and
       // the watchdog) is what clears its overlay immediately.
@@ -2459,6 +3184,9 @@
     document.addEventListener('keydown', (e) => {
       if (els.root.hidden) return;
       if (e.code === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // A half-typed channel number cancels first; Escape only
+        // closes the sheet/player when no digit entry is pending.
+        if (P._zapCancel()) return;
         if (P.menuOpen) P.closeMenu();
         // In fullscreen Chromium eats the first Escape to exit fullscreen
         // and the page never sees it, so this branch only runs windowed.
@@ -2468,7 +3196,41 @@
       const tag = e.target && e.target.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // Channel-number entry (only while the app provides __zap;
+      // otherwise digits keep doing nothing, as before). Held-key
+      // repeats are ignored so one press is one digit.
+      if (/^(Digit|Numpad)[0-9]$/.test(e.code)) {
+        if (!e.repeat && P._zapDigit(e.code.slice(-1))) e.preventDefault();
+        return;
+      }
+      if ((e.code === 'Enter' || e.code === 'NumpadEnter') && P._zapDigits && tag !== 'BUTTON') {
+        e.preventDefault();
+        P._zapCommit(); // commit now instead of waiting out the window
+        return;
+      }
       switch (e.code) {
+        // Media-key fallback for engines without mediaSession. The
+        // codes are distinct from every player shortcut, so this
+        // never fights the bindings below. Next/previous zap only
+        // when a channel list is present.
+        case 'MediaPlayPause':
+          e.preventDefault(); P._toggle(); break;
+        case 'MediaPlay':
+          e.preventDefault(); if (v.paused) P._toggle(); break;
+        case 'MediaPause':
+          e.preventDefault(); if (!v.paused) P._toggle(); break;
+        case 'MediaStop':
+          e.preventDefault(); P.close(); break;
+        case 'MediaTrackNext':
+          if (P._zap()) { e.preventDefault(); if (!e.repeat) P._zapStep(1); }
+          break;
+        case 'MediaTrackPrevious':
+          if (P._zap()) { e.preventDefault(); if (!e.repeat) P._zapStep(-1); }
+          break;
+        case 'MediaFastForward':
+          e.preventDefault(); P.nudge(10); break;
+        case 'MediaRewind':
+          e.preventDefault(); P.nudge(-10); break;
         case 'Space':
         case 'KeyK':
           if (tag === 'BUTTON') return; // the focused button already toggles
@@ -2482,9 +3244,18 @@
         case 'KeyJ':
           e.preventDefault(); P.nudge(-10); break;
         case 'ArrowUp':
-          e.preventDefault(); P._volumeBy(0.05); break;
+          // Channel list present: Up zaps to the next channel
+          // (TV CH+). Otherwise Up is volume, as always. Left/Right
+          // seek is untouched either way.
+          e.preventDefault();
+          if (P._zap()) { if (!e.repeat) P._zapStep(1); }
+          else P._volumeBy(0.05);
+          break;
         case 'ArrowDown':
-          e.preventDefault(); P._volumeBy(-0.05); break;
+          e.preventDefault();
+          if (P._zap()) { if (!e.repeat) P._zapStep(-1); }
+          else P._volumeBy(-0.05);
+          break;
         case 'KeyM':
           v.muted = !v.muted; P._paintMute(); savePrefs({ muted: v.muted }); break;
         case 'KeyF':

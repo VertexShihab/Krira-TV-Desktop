@@ -1291,28 +1291,30 @@ fn parse_iptv_token(rest: &str) -> Result<(String, i64), String> {
     Ok((provider, cid))
 }
 
-/// Sniff a resolved URL's kind with a ranged GET (first 8 KiB):
-/// `#EXTM3U` -> HLS, `<MPD` -> DASH, `ftyp` box -> MP4, `0x47` sync
-/// byte -> raw MPEG-TS. Falls back to the feed `stream_type` when the
-/// sniff is inconclusive.
-pub async fn sniff_kind(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<String, String>,
-    stream_type_hint: &str,
-) -> StreamKind {
-    let mut req = client.get(url).header("Range", "bytes=0-8191");
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
+/// Stream kind from a response Content-Type, when it names one
+/// (parameters such as `; charset=utf-8` are ignored).
+fn kind_from_content_type(content_type: &str) -> Option<StreamKind> {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "application/vnd.apple.mpegurl"
+        | "application/x-mpegurl"
+        | "audio/mpegurl"
+        | "audio/x-mpegurl" => Some(StreamKind::Hls),
+        "application/dash+xml" => Some(StreamKind::Dash),
+        "video/mp4" => Some(StreamKind::Mp4),
+        "video/mp2t" => Some(StreamKind::Ts),
+        _ => None,
     }
-    if let Ok(resp) = req.send().await {
-        if let Ok(body) = resp.bytes().await {
-            let kind = hls::sniff_kind(&body);
-            if kind != StreamKind::Unknown {
-                return kind;
-            }
-        }
-    }
+}
+
+/// Stream kind from the feed `stream_type` hint (last resort — see
+/// `sniff_kind` for when the hint is and is not trusted).
+fn kind_from_hint(stream_type_hint: &str) -> StreamKind {
     let hint = stream_type_hint.to_ascii_lowercase();
     if hint.contains("dash") || hint.contains("mpd") {
         StreamKind::Dash
@@ -1325,6 +1327,84 @@ pub async fn sniff_kind(
     } else {
         StreamKind::Unknown
     }
+}
+
+/// One sniff fetch: GET (ranged when `range`), status checked, body
+/// read capped at 8 KiB (a server ignoring Range must not make the
+/// sniff download a whole MP4 / live TS). `Ok((body_kind,
+/// content_type_kind))` on a successful response; `Err(())` on any
+/// transport failure, non-success status, or body read failure —
+/// the caller decides whether that is fatal. The URL is never
+/// logged.
+async fn sniff_attempt(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+    range: bool,
+) -> Result<(StreamKind, Option<StreamKind>), ()> {
+    let mut req = client.get(url).timeout(std::time::Duration::from_secs(15));
+    if range {
+        req = req.header("Range", "bytes=0-8191");
+    }
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let mut resp = req.send().await.map_err(|_| ())?;
+    if !resp.status().is_success() {
+        return Err(());
+    }
+    let content_type_kind = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(kind_from_content_type);
+    let mut body: Vec<u8> = Vec::new();
+    while body.len() < 8192 {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (8192 - body.len()).min(chunk.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) => break,
+            Err(_) => return Err(()),
+        }
+    }
+    Ok((hls::sniff_kind(&body), content_type_kind))
+}
+
+/// Sniff a resolved URL's kind: `#EXTM3U` -> HLS, `<MPD` -> DASH,
+/// `ftyp` box -> MP4, `0x47` sync byte -> raw MPEG-TS.
+///
+/// Order of evidence: ranged GET body, then (when the ranged fetch
+/// itself fails — transport error or non-success status, e.g. a
+/// host that 403s Range requests) a plain GET retry, then the
+/// response Content-Type, then the feed `stream_type` hint. The
+/// hint is only trusted when a fetch actually succeeded but was
+/// inconclusive: when both fetches fail the result is `Unknown`,
+/// never the hint — channels carry a default `"hls"` hint, and
+/// reporting HLS for a stream that could not even be fetched sent
+/// the player down the wrong engine path with no signal anything
+/// was wrong.
+pub async fn sniff_kind(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+    stream_type_hint: &str,
+) -> StreamKind {
+    let attempt = match sniff_attempt(client, url, headers, true).await {
+        Ok(a) => Some(a),
+        Err(()) => sniff_attempt(client, url, headers, false).await.ok(),
+    };
+    let Some((body_kind, content_type_kind)) = attempt else {
+        return StreamKind::Unknown;
+    };
+    if body_kind != StreamKind::Unknown {
+        return body_kind;
+    }
+    if let Some(kind) = content_type_kind {
+        return kind;
+    }
+    kind_from_hint(stream_type_hint)
 }
 
 fn id_matches(value: &serde_json::Value, wanted: &str) -> bool {
@@ -1368,6 +1448,193 @@ async fn register_resolved(
         kind: kind.as_str().to_string(),
         drm,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Detached resolves (latency probes, highlight downloads)
+// ---------------------------------------------------------------------------
+//
+// These reuse the resolve chain without registering a loopback
+// proxy session and without holding the shared resolver lock across
+// the network: the caller clones a `ResolverState` snapshot (device
+// ids, cached pass) under a brief lock and hands it over by value.
+// Pass/good-host updates learned during a detached resolve are not
+// written back — `resolve_token_to_url` always tries a fresh pass
+// first, so nothing is lost but a fallback cache refresh.
+
+/// Resolve one token to a playable URL + its request headers on a
+/// detached resolver snapshot (see the section docs). DRM material
+/// is stripped from the URL exactly as the playback path does. The
+/// URL and headers stay in Rust memory and are never logged; the
+/// health probe in `net.rs` needs the headers so its manifest check
+/// is player-equivalent (header-gated hosts answer it exactly as
+/// they would answer playback).
+pub(crate) async fn resolve_token_detached(
+    client: &reqwest::Client,
+    cfg: &RuntimeConfig,
+    mut snapshot: ResolverState,
+    token: &str,
+) -> Result<(String, HashMap<String, String>), String> {
+    // Only when the snapshot does not already carry keys: a latency
+    // batch refreshes once up front (see
+    // `refresh_snapshot_dynamic_keys`) instead of per probe.
+    if snapshot.dynamic_keys.is_none() {
+        maybe_refresh_dynamic_keys(client, cfg, &mut snapshot).await;
+    }
+    let (url, headers) = resolve_token_to_url(client, cfg, &mut snapshot, token).await?;
+    let (url, _drm) = extract_drm(&url);
+    Ok((url, headers))
+}
+
+/// Refresh dynamic keys on a detached snapshot once, before it is
+/// cloned per latency probe. Also strips the bulky in-memory caches
+/// (parsed M3U lists, securelive results) that a probe snapshot
+/// does not need — cloning those per probe would dwarf the probe
+/// itself. Device ids, the cached pass and dynamic keys stay.
+pub(crate) async fn prepare_latency_snapshot(
+    client: &reqwest::Client,
+    cfg: &RuntimeConfig,
+    snapshot: &mut ResolverState,
+) {
+    snapshot.m3u_cache.clear();
+    snapshot.securelive_cache.clear();
+    if snapshot.dynamic_keys.is_none() {
+        maybe_refresh_dynamic_keys(client, cfg, snapshot).await;
+    }
+}
+
+/// Every stream token for a channel in the merged channels feed,
+/// in feed order: `Some(token)` per token-bearing stream, `None`
+/// for a stream listed without one (the feed-known offline case —
+/// no probe is needed or made for it). Token precedence per stream
+/// (`stream_url` before `stream_url_n`) matches
+/// `find_category_channel_stream`, so index `i` here is the same
+/// stream the player resolves as index `i`. `None` when the
+/// channel is not in the feed at all.
+fn find_category_channel_streams(
+    feed: &serde_json::Value,
+    channel_id: &str,
+) -> Option<Vec<Option<String>>> {
+    let source = feed.get("data").unwrap_or(feed);
+    let categories = source.get("categories")?.as_array()?;
+    for cat in categories {
+        let Some(channels) = cat.get("channels").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for ch in channels {
+            if !id_matches(ch, channel_id) {
+                continue;
+            }
+            let streams = ch.get("streams")?.as_array()?;
+            return Some(
+                streams
+                    .iter()
+                    .map(|stream| {
+                        stream
+                            .get("stream_url")
+                            .and_then(|v| v.as_str())
+                            .filter(|t| !t.trim().is_empty())
+                            .map(|t| t.to_string())
+                            .or_else(|| {
+                                stream
+                                    .get("stream_url_n")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|t| !t.trim().is_empty())
+                                    .map(|t| t.to_string())
+                            })
+                    })
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+/// Batch input for `net::channel_latency`: every stream token per
+/// requested channel (channels absent from the feed are simply
+/// absent from the map) plus the runtime config, from one
+/// merged-feed load. The merged feed already carries the mirror's
+/// tokens, so — unlike `resolve_channel` — no extra mirror fetch
+/// is made per miss; a health badge is not worth a feed refetch.
+pub(crate) async fn channel_streams_and_config(
+    state: &crate::AppState,
+    channel_ids: &[String],
+) -> Result<(HashMap<String, Vec<Option<String>>>, RuntimeConfig), String> {
+    let client = state.api.client();
+    let feed = crate::feeds::load_merged_channels_feed(&client, &state.cache_dir, false).await?;
+    let mut streams = HashMap::new();
+    for id in channel_ids {
+        if let Some(list) = find_category_channel_streams(&feed, id) {
+            streams.insert(id.clone(), list);
+        }
+    }
+    let cfg = load_runtime_config(&client, &state.cache_dir).await;
+    Ok((streams, cfg))
+}
+
+/// One highlight's token + display title from the highlights feed.
+/// Highlight entries carry no `title`; it is built from the teams.
+fn find_highlight(feed: &serde_json::Value, highlight_id: &str) -> Option<(String, String)> {
+    let source = feed.get("data").unwrap_or(feed);
+    let highlights = source.get("highlights")?.as_array()?;
+    let item = highlights.iter().find(|h| id_matches(h, highlight_id))?;
+    let first_of = |key: &str| -> Option<String> {
+        item.get(key)
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.to_string())
+    };
+    let token = item
+        .get("video_url")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| t.to_string())
+        .or_else(|| first_of("video_urls"))
+        .or_else(|| {
+            item.get("video_url_n")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| t.to_string())
+        })
+        .or_else(|| first_of("video_urls_n"))?;
+    let team_name = |key: &str| {
+        item.get(key)
+            .and_then(|t| t.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let t1 = team_name("team1");
+    let t2 = team_name("team2");
+    let title = if !t1.is_empty() && !t2.is_empty() {
+        format!("{t1} vs {t2}")
+    } else {
+        first_of("video_titles").unwrap_or_default()
+    };
+    Some((token, title))
+}
+
+/// Resolve one highlight to its playable URL + headers for the
+/// downloader (`highlight::download_highlight`): same feed lookup
+/// and resolve chain as `resolve_highlight`, on a detached resolver
+/// snapshot, without registering a proxy session. The URL and
+/// headers stay in Rust memory and are never logged.
+pub(crate) async fn resolve_highlight_url_detached(
+    state: &crate::AppState,
+    highlight_id: &str,
+) -> Result<(String, HashMap<String, String>), String> {
+    let client = state.api.client();
+    let feed = load_highlights_feed(&client, &state.cache_dir, false).await?;
+    let (token, _title) = find_highlight(&feed, highlight_id)
+        .ok_or_else(|| format!("no highlight with a video token for id {highlight_id}"))?;
+    let cfg = load_runtime_config(&client, &state.cache_dir).await;
+    let mut snapshot = { state.resolver.lock().await.clone() };
+    maybe_refresh_dynamic_keys(&client, &cfg, &mut snapshot).await;
+    let (url, headers) = resolve_token_to_url(&client, &cfg, &mut snapshot, &token).await?;
+    let (url, _drm) = extract_drm(&url);
+    Ok((url, headers))
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,14 +1704,14 @@ pub async fn resolve_stream(
     stream_id: String,
 ) -> Result<ResolveResult, String> {
     let (_result, feed) =
-        crate::feeds::load_merged_live_feeds(&state.api.client, &state.cache_dir, false).await?;
+        crate::feeds::load_merged_live_feeds(&state.api.client(), &state.cache_dir, false).await?;
     // The primary feed currently lists live streams without tokens;
     // the merged feed already carries the mirror's tokens, so the
     // lookup below normally succeeds on the first try.
     let found = find_event_stream(&feed, &event_id, &stream_id);
     let found = match found {
         Some(f) => Some(f),
-        None => match crate::feeds::load_live_feed_mirror(&state.api.client).await {
+        None => match crate::feeds::load_live_feed_mirror(&state.api.client()).await {
             Ok(mirror) => find_event_stream(&mirror, &event_id, &stream_id),
             Err(e) => {
                 eprintln!("[vertex] mirror live feed fallback failed: {e}");
@@ -1455,14 +1722,15 @@ pub async fn resolve_stream(
     let (token, title, stream_type) = found.ok_or_else(|| {
         format!("no stream token for event {event_id} stream {stream_id} (feed lists the stream without a URL or the ids do not match)")
     })?;
-    let cfg = load_runtime_config(&state.api.client, &state.cache_dir).await;
+    let cfg = load_runtime_config(&state.api.client(), &state.cache_dir).await;
     let mut guard = state.resolver.lock().await;
-    maybe_refresh_dynamic_keys(&state.api.client, &cfg, &mut guard).await;
-    let (url, headers) = resolve_token_to_url(&state.api.client, &cfg, &mut guard, &token).await?;
+    maybe_refresh_dynamic_keys(&state.api.client(), &cfg, &mut guard).await;
+    let (url, headers) =
+        resolve_token_to_url(&state.api.client(), &cfg, &mut guard, &token).await?;
     // A DRM block in the resolved URL is player-side: parse the key
     // material out and strip it before the sniff + proxy fetch.
     let (url, drm) = extract_drm(&url);
-    let kind = sniff_kind(&state.api.client, &url, &headers, &stream_type).await;
+    let kind = sniff_kind(&state.api.client(), &url, &headers, &stream_type).await;
     save_device_state(&state.cache_dir, &guard);
     drop(guard);
     Ok(register_resolved(&state, url, headers, kind, title, stream_type, drm).await)
@@ -1545,26 +1813,27 @@ pub async fn resolve_channel(
     stream_index: u32,
 ) -> Result<ResolveResult, String> {
     let feed =
-        crate::feeds::load_merged_channels_feed(&state.api.client, &state.cache_dir, false).await?;
+        crate::feeds::load_merged_channels_feed(&state.api.client(), &state.cache_dir, false)
+            .await?;
     // 1. Category channel (the normal path). The merged feed already
     // carries the mirror's tokens for the primary's tokenless channel
     // streams, so the lookup below normally succeeds on the first try.
     let mut found = find_category_channel_stream(&feed, &channel_id, stream_index);
     if found.is_none() {
-        if let Ok(mirror) = crate::feeds::load_channels_feed_mirror(&state.api.client).await {
+        if let Ok(mirror) = crate::feeds::load_channels_feed_mirror(&state.api.client()).await {
             found = find_category_channel_stream(&mirror, &channel_id, stream_index);
         }
     }
     if let Some((token, title, stream_type)) = found {
-        let cfg = load_runtime_config(&state.api.client, &state.cache_dir).await;
+        let cfg = load_runtime_config(&state.api.client(), &state.cache_dir).await;
         let mut guard = state.resolver.lock().await;
-        maybe_refresh_dynamic_keys(&state.api.client, &cfg, &mut guard).await;
+        maybe_refresh_dynamic_keys(&state.api.client(), &cfg, &mut guard).await;
         let (url, headers) =
-            resolve_token_to_url(&state.api.client, &cfg, &mut guard, &token).await?;
+            resolve_token_to_url(&state.api.client(), &cfg, &mut guard, &token).await?;
         // A DRM block in the resolved URL is player-side: parse the key
         // material out and strip it before the sniff + proxy fetch.
         let (url, drm) = extract_drm(&url);
-        let kind = sniff_kind(&state.api.client, &url, &headers, &stream_type).await;
+        let kind = sniff_kind(&state.api.client(), &url, &headers, &stream_type).await;
         save_device_state(&state.cache_dir, &guard);
         drop(guard);
         return Ok(register_resolved(&state, url, headers, kind, title, stream_type, drm).await);
@@ -1598,17 +1867,17 @@ pub async fn resolve_channel(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let cfg = load_runtime_config(&state.api.client, &state.cache_dir).await;
+    let cfg = load_runtime_config(&state.api.client(), &state.cache_dir).await;
     let mut guard = state.resolver.lock().await;
-    maybe_refresh_dynamic_keys(&state.api.client, &cfg, &mut guard).await;
+    maybe_refresh_dynamic_keys(&state.api.client(), &cfg, &mut guard).await;
     // Parsed M3U, cached in memory for one hour (never on disk: the
     // channel URLs inside are stream URLs).
     let channels = match guard.m3u_cache.get(&channel_id) {
         Some((list, fetched_at)) if now_secs().saturating_sub(*fetched_at) < 3600 => list.clone(),
         _ => {
             let (m3u_url, headers) =
-                resolve_token_to_url(&state.api.client, &cfg, &mut guard, &token).await?;
-            let mut req = state.api.client.get(&m3u_url);
+                resolve_token_to_url(&state.api.client(), &cfg, &mut guard, &token).await?;
+            let mut req = state.api.client().get(&m3u_url);
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
             }
@@ -1655,7 +1924,7 @@ pub async fn resolve_channel(
         ));
     } else {
         let mut guard = state.resolver.lock().await;
-        let r = resolve_token_to_url(&state.api.client, &cfg, &mut guard, &channel_url).await;
+        let r = resolve_token_to_url(&state.api.client(), &cfg, &mut guard, &channel_url).await;
         save_device_state(&state.cache_dir, &guard);
         drop(guard);
         r?
@@ -1663,7 +1932,7 @@ pub async fn resolve_channel(
     // A DRM block in the channel URL is player-side: parse the key
     // material out and strip it before the sniff + proxy fetch.
     let (url, drm) = extract_drm(&url);
-    let kind = sniff_kind(&state.api.client, &url, &headers, "hls").await;
+    let kind = sniff_kind(&state.api.client(), &url, &headers, "hls").await;
     Ok(register_resolved(&state, url, headers, kind, title, "hls".to_string(), drm).await)
 }
 
@@ -1671,69 +1940,50 @@ pub async fn resolve_channel(
 /// the contract has no highlight resolve; highlights carry `video_url`
 /// tokens and would otherwise be unplayable.) `highlight_id` is the
 /// highlight's id from `get_highlights()`.
+///
+/// A downloaded highlight (see `highlight.rs`) plays from local disk
+/// through the proxy's `/file` route — no token resolve, no upstream
+/// fetch, Range served locally — and stays playable even if the feed
+/// no longer lists it or cannot be fetched. Otherwise the token
+/// resolves and streams exactly as before.
 #[tauri::command]
 pub async fn resolve_highlight(
     state: State<'_, crate::AppState>,
     highlight_id: String,
 ) -> Result<ResolveResult, String> {
-    let feed = load_highlights_feed(&state.api.client, &state.cache_dir, false).await?;
-    let source = feed.get("data").unwrap_or(&feed);
-    let highlights = source
-        .get("highlights")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let item = highlights
-        .iter()
-        .find(|h| id_matches(h, &highlight_id))
-        .ok_or_else(|| format!("no highlight with id {highlight_id}"))?;
-    let first_of = |key: &str| -> Option<String> {
-        item.get(key)
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| t.to_string())
+    let cached = crate::highlight::cached_highlight_path(&state.cache_dir, &highlight_id);
+    let feed = load_highlights_feed(&state.api.client(), &state.cache_dir, false).await;
+    let found = match &feed {
+        Ok(feed) => find_highlight(feed, &highlight_id),
+        Err(_) => None,
     };
-    let token = item
-        .get("video_url")
-        .and_then(|v| v.as_str())
-        .filter(|t| !t.trim().is_empty())
-        .map(|t| t.to_string())
-        .or_else(|| first_of("video_urls"))
-        .or_else(|| {
-            item.get("video_url_n")
-                .and_then(|v| v.as_str())
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| t.to_string())
-        })
-        .or_else(|| first_of("video_urls_n"))
-        .ok_or_else(|| format!("highlight {highlight_id} has no video token"))?;
-    // Highlight entries carry no `title`; build one from the teams.
-    let team_name = |key: &str| {
-        item.get(key)
-            .and_then(|t| t.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    let title = {
-        let t1 = team_name("team1");
-        let t2 = team_name("team2");
-        if !t1.is_empty() && !t2.is_empty() {
-            format!("{t1} vs {t2}")
-        } else {
-            first_of("video_titles").unwrap_or_default()
-        }
-    };
-    let cfg = load_runtime_config(&state.api.client, &state.cache_dir).await;
+    if let Some(path) = cached {
+        // Local playback. Title from the feed when it has the item;
+        // a downloaded highlight outlives its feed entry.
+        crate::highlight::touch_highlight(&path);
+        let title = found.map(|(_, title)| title).unwrap_or_default();
+        let (proxy_url, _token) = hls::register_file_session(&state.proxy, path);
+        return Ok(ResolveResult {
+            proxy_url,
+            title,
+            stream_type: "mp4".to_string(),
+            kind: StreamKind::Mp4.as_str().to_string(),
+            drm: None,
+        });
+    }
+    // Not downloaded: the feed (and the token in it) is required.
+    let _feed = feed?;
+    let (token, title) =
+        found.ok_or_else(|| format!("no highlight with a video token for id {highlight_id}"))?;
+    let cfg = load_runtime_config(&state.api.client(), &state.cache_dir).await;
     let mut guard = state.resolver.lock().await;
-    maybe_refresh_dynamic_keys(&state.api.client, &cfg, &mut guard).await;
-    let (url, headers) = resolve_token_to_url(&state.api.client, &cfg, &mut guard, &token).await?;
+    maybe_refresh_dynamic_keys(&state.api.client(), &cfg, &mut guard).await;
+    let (url, headers) =
+        resolve_token_to_url(&state.api.client(), &cfg, &mut guard, &token).await?;
     // A DRM block in the resolved URL is player-side: parse the key
     // material out and strip it before the sniff + proxy fetch.
     let (url, drm) = extract_drm(&url);
-    let kind = sniff_kind(&state.api.client, &url, &headers, "mp4").await;
+    let kind = sniff_kind(&state.api.client(), &url, &headers, "mp4").await;
     save_device_state(&state.cache_dir, &guard);
     drop(guard);
     Ok(register_resolved(&state, url, headers, kind, title, "mp4".to_string(), drm).await)
@@ -2187,7 +2437,7 @@ mod tests {
     #[ignore]
     async fn step0_spot_check_merged_resolve_counts() {
         use crate::feeds::{load_merged_live_feeds, load_runtime_config, ApiClient};
-        let client = ApiClient::new().client;
+        let client = ApiClient::new().client();
         let dir = std::env::temp_dir().join("vertex-spot-check-merged");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
@@ -2266,7 +2516,7 @@ mod tests {
     #[ignore]
     async fn live_tv_link_resolve_of_mirror_token() {
         use crate::feeds::{load_live_feed_mirror, load_runtime_config, ApiClient};
-        let client = ApiClient::new().client;
+        let client = ApiClient::new().client();
         let feed = load_live_feed_mirror(&client)
             .await
             .expect("mirror live feed loads");
@@ -2587,7 +2837,7 @@ mod tests {
 
     async fn probe_setup() -> ProbeCtx {
         use crate::feeds::{load_runtime_config, ApiClient};
-        let client = ApiClient::new().client;
+        let client = ApiClient::new().client();
         let scratch = scratch_dir();
         let cfg = load_runtime_config(&client, &scratch).await;
         let proxy = std::sync::Arc::new(hls::ProxyState::new());
@@ -7094,5 +7344,111 @@ setTimeout(()=>{log('END readyState='+v.readyState+' currentTime='+v.currentTime
         let _ = std::fs::remove_file(&combined_v);
         let _ = std::fs::remove_file(&combined_a);
         println!("REPACK done: outputs in {}", outdir.display());
+    }
+    #[test]
+    fn sniff_evidence_helpers() {
+        assert_eq!(
+            kind_from_content_type("application/dash+xml; charset=utf-8"),
+            Some(StreamKind::Dash)
+        );
+        assert_eq!(
+            kind_from_content_type("application/vnd.apple.mpegurl"),
+            Some(StreamKind::Hls)
+        );
+        assert_eq!(kind_from_content_type("video/mp4"), Some(StreamKind::Mp4));
+        assert_eq!(kind_from_content_type("video/mp2t"), Some(StreamKind::Ts));
+        assert_eq!(kind_from_content_type("application/octet-stream"), None);
+        assert_eq!(kind_from_hint("dash"), StreamKind::Dash);
+        assert_eq!(kind_from_hint("hls"), StreamKind::Hls);
+        assert_eq!(kind_from_hint(""), StreamKind::Unknown);
+    }
+
+    /// Tiny sniff fixture: answers based on whether the request
+    /// carried a Range header, so the retry-without-Range path is
+    /// observable. `ranged` / `plain` are (status, content-type,
+    /// body) for each request shape.
+    async fn sniff_fixture(
+        ranged: (u16, &'static str, &'static str),
+        plain: (u16, &'static str, &'static str),
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let (status, ctype, body) = if head.contains("range:") {
+                        ranged
+                    } else {
+                        plain
+                    };
+                    let reason = if status == 200 { "OK" } else { "Error" };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/stream")
+    }
+
+    fn sniff_test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client builds")
+    }
+
+    #[tokio::test]
+    async fn sniff_retries_without_range_and_uses_body() {
+        // Host 403s Range requests; the plain retry serves an MPD.
+        // The "hls" channel hint must not win over the real body.
+        let url = sniff_fixture(
+            (403, "text/plain", "no ranges"),
+            (
+                200,
+                "application/octet-stream",
+                "<?xml version=\"1.0\"?>\n<MPD></MPD>",
+            ),
+        )
+        .await;
+        let kind = sniff_kind(&sniff_test_client(), &url, &HashMap::new(), "hls").await;
+        assert_eq!(kind, StreamKind::Dash);
+    }
+
+    #[tokio::test]
+    async fn sniff_fetch_failure_is_unknown_not_the_hint() {
+        // Both fetches fail: Unknown, never the default "hls" hint.
+        let url = sniff_fixture((404, "text/plain", "gone"), (404, "text/plain", "gone")).await;
+        let kind = sniff_kind(&sniff_test_client(), &url, &HashMap::new(), "hls").await;
+        assert_eq!(kind, StreamKind::Unknown);
+    }
+
+    #[tokio::test]
+    async fn sniff_uses_content_type_when_body_inconclusive() {
+        let url = sniff_fixture(
+            (200, "application/dash+xml", "not a manifest body"),
+            (200, "application/dash+xml", "not a manifest body"),
+        )
+        .await;
+        let kind = sniff_kind(&sniff_test_client(), &url, &HashMap::new(), "hls").await;
+        assert_eq!(kind, StreamKind::Dash);
+        // Successful but fully inconclusive: the hint is the last
+        // resort, as before.
+        let url = sniff_fixture(
+            (200, "application/octet-stream", "???"),
+            (200, "application/octet-stream", "???"),
+        )
+        .await;
+        let kind = sniff_kind(&sniff_test_client(), &url, &HashMap::new(), "mp4").await;
+        assert_eq!(kind, StreamKind::Mp4);
     }
 }

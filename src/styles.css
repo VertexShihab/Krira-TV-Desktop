@@ -988,3 +988,278 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
   #playerError { backdrop-filter: none; -webkit-backdrop-filter: none; }
   .err-card { background: var(--card); backdrop-filter: none; -webkit-backdrop-filter: none; }
 }
+
+/* ==========================================================================
+   PHASE-0 SCAFFOLDING — universal search, settings additions,
+   multi-view, badges, reminder / team-follow chips.
+   AniStation tokens only (light + dark come from the variables);
+   no new red/orange. Later phases wire behaviour onto these classes.
+   ========================================================================== */
+
+/* --- titlebar universal search: compact pill next to back/forward,
+   widens on focus, grouped dropdown below. The bar is 54px and the
+   window min-width is 960px, so the resting pill stays narrow and
+   only takes room while typing. Inside .tb-nav, so player mode
+   (which hides .tb-nav) hides search with the nav buttons. --- */
+.tb-search {
+  position: relative; display: flex; align-items: center; gap: 7px;
+  height: 34px; width: 232px; margin-left: 4px; padding: 0 12px;
+  background: var(--card2); border: 1px solid var(--line);
+  border-radius: 999px; flex: 0 1 auto; min-width: 120px;
+  transition: width var(--slow) var(--ease), border-color var(--fast) var(--ease);
+}
+.tb-search:focus-within { width: 320px; border-color: var(--muted); }
+.tb-search-ico { display: inline-flex; color: var(--muted); flex: none; }
+.tb-search input {
+  flex: 1 1 auto; min-width: 0; border: 0; outline: none;
+  background: transparent; color: var(--text); font-size: 13.5px; padding: 0;
+}
+.tb-search input::placeholder { color: var(--muted); }
+.tb-search-results {
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 120;
+  width: min(420px, 80vw); max-height: min(480px, 70vh); overflow-y: auto;
+  padding: 8px; border-radius: 16px;
+  background: var(--glass-fill-strong);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  border: 1px solid var(--line); box-shadow: 0 24px 60px var(--shadow);
+  color: var(--text);
+}
+/* Search result groups (Matches / Channels / Highlights / IPTV). */
+.gs-group { padding: 4px 0; }
+.gs-group + .gs-group { border-top: 1px solid var(--line); }
+.gs-group-title {
+  font-size: 11px; font-weight: 700; letter-spacing: .9px;
+  text-transform: uppercase; color: var(--muted); padding: 6px 10px 4px;
+}
+.gs-row {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 8px 10px; background: none; border: none; border-radius: 10px;
+  color: var(--text); text-align: left; font-size: 14px;
+}
+.gs-row:hover, .gs-row.active { background: var(--accent-dim); }
+.gs-row-main { flex: 1; min-width: 0; }
+.gs-row-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gs-row-sub { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gs-empty { color: var(--muted); font-size: 13.5px; padding: 14px 10px; text-align: center; }
+
+/* --- settings additions: switch (proxy mockup), action row, status --- */
+/* iOS-style switch on the monochrome tokens: quiet track off,
+   inverted pill track on, knob slides. A checkbox underneath, so
+   label clicks and keyboard toggling keep working. */
+.set-switch {
+  grid-row: 1 / span 2; grid-column: 2;
+  appearance: none; -webkit-appearance: none;
+  width: 51px; height: 31px; margin: 0; flex: none; cursor: pointer;
+  border-radius: 999px; border: 1px solid var(--line);
+  background: var(--card2); position: relative;
+  transition: background var(--fast) var(--ease);
+}
+.set-switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px;
+  width: 25px; height: 25px; border-radius: 50%;
+  background: var(--muted);
+  transition: transform var(--fast) var(--ease), background var(--fast) var(--ease);
+}
+.set-switch:checked { background: var(--pill); border-color: transparent; }
+.set-switch:checked::after { transform: translateX(20px); background: var(--pill-text); }
+.set-switch:disabled { opacity: .45; cursor: default; }
+.set-actions {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding-top: 14px; margin-top: 4px; border-top: 1px solid var(--line);
+}
+.set-status { color: var(--muted); font-size: 13px; }
+/* Wider than the IPTV form default so the proxy password
+   placeholder fits whole. */
+.settings-card .iptv-input { width: min(320px, 45vw); }
+/* Storage row button sits in the set-row control column. */
+.set-row > .btn { grid-row: 1 / span 2; grid-column: 2; }
+
+/* --- latency + health badges: quiet corner chips on cards.
+   The chip morphs by health: latency ms when online, "2/3
+   online" when mixed, "Offline" (monochrome grey, never
+   red/orange) when every stream / the host is known offline,
+   "—" while unknown. Quality: player/card resolution label
+   (e.g. 1080p). Monochrome glass so they read on any thumbnail;
+   .lat-badge.fast/.slow only shift text via the existing
+   green/muted tokens. --- */
+.lat-badge, .quality-badge {
+  position: absolute; z-index: 2;
+  padding: 2px 8px; border-radius: 999px;
+  background: rgba(0,0,0,.62); color: #F5F5F7;
+  border: 1px solid rgba(255,255,255,.16);
+  font-size: 11px; font-weight: 700; line-height: 1.5;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  pointer-events: none;
+}
+/* Bottom-right, offset left of the card foot's multi-view icon:
+   top-left covered the channel logo, top-right is the star. */
+.lat-badge { bottom: 10px; right: 44px; }
+.lat-badge.fast { color: #4ADE80; }
+.lat-badge.slow { color: #C7C7CC; }
+.quality-badge { bottom: 10px; right: 10px; }
+/* Inline variants for list rows (not corner-absolute). */
+.lat-badge.inline, .quality-badge.inline {
+  position: static; background: var(--card2); color: var(--muted);
+  border-color: var(--line);
+}
+.lat-badge.inline.fast { color: var(--green); }
+/* Health states: offline is flat monochrome grey (readable, not
+   alarming); mixed/online stay quiet. */
+.lat-badge.offline {
+  background: rgba(58,58,64,.88); color: #D8D8DE;
+  border-color: rgba(255,255,255,.22);
+  text-transform: uppercase; letter-spacing: .4px; font-size: 10.5px;
+}
+.lat-badge.mixed { color: #C7C7CC; }
+.lat-badge.online { color: #E8E8ED; }
+.lat-badge.inline.offline {
+  background: var(--card2); color: var(--muted); border-color: var(--line);
+}
+.lat-badge.inline.mixed, .lat-badge.inline.online { color: var(--muted); }
+/* Offline cards/rows: muted grey treatment — logo desaturated,
+   name/meta dimmed — while star / multi-view / the chip itself
+   stay fully readable and clickable (offline is a verdict, not
+   a lock: the card still opens and tries). */
+.card.is-offline, .event-row.is-offline { background: var(--card2); }
+.card.is-offline .logo, .event-row.is-offline .mc-crest {
+  filter: grayscale(1); opacity: .55;
+}
+.card.is-offline .name, .event-row.is-offline .team-name,
+.event-row.is-offline .mc-score { color: var(--muted); }
+.card.is-offline .meta, .card.is-offline .play-hint { opacity: .75; }
+.gs-row.is-offline .gs-row-name { color: var(--muted); }
+.gs-row .lat-badge { flex: none; }
+/* Player server picker: offline rows muted, Offline badge grey
+   (the Fastest pill is accent-coloured; offline never is). The
+   row stays selectable unless tokenless — see player.js. */
+.p-pop-opt.is-offline { opacity: .55; }
+.p-pop-opt.is-offline.active { opacity: .8; }
+.p-pop-opt.is-offline .pm-fastest {
+  background: rgba(255,255,255,.18); color: #E8E8ED;
+}
+.p-pop-opt.is-offline.active .pm-fastest {
+  background: rgba(0,0,0,.14); color: #333;
+}
+
+/* --- reminder bell + team-follow chip (upcoming rows / team names) --- */
+.remind-btn {
+  background: none; border: none; color: var(--muted); padding: 2px 4px;
+  flex: none; line-height: 0; display: inline-flex; border-radius: 50%;
+}
+.remind-btn:hover { color: var(--text); }
+.remind-btn svg { width: 17px; height: 17px; }
+.remind-btn.on { color: var(--text); }
+.remind-btn.on svg { fill: currentColor; }
+.follow-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 11px; border-radius: 999px;
+  background: var(--card2); border: 1px solid var(--line);
+  color: var(--text); font-size: 12.5px; font-weight: 600;
+  /* Size to content and wrap instead of truncating: long team
+     names on Upcoming cards stay fully readable. */
+  flex: 0 1 auto; min-width: 0; max-width: 100%; width: fit-content;
+  white-space: normal; overflow-wrap: break-word; line-height: 1.3;
+  text-align: left;
+}
+.follow-chip:hover { background: var(--card); }
+.follow-chip.on { background: var(--pill); color: var(--pill-text); border-color: transparent; font-weight: 700; }
+.follow-chip svg { width: 13px; height: 13px; flex: none; }
+
+/* --- multi-view: full-surface grid under the title bar (same
+   geometry as #player-root), toolbar on top, tiles below.
+   Layouts: .mv-layout-2x2 (equal quarters) and .mv-layout-1p1
+   (one large tile + one small column tile). The focused tile
+   (audio) carries the focus ring; tile chrome is transparent
+   over the video like the single player. --- */
+#multiview {
+  position: fixed; left: 0; right: 0; bottom: 0; top: 54px; z-index: 39;
+  background: #000; display: flex; flex-direction: column;
+}
+#multiview[hidden] { display: none !important; }
+body.player-mode #multiview { top: 40px; }
+.mv-toolbar {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+  padding: 10px 16px; background: var(--surface);
+  border-bottom: 1px solid var(--line); color: var(--text);
+}
+.mv-title { font-size: 15px; font-weight: 800; }
+.mv-toolbar .spacer { flex: 1; }
+.mv-tool-btn { padding: 7px 14px; font-size: 13px; font-weight: 700; }
+.mv-add-more svg { width: 14px; height: 14px; flex: none; }
+/* Floating queue pill (injected by multiview.js): bottom-right,
+   above the list (z 38, under multi-view 39 / player 40 so the
+   full player covers it), AniStation inverted-pill tokens.
+   Only the pill box itself intercepts taps. */
+.mv-pill {
+  position: fixed; right: 22px; bottom: 22px; z-index: 38;
+  display: flex; align-items: center; gap: 2px;
+  background: var(--pill); color: var(--pill-text);
+  border: 1px solid var(--line); border-radius: 999px;
+  padding: 4px 4px 4px 16px;
+  box-shadow: 0 10px 30px var(--shadow);
+}
+.mv-pill-main {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: none; border: none; color: inherit;
+  font: inherit; font-size: 14px; font-weight: 700;
+  padding: 7px 4px 7px 0; cursor: pointer; white-space: nowrap;
+}
+.mv-pill-main svg { width: 16px; height: 16px; flex: none; }
+.mv-pill-clear {
+  flex: none; width: 30px; height: 30px; border: none; border-radius: 50%;
+  background: transparent; color: inherit; opacity: .7;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer;
+}
+.mv-pill-clear:hover { opacity: 1; background: rgba(127,127,127,.28); }
+.mv-pill-clear svg { width: 14px; height: 14px; }
+/* Mini player owns the bottom-right corner (360x236 at 16px):
+   ride above it instead of hiding underneath. The pill is
+   appended to <body> after #player-root, so ~ reaches it. */
+#player-root.mini:not([hidden]) ~ .mv-pill { bottom: 264px; }
+.mv-grid { flex: 1; min-height: 0; display: grid; gap: 4px; padding: 4px; }
+.mv-layout-2x2 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.mv-layout-1p1 { grid-template-columns: 2fr 1fr; grid-template-rows: 1fr 1fr; }
+.mv-layout-1p1 .mv-tile:first-child { grid-row: 1 / span 2; }
+.mv-tile {
+  position: relative; min-width: 0; min-height: 0; overflow: hidden;
+  background: #0C0C0D; border-radius: 10px;
+  outline: 2px solid transparent; outline-offset: -2px;
+}
+.mv-tile.focused { outline-color: var(--text); }
+.mv-tile video { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; }
+.mv-tile-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 3;
+  display: flex; align-items: center; gap: 8px; padding: 18px 12px 8px;
+  background: linear-gradient(transparent, rgba(0,0,0,.72));
+  color: #fff; opacity: 0; transition: opacity var(--fast) var(--ease);
+}
+.mv-tile:hover .mv-tile-bar, .mv-tile.focused .mv-tile-bar { opacity: 1; }
+.mv-tile-title {
+  flex: 1; min-width: 0; font-size: 13px; font-weight: 700;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  text-shadow: 0 1px 3px rgba(0,0,0,.85);
+}
+.mv-tile-btn {
+  flex: none; width: 32px; height: 32px; border: none; border-radius: 50%;
+  background: transparent; color: #fff;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.mv-tile-btn:hover { background: rgba(255,255,255,.22); }
+.mv-tile-btn svg { width: 16px; height: 16px; filter: drop-shadow(0 1px 3px rgba(0,0,0,.85)); }
+.mv-tile-empty {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  color: var(--muted); font-size: 13.5px; font-weight: 600; text-align: center; padding: 16px;
+}
+
+/* --- optimization: skip rendering off-screen cards/rows.
+   contain-intrinsic-size keeps scroll height stable (estimates
+   from the fixed paddings/min-heights above); `auto` remembers the
+   real size after first render. --- */
+.card { content-visibility: auto; contain-intrinsic-size: auto 150px; }
+.event-row { content-visibility: auto; contain-intrinsic-size: auto 82px; }
+.score-row { content-visibility: auto; contain-intrinsic-size: auto 54px; }
+.iptv-row { content-visibility: auto; contain-intrinsic-size: auto 76px; }
+.iptv-cat { content-visibility: auto; contain-intrinsic-size: auto 54px; }
+.iptv-ep-row { content-visibility: auto; contain-intrinsic-size: auto 48px; }
