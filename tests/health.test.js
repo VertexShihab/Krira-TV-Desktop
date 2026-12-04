@@ -215,11 +215,22 @@ test('healthChipState: Offline / mixed count / latency / unknown', () => {
   chip = F.healthChipState(entry([st('offline'), st('unknown')]));
   assert.equal(chip.text, '1 offline');
   assert.equal(chip.cardOffline, false);
-  // Unknown: unobtrusive dash.
+  // Checked but inconclusive: explicit "Unknown" verdict, never
+  // the probing dash (the eternal-dash bug: resolve failures
+  // looked unprobed forever). Card does not mute.
   chip = F.healthChipState(entry([st('unknown')]));
-  assert.equal(chip.text, '—');
+  assert.equal(chip.text, 'Unknown');
+  assert.equal(chip.cls, 'unknown');
   assert.equal(chip.cardOffline, false);
+  // Still unchecked (probe not landed): dash only while probing.
+  chip = F.healthChipState(entry([
+    { health: 'unknown', ms: null, checked: false },
+  ]));
+  assert.equal(chip.text, '—');
   chip = F.healthChipState(null);
+  assert.equal(chip.text, '—');
+  // Feed seed with a token: unchecked until probed, dash.
+  chip = F.healthChipState(null, [{ has_token: true }]);
   assert.equal(chip.text, '—');
   // Host-level (IPTV) entries.
   chip = F.healthChipState({ health: 'offline', ms: null, streams: [] });
@@ -227,6 +238,11 @@ test('healthChipState: Offline / mixed count / latency / unknown', () => {
   assert.equal(chip.cardOffline, true);
   chip = F.healthChipState({ health: 'online', ms: 64, streams: [] });
   assert.equal(chip.text, '64ms');
+  // Host-level checked-unknown is an explicit verdict too.
+  chip = F.healthChipState(
+    { health: 'unknown', ms: null, streams: [], complete: true });
+  assert.equal(chip.text, 'Unknown');
+  assert.equal(chip.cardOffline, false);
   // Feed seed: tokenless streams are offline before any probe.
   chip = F.healthChipState(null, [{ has_token: false }, { has_token: false }]);
   assert.equal(chip.text, 'Offline');
@@ -248,6 +264,15 @@ test('latEntryStale: TTL for complete, short retry for partial, force', () => {
   assert.equal(F.latEntryStale(partial, now + 10000, false), false);
   assert.equal(F.latEntryStale(partial, now + 15000, false), true,
     'unchecked streams retry after 15 s, not the full TTL');
+  // Complete-but-unknown retries after 60 s (transient resolve
+  // failure recovery), not the 5-minute TTL.
+  const unknown = { at: now, complete: true, health: 'unknown' };
+  assert.equal(F.latEntryStale(unknown, now + 30000, false), false);
+  assert.equal(F.latEntryStale(unknown, now + 60000, false), true,
+    'unknown verdict retries after 60 s');
+  const online = { at: now, complete: true, health: 'online' };
+  assert.equal(F.latEntryStale(online, now + 60000, false), false,
+    'online verdict keeps the full TTL');
 });
 
 test('ingest + noteStreamHealth: cache drives card verdicts', () => {

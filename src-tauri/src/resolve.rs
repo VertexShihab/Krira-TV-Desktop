@@ -13,7 +13,13 @@
 //!    `{"op":"pass","app_key":"001","device_id":...}` to the tv_link host
 //!    (Chrome UA — Cloudflare blocks anything else), then POST
 //!    `{"op":"open","app_key":"001","pass":...,"blob":<token>}`. The
-//!    `open` call occasionally drops the connection; retry once.
+//!    cached pass is tried first and a fresh pass is fetched only on
+//!    a 401 / transport failure: fetching a fresh pass for every
+//!    resolve saturates tv_link (a grid of latency probes doing it
+//!    12-wide dropped a quarter to a third of first opens), while a
+//!    shared pass at low concurrency resolves in about a second.
+//!    Transport drops on pass/open retry with short backoff; HTTP
+//!    verdicts (401, 422 cannot_open, ok=false) never retry.
 //! 3. Scheme dispatch for a decrypted token:
 //!    * `http…` — direct (proxy it).
 //!    * `iptv://<provider>:<cid>` — signed resolve (`Lu4/g` + `Lu4/h`):
@@ -1077,8 +1083,53 @@ async fn resolve_securelive(
     }
 }
 
+/// Per-request tv_link timeout. A shared-pass open answers in
+/// about a second even from a slow network; 15 s per request let
+/// pass+open+retry stacks eat the whole latency-probe budget.
+const TV_LINK_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Whether a tv_link request error is a transport drop worth a
+/// short-backoff retry (connection reset/refused, request or body
+/// failure). Timeouts are not retried — the host is saturated or
+/// unreachable and another attempt only adds load — and HTTP
+/// responses are verdicts, handled by the caller, never retried.
+fn tv_link_transport_retryable(e: &reqwest::Error) -> bool {
+    !e.is_timeout() && (e.is_connect() || e.is_request() || e.is_body())
+}
+
+/// A 422 / `cannot_open` open verdict is about the token, not the
+/// pass: fetching a fresh pass cannot change it, so it is never
+/// retried (neither transport retry nor fresh-pass retry).
+fn tv_link_cannot_open(err: &str) -> bool {
+    err.contains("422") || err.contains("cannot_open")
+}
+
+async fn tv_link_backoff(attempt: usize) {
+    tokio::time::sleep(std::time::Duration::from_millis(250 << attempt.min(2))).await;
+}
+
+/// tv_link hosts in try order: the host that worked last time
+/// first, then the rest of the config list.
+fn tv_link_ordered_hosts(cfg: &RuntimeConfig, state: &ResolverState) -> Vec<String> {
+    let hosts = cfg.tv_link_hosts();
+    let mut ordered: Vec<String> = Vec::new();
+    if let Some(good) = &state.tv_link_good_url {
+        if hosts.contains(good) {
+            ordered.push(good.clone());
+        }
+    }
+    for h in &hosts {
+        if !ordered.contains(h) {
+            ordered.push(h.clone());
+        }
+    }
+    ordered
+}
+
 /// tv_link `op=pass` (`LE4/u.d`): fetch a fresh pass, or return the
-/// cached one when `use_cached`. Returns `(pass, http_status)`.
+/// cached one when `use_cached` and one exists. Transport drops
+/// retry twice per host with short backoff; an HTTP error status
+/// moves to the next host without retrying.
 async fn tv_link_pass(
     client: &reqwest::Client,
     cfg: &RuntimeConfig,
@@ -1090,60 +1141,63 @@ async fn tv_link_pass(
             return Ok(pass.clone());
         }
     }
-    let hosts = cfg.tv_link_hosts();
-    if hosts.is_empty() {
+    let ordered = tv_link_ordered_hosts(cfg, state);
+    if ordered.is_empty() {
         return Err("tv_link: no tv_link_url in config".to_string());
-    }
-    // Good URL first (the host that worked last time).
-    let mut ordered: Vec<String> = Vec::new();
-    if let Some(good) = &state.tv_link_good_url {
-        if hosts.contains(good) {
-            ordered.push(good.clone());
-        }
-    }
-    for h in &hosts {
-        if !ordered.contains(h) {
-            ordered.push(h.clone());
-        }
     }
     let device_id = state.device_id.clone();
     let mut last_err = String::new();
     for host in &ordered {
         let body = serde_json::json!({"op": "pass", "app_key": APP_KEY, "device_id": device_id});
-        match post_json(client, host, &body)
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                let status = resp.status();
-                if !status.is_success() {
-                    last_err = format!("tv_link pass HTTP {status}");
-                    continue;
-                }
-                match resp.json::<serde_json::Value>().await {
-                    Ok(v) => {
-                        if let Some(pass) = v.get("pass").and_then(|p| p.as_str()) {
-                            if !pass.is_empty() {
-                                state.tv_link_pass = Some(pass.to_string());
-                                state.tv_link_good_url = Some(host.clone());
-                                return Ok(pass.to_string());
-                            }
-                        }
-                        last_err = "tv_link pass response has no pass".to_string();
+        for attempt in 0..3 {
+            match post_json(client, host, &body)
+                .timeout(TV_LINK_REQUEST_TIMEOUT)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        last_err = format!("tv_link pass HTTP {status}");
+                        break;
                     }
-                    Err(e) => last_err = format!("tv_link pass is not JSON: {e}"),
+                    match resp.json::<serde_json::Value>().await {
+                        Ok(v) => {
+                            if let Some(pass) = v.get("pass").and_then(|p| p.as_str()) {
+                                if !pass.is_empty() {
+                                    state.tv_link_pass = Some(pass.to_string());
+                                    state.tv_link_good_url = Some(host.clone());
+                                    return Ok(pass.to_string());
+                                }
+                            }
+                            last_err = "tv_link pass response has no pass".to_string();
+                        }
+                        Err(e) => last_err = format!("tv_link pass is not JSON: {e}"),
+                    }
+                    break;
+                }
+                Err(e) => {
+                    let retryable = tv_link_transport_retryable(&e);
+                    last_err = format!("tv_link pass request failed: {e}");
+                    if retryable && attempt < 2 {
+                        tv_link_backoff(attempt).await;
+                        continue;
+                    }
+                    break;
                 }
             }
-            Err(e) => last_err = format!("tv_link pass request failed: {e}"),
         }
     }
     Err(format!("tv_link pass failed: {last_err}"))
 }
 
 /// tv_link `op=open` (`LE4/t;b`): exchange a pass + token blob for a
-/// playable URL. Retries once on transport failure (the server
-/// occasionally drops the connection with no response).
+/// playable URL. Transport drops retry twice per host with short
+/// backoff (the server occasionally drops the connection with no
+/// response, especially under concurrent load); HTTP verdicts —
+/// 401 (pass expired, returned at once so the caller can fetch a
+/// fresh pass), 422 cannot_open and every other status or
+/// ok=false body — are never retried.
 async fn tv_link_open(
     client: &reqwest::Client,
     cfg: &RuntimeConfig,
@@ -1151,27 +1205,16 @@ async fn tv_link_open(
     pass: &str,
     blob: &str,
 ) -> Result<String, String> {
-    let hosts = cfg.tv_link_hosts();
-    if hosts.is_empty() {
+    let ordered = tv_link_ordered_hosts(cfg, state);
+    if ordered.is_empty() {
         return Err("tv_link: no tv_link_url in config".to_string());
-    }
-    let mut ordered: Vec<String> = Vec::new();
-    if let Some(good) = &state.tv_link_good_url {
-        if hosts.contains(good) {
-            ordered.push(good.clone());
-        }
-    }
-    for h in &hosts {
-        if !ordered.contains(h) {
-            ordered.push(h.clone());
-        }
     }
     let body = serde_json::json!({"op": "open", "app_key": APP_KEY, "pass": pass, "blob": blob});
     let mut last_err = String::new();
     for host in &ordered {
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             match post_json(client, host, &body)
-                .timeout(std::time::Duration::from_secs(15))
+                .timeout(TV_LINK_REQUEST_TIMEOUT)
                 .send()
                 .await
             {
@@ -1184,24 +1227,41 @@ async fn tv_link_open(
                             }
                             if !status.is_success() {
                                 last_err = format!("tv_link open HTTP {status}");
+                                if tv_link_cannot_open(&last_err) {
+                                    return Err(format!("tv_link open failed: {last_err}"));
+                                }
                                 break;
                             }
                             match parse_tv_link_open(&text) {
                                 Ok(url) => return Ok(url),
                                 Err(e) => {
+                                    if tv_link_cannot_open(&e) {
+                                        return Err(format!("tv_link open failed: {e}"));
+                                    }
                                     last_err = e;
                                     break;
                                 }
                             }
                         }
-                        Err(e) => last_err = format!("tv_link open read failed: {e}"),
+                        Err(e) => {
+                            let retryable = tv_link_transport_retryable(&e);
+                            last_err = format!("tv_link open read failed: {e}");
+                            if retryable && attempt < 2 {
+                                tv_link_backoff(attempt).await;
+                                continue;
+                            }
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
+                    let retryable = tv_link_transport_retryable(&e);
                     last_err = format!("tv_link open request failed: {e}");
-                    if attempt == 0 {
-                        continue; // retry once on transport failure
+                    if retryable && attempt < 2 {
+                        tv_link_backoff(attempt).await;
+                        continue;
                     }
+                    break;
                 }
             }
         }
@@ -1210,8 +1270,14 @@ async fn tv_link_open(
 }
 
 /// Resolve one encrypted token to a playable URL: local decrypt first,
-/// then the tv_link `pass`/`open` flow (fresh pass, then cached pass
-/// on 401 / failure). Returns `(url, headers)`.
+/// then the tv_link `pass`/`open` flow with the CACHED pass first —
+/// a fresh pass is fetched only when the cached one is rejected
+/// (401) or the open fails in transport. Fetching a fresh pass for
+/// every resolve was the saturation bug: a latency-probe grid ran
+/// 12 pass+open pairs at once and tv_link dropped a quarter to a
+/// third of first opens, so probes timed out and play resolves
+/// queued behind the same storm. A 422 cannot_open verdict is
+/// about the token and returns at once. Returns `(url, headers)`.
 async fn resolve_token_to_url(
     client: &reqwest::Client,
     cfg: &RuntimeConfig,
@@ -1238,23 +1304,30 @@ async fn resolve_token_to_url(
         }
         return Err("token decrypt produced an unsupported scheme".to_string());
     }
-    // 2. tv_link: fresh pass first, cached pass on failure (LE4/t;b).
+    // 2. tv_link: cached pass first; fresh pass only on 401 /
+    // transport failure. With no cached pass the first attempt
+    // fetches (and caches) one, so there is no second attempt.
+    let had_cached_pass = state.tv_link_pass.is_some();
     let mut last_err = String::new();
-    for use_cached in [false, true] {
+    for use_cached in [true, false] {
+        if !use_cached && !had_cached_pass {
+            break;
+        }
         match tv_link_pass(client, cfg, state, use_cached).await {
             Ok(pass) => {
                 let snapshot = state.clone();
                 match tv_link_open(client, cfg, &snapshot, &pass, token).await {
                     Ok(url) => return Ok((url, HashMap::new())),
                     Err(e) => {
+                        if tv_link_cannot_open(&e) {
+                            return Err(format!("token resolve failed: {e}"));
+                        }
+                        if e.contains("401") {
+                            // Dead pass: drop it so no later resolve
+                            // reuses it, then fetch a fresh one.
+                            state.tv_link_pass = None;
+                        }
                         last_err = e;
-                        if last_err.contains("401") {
-                            continue; // try the other pass source
-                        }
-                        // Non-401 open failure: still try the cached pass once.
-                        if !use_cached {
-                            continue;
-                        }
                     }
                 }
             }
@@ -1459,8 +1532,10 @@ async fn register_resolved(
 // the network: the caller clones a `ResolverState` snapshot (device
 // ids, cached pass) under a brief lock and hands it over by value.
 // Pass/good-host updates learned during a detached resolve are not
-// written back — `resolve_token_to_url` always tries a fresh pass
-// first, so nothing is lost but a fallback cache refresh.
+// written back; the latency batch instead prefetches ONE fresh pass
+// into the snapshot before cloning it per probe (see
+// `prepare_latency_snapshot`), and `net.rs` writes that pass back
+// to the shared state so playback reuses it too.
 
 /// Resolve one token to a playable URL + its request headers on a
 /// detached resolver snapshot (see the section docs). DRM material
@@ -1486,11 +1561,18 @@ pub(crate) async fn resolve_token_detached(
     Ok((url, headers))
 }
 
-/// Refresh dynamic keys on a detached snapshot once, before it is
-/// cloned per latency probe. Also strips the bulky in-memory caches
-/// (parsed M3U lists, securelive results) that a probe snapshot
-/// does not need — cloning those per probe would dwarf the probe
-/// itself. Device ids, the cached pass and dynamic keys stay.
+/// Prepare a detached snapshot once, before it is cloned per
+/// latency probe: strip the bulky in-memory caches (parsed M3U
+/// lists, securelive results) a probe snapshot does not need —
+/// cloning those per probe would dwarf the probe itself — refresh
+/// dynamic keys when needed, and prefetch ONE fresh tv_link pass
+/// shared by the whole batch. Without the shared pass every probe
+/// whose snapshot pass was stale (or absent) fetched its own pass
+/// concurrently and saturated tv_link; with it, probes only pay
+/// the `open` leg, and a 401 mid-batch is the only path back to a
+/// per-probe pass fetch. The prefetch is time-boxed and best
+/// effort: on failure the snapshot keeps whatever pass it had and
+/// probes fall back to cached-first resolve as usual.
 pub(crate) async fn prepare_latency_snapshot(
     client: &reqwest::Client,
     cfg: &RuntimeConfig,
@@ -1501,6 +1583,11 @@ pub(crate) async fn prepare_latency_snapshot(
     if snapshot.dynamic_keys.is_none() {
         maybe_refresh_dynamic_keys(client, cfg, snapshot).await;
     }
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        tv_link_pass(client, cfg, snapshot, false),
+    )
+    .await;
 }
 
 /// Every stream token for a channel in the merged channels feed,
@@ -1561,14 +1648,20 @@ pub(crate) async fn channel_streams_and_config(
     channel_ids: &[String],
 ) -> Result<(HashMap<String, Vec<Option<String>>>, RuntimeConfig), String> {
     let client = state.api.client();
-    let feed = crate::feeds::load_merged_channels_feed(&client, &state.cache_dir, false).await?;
+    // Feed and config load concurrently: on a cold launch the
+    // config is not cached yet, and loading it after the feed
+    // gated every latency chip behind two sequential CDN fetches.
+    let (feed, cfg) = tokio::join!(
+        crate::feeds::load_merged_channels_feed(&client, &state.cache_dir, false),
+        load_runtime_config(&client, &state.cache_dir),
+    );
+    let feed = feed?;
     let mut streams = HashMap::new();
     for id in channel_ids {
         if let Some(list) = find_category_channel_streams(&feed, id) {
             streams.insert(id.clone(), list);
         }
     }
-    let cfg = load_runtime_config(&client, &state.cache_dir).await;
     Ok((streams, cfg))
 }
 
@@ -2170,6 +2263,21 @@ mod tests {
         assert!(parse_tv_link_open(&bad).is_err());
         let empty = serde_json::json!({"ok": true, "url": ""}).to_string();
         assert!(parse_tv_link_open(&empty).is_err());
+    }
+
+    #[test]
+    fn tv_link_cannot_open_is_never_retried() {
+        // Token verdicts: no transport retry, no fresh-pass retry.
+        assert!(tv_link_cannot_open(
+            "tv_link open HTTP 422 Unprocessable Entity"
+        ));
+        assert!(tv_link_cannot_open(
+            "tv_link open returned ok=false: cannot_open"
+        ));
+        // Pass/transport failures stay retryable paths.
+        assert!(!tv_link_cannot_open("tv_link open: 401 (pass expired)"));
+        assert!(!tv_link_cannot_open("tv_link open request failed: reset"));
+        assert!(!tv_link_cannot_open("tv_link open HTTP 503"));
     }
 
     #[test]

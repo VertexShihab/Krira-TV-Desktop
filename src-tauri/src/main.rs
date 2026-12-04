@@ -200,6 +200,7 @@ fn main() {
             cache_dir,
             iptv_catalogs: std::sync::Mutex::new(HashMap::new()),
         })
+        .manage(update::UpdateDownloadState::default())
         .setup(move |_app| {
             // Start the loopback proxy before the window is created, so
             // the renderer can play through it from the first paint.
@@ -242,6 +243,9 @@ fn main() {
             // highlight.rs / iptv.rs) + the two fully implemented
             // helpers above.
             update::check_update,
+            update::download_update,
+            update::cancel_update_download,
+            update::install_update,
             net::get_proxy_settings,
             net::set_proxy_settings,
             net::channel_latency,

@@ -1,45 +1,72 @@
-/* VertexTV update check.
+/* VertexTV in-app update: check, download, verify, install.
  *
- * Pattern adapted from AniFam's updater (check-only + link; no
- * download/install in this round): the Rust `check_update` command
- * asks the public GitHub releases API for the latest
- * VertexShihab/VertexTV-Desktop release and compares it with the
- * running version. A newer release is offered in a small dialog
- * whose "View release" button opens the GitHub release page through
- * `open_external` (github.com URLs only, enforced in Rust).
+ * Ported from AniFam's updater (round 27 protections): the Rust
+ * `check_update` command asks the public GitHub releases API for
+ * the latest VertexShihab/VertexTV-Desktop release and resolves
+ * the NSIS installer asset; `download_update` streams it in the
+ * background (async in Rust, so this dialog and the window stay
+ * responsive), emitting `update:progress` events, and resolves
+ * only once the file is complete and verified (byte count +
+ * SHA-256 when GitHub provides a digest — a partial or corrupt
+ * installer is deleted in Rust and never launches);
+ * `install_update` re-verifies, launches the installer and
+ * closes the app. `cancel_update_download` stops an in-flight
+ * download promptly, including on a stalled connection.
+ *
+ * Dialog states: available (Download update / View release /
+ * Later) -> downloading (progress bar, % + MB, Cancel) -> ready
+ * (Install now / Later) -> error (message, Retry / View release
+ * / Close). Closing the dialog mid-download (Esc / backdrop)
+ * cancels the download instead of letting it finish in the
+ * background. On non-Windows, or when the release carries no
+ * installer asset, only View release is offered.
  *
  *   window.Updater.check(manual)  -> Promise<UpdateInfo|null>
  *       manual=true when the user pressed #updateCheckBtn: the
  *       outcome is always reported in #updateStatus, and an
- *       available update opens the dialog even if that version was
- *       snoozed. manual=false/omitted is the quiet startup check:
- *       offline / up-to-date shows nothing, an available update
- *       opens the dialog unless that exact version was snoozed.
- *       UpdateInfo is the Rust shape, camelCase:
- *       { current, latest, available, url }.
+ *       available update opens the dialog even if that version
+ *       was snoozed. manual=false/omitted is the quiet startup
+ *       check: offline / up-to-date shows nothing, an available
+ *       update opens the dialog unless that exact version was
+ *       snoozed. UpdateInfo is the Rust shape, camelCase:
+ *       { current, latest, available, url, asset, os } where
+ *       asset is { name, size, downloadUrl, sha256 } or null.
  *       Resolves null when the check could not run.
  *   window.Updater.init()         wire #updateCheckBtn (once) and
  *                                 run the quiet check ~4s after boot.
+ *   window.Updater.showDialog(info)  open the dialog for an
+ *                                 available update (tests/tools).
  *
  * DOM contract (index.html): #updateCheckBtn, #updateStatus.
  * No emoji anywhere — plain text and the app's .btn classes only.
- * Dialog styles are injected once by this file (styles.css is owned
- * elsewhere) and use the existing AniStation tokens, monochrome.
+ * Dialog styles live in styles.css (.upd-*), AniStation
+ * monochrome tokens.
  */
 (function () {
   'use strict';
 
   var SNOOZE_KEY = 'vertextv.updateSnoozedVersion';
   var AUTO_DELAY_MS = 4000;
+  var PROGRESS_EVENT = 'update:progress';
 
   var inFlight = null;   // Promise<UpdateInfo|null> while a check runs
   var autoScheduled = false;
   var dialogOpen = false;
+  // Version whose installer is downloaded + verified in Rust this
+  // session, so reopening the dialog returns to the ready state
+  // instead of downloading again.
+  var readyVersion = '';
 
   function invoke(cmd, args) {
     var fn = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
     if (!fn) return Promise.reject(new Error('no-backend'));
     return fn(cmd, args || {});
+  }
+
+  function listenProgress(handler) {
+    var fn = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
+    if (!fn) return Promise.resolve(null);
+    return fn(PROGRESS_EVENT, function (e) { handler(e && e.payload); });
   }
 
   function setStatus(text) {
@@ -55,40 +82,44 @@
     try { localStorage.setItem(SNOOZE_KEY, version || ''); } catch (e) { /* ignore */ }
   }
 
+  // Rust Err(String) rejects with the string itself, not an Error.
   function errText(err) {
     if (err && err.message === 'no-backend') {
       return 'Update check is only available in the desktop app.';
     }
-    var msg = (err && err.message) ? err.message : String(err || '');
+    var msg = (typeof err === 'string') ? err : (err && err.message) ? err.message : '';
     return msg || 'Could not check for updates — are you online?';
   }
 
-  function ensureStyles() {
-    if (document.getElementById('updater-style')) return;
-    var style = document.createElement('style');
-    style.id = 'updater-style';
-    style.textContent = [
-      '.upd-backdrop{position:fixed;inset:0;z-index:400;display:flex;',
-      'align-items:center;justify-content:center;padding:24px;',
-      'background:rgba(0,0,0,.45);}',
-      '.upd-card{background:var(--card);color:var(--text);',
-      'border:1px solid var(--line);border-radius:var(--radius);',
-      'box-shadow:0 18px 48px var(--shadow);max-width:420px;width:100%;',
-      'padding:22px 22px 18px;}',
-      '.upd-title{margin:0 0 8px;font-size:18px;font-weight:800;}',
-      '.upd-body{margin:0;color:var(--muted);font-size:14px;line-height:1.55;}',
-      '.upd-error{margin:12px 0 0;color:var(--text);font-size:13.5px;line-height:1.5;}',
-      '.upd-row{display:flex;gap:10px;justify-content:flex-end;margin-top:18px;}',
-    ].join('');
-    document.head.appendChild(style);
+  function isCancelled(err) {
+    return err === 'cancelled' || (err && err.message === 'cancelled');
+  }
+
+  function formatMB(bytes) {
+    return (Math.max(0, bytes || 0) / 1048576).toFixed(1) + ' MB';
+  }
+
+  function progressPct(downloaded, total) {
+    if (!total) return 0;
+    return Math.min(100, Math.round(((downloaded || 0) / total) * 100));
+  }
+
+  // The in-app flow is offered only when Rust resolved an
+  // installer asset and this is Windows (the installer cannot
+  // run elsewhere); otherwise View release is the path.
+  function canDownload(info) {
+    return !!(info && info.os === 'windows' && info.asset &&
+      info.asset.name && info.asset.downloadUrl && info.asset.size > 0);
   }
 
   function showDialog(info) {
     if (dialogOpen || !info) return;
-    ensureStyles();
     dialogOpen = true;
 
     var previouslyFocused = document.activeElement;
+    var state = 'available'; // available|downloading|ready|error|installing
+    var errorPhase = 'download'; // which step Retry repeats
+    var unlisten = null;
 
     var backdrop = document.createElement('div');
     backdrop.className = 'upd-backdrop';
@@ -106,10 +137,17 @@
 
     var body = document.createElement('p');
     body.className = 'upd-body';
-    body.textContent =
-      'VertexTV ' + (info.latest || '') + ' is available — you are on ' +
-      (info.current || '') + '. Download it from the release page. ' +
-      'The installer is unsigned, so Windows may show a SmartScreen prompt.';
+
+    var bar = document.createElement('div');
+    bar.className = 'upd-bar';
+    bar.hidden = true;
+    var fill = document.createElement('div');
+    fill.className = 'upd-fill';
+    bar.appendChild(fill);
+
+    var prog = document.createElement('p');
+    prog.className = 'upd-status';
+    prog.hidden = true;
 
     var error = document.createElement('p');
     error.className = 'upd-error';
@@ -118,65 +156,211 @@
     var row = document.createElement('div');
     row.className = 'upd-row';
 
-    var laterBtn = document.createElement('button');
-    laterBtn.className = 'btn';
-    laterBtn.type = 'button';
-    laterBtn.textContent = 'Later';
+    function makeBtn(label, primary, onClick) {
+      var b = document.createElement('button');
+      b.className = primary ? 'btn primary' : 'btn';
+      b.type = 'button';
+      b.textContent = label;
+      b.addEventListener('click', onClick);
+      return b;
+    }
 
-    var viewBtn = document.createElement('button');
-    viewBtn.className = 'btn primary';
-    viewBtn.type = 'button';
-    viewBtn.textContent = 'View release';
-    if (!info.url) viewBtn.disabled = true;
+    function setButtons(buttons) {
+      row.textContent = '';
+      buttons.forEach(function (b) { row.appendChild(b); });
+      var focusBtn = buttons[buttons.length - 1];
+      if (focusBtn && focusBtn.focus) focusBtn.focus();
+    }
 
     function close() {
       document.removeEventListener('keydown', onKey, true);
+      if (unlisten) { try { unlisten(); } catch (e) { /* ignore */ } unlisten = null; }
       backdrop.remove();
       dialogOpen = false;
       if (previouslyFocused && previouslyFocused.focus) previouslyFocused.focus();
     }
 
     function dismiss() {
-      // Snooze this exact version: the quiet startup check will not
-      // nag about it again; a manual check still reports it, and a
-      // newer release still prompts.
+      // Snooze this exact version: the quiet startup check will
+      // not nag about it again; a manual check still reports it,
+      // and a newer release still prompts.
       snooze(info.latest);
       close();
     }
 
-    function onKey(e) {
-      if (e.key === 'Escape') { e.preventDefault(); dismiss(); }
+    function cancelDownload() {
+      // The download promise then rejects with 'cancelled' and
+      // the dialog returns to the available state.
+      invoke('cancel_update_download').catch(function () { /* ignore */ });
     }
 
-    laterBtn.addEventListener('click', dismiss);
-    backdrop.addEventListener('click', function (e) {
-      if (e.target === backdrop) dismiss();
-    });
-    viewBtn.addEventListener('click', function () {
-      viewBtn.disabled = true;
-      laterBtn.disabled = true;
-      error.hidden = true;
+    function onKey(e) {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      if (state === 'downloading') { cancelDownload(); return; }
+      if (state === 'installing') return;
+      dismiss();
+    }
+
+    function openRelease() {
+      if (!info.url) return;
       invoke('open_external', { url: info.url }).then(function () {
         snooze(info.latest);
         close();
       }).catch(function (err) {
         error.textContent = errText(err);
         error.hidden = false;
-        viewBtn.disabled = false;
-        laterBtn.disabled = false;
       });
+    }
+
+    function renderAvailable(note) {
+      state = 'available';
+      title.textContent = 'Update available';
+      body.textContent =
+        'VertexTV ' + (info.latest || '') + ' is available — you are on ' +
+        (info.current || '') + '.' +
+        (canDownload(info)
+          ? ' Download it here (' + formatMB(info.asset.size) + '), or from the release page.' +
+            ' The installer is unsigned, so Windows may show a SmartScreen prompt.'
+          : ' Download it from the release page.' +
+            ' The installer is unsigned, so Windows may show a SmartScreen prompt.');
+      bar.hidden = true;
+      prog.hidden = !note;
+      prog.textContent = note || '';
+      error.hidden = true;
+      var buttons = [makeBtn('Later', false, dismiss)];
+      if (info.url) buttons.push(makeBtn('View release', !canDownload(info), openRelease));
+      if (canDownload(info)) buttons.push(makeBtn('Download update', true, startDownload));
+      setButtons(buttons);
+    }
+
+    function renderDownloading() {
+      state = 'downloading';
+      title.textContent = 'Downloading update';
+      body.textContent =
+        'VertexTV ' + (info.latest || '') + ' is downloading. You can keep using the app.';
+      bar.hidden = false;
+      fill.style.width = '0%';
+      prog.hidden = false;
+      prog.textContent = 'Downloading installer… 0% (0.0 MB of ' +
+        formatMB(info.asset && info.asset.size) + ')';
+      error.hidden = true;
+      setButtons([makeBtn('Cancel', false, cancelDownload)]);
+    }
+
+    function renderReady() {
+      state = 'ready';
+      readyVersion = info.latest || '';
+      title.textContent = 'Update ready';
+      body.textContent =
+        'VertexTV ' + (info.latest || '') + ' is downloaded and verified. ' +
+        'Install now opens the installer and closes VertexTV so it can update. ' +
+        'The installer is unsigned, so Windows may show a SmartScreen prompt.';
+      bar.hidden = true;
+      prog.hidden = true;
+      error.hidden = true;
+      setButtons([
+        makeBtn('Later', false, dismiss),
+        makeBtn('Install now', true, startInstall),
+      ]);
+    }
+
+    function renderError(message, phase) {
+      state = 'error';
+      errorPhase = phase;
+      title.textContent = phase === 'install' ? 'Could not start the installer' : 'Download failed';
+      body.textContent =
+        'VertexTV ' + (info.latest || '') + ' could not be ' +
+        (phase === 'install' ? 'installed.' : 'downloaded.');
+      bar.hidden = true;
+      prog.hidden = true;
+      error.textContent = message;
+      error.hidden = false;
+      var buttons = [makeBtn('Close', false, dismiss)];
+      if (info.url) buttons.push(makeBtn('View release', false, openRelease));
+      buttons.push(makeBtn('Retry', true, function () {
+        if (errorPhase === 'install') startInstall();
+        else startDownload();
+      }));
+      setButtons(buttons);
+    }
+
+    function onProgress(p) {
+      if (state !== 'downloading' || !p) return;
+      var total = p.total || (info.asset && info.asset.size) || 0;
+      var done = p.downloaded || 0;
+      var pct = progressPct(done, total);
+      fill.style.width = pct + '%';
+      prog.textContent = 'Downloading installer… ' + pct + '% (' +
+        formatMB(done) + ' of ' + formatMB(total) + ')' +
+        (pct >= 100 ? ' — verifying…' : '');
+    }
+
+    function startDownload() {
+      if (state === 'downloading' || !canDownload(info)) return;
+      renderDownloading();
+      listenProgress(onProgress).then(function (fn) {
+        unlisten = (typeof fn === 'function') ? fn : null;
+      }).catch(function () { unlisten = null; });
+      invoke('download_update', { asset: info.asset, version: info.latest }).then(function () {
+        if (unlisten) { try { unlisten(); } catch (e) { /* ignore */ } unlisten = null; }
+        if (!dialogOpen) return;
+        renderReady();
+      }).catch(function (err) {
+        if (unlisten) { try { unlisten(); } catch (e) { /* ignore */ } unlisten = null; }
+        if (!dialogOpen) return;
+        if (isCancelled(err)) {
+          renderAvailable('Download cancelled.');
+        } else {
+          renderError(errText(err), 'download');
+        }
+      });
+    }
+
+    function startInstall() {
+      if (state === 'installing') return;
+      state = 'installing';
+      title.textContent = 'Launching installer';
+      body.textContent =
+        'The installer is opening and VertexTV will close so it can update.';
+      bar.hidden = true;
+      prog.hidden = true;
+      error.hidden = true;
+      var btn = makeBtn('Launching…', true, function () { /* busy */ });
+      btn.disabled = true;
+      setButtons([btn]);
+      invoke('install_update').then(function () {
+        // The app closes itself once the installer launches;
+        // reaching here means the launch already happened.
+        body.textContent = 'Installer launched — VertexTV will close now.';
+      }).catch(function (err) {
+        if (!dialogOpen) return;
+        renderError(errText(err), 'install');
+      });
+    }
+
+    backdrop.addEventListener('click', function (e) {
+      if (e.target !== backdrop) return;
+      if (state === 'downloading') { cancelDownload(); return; }
+      if (state === 'installing') return;
+      dismiss();
     });
 
-    row.appendChild(laterBtn);
-    row.appendChild(viewBtn);
     card.appendChild(title);
     card.appendChild(body);
+    card.appendChild(bar);
+    card.appendChild(prog);
     card.appendChild(error);
     card.appendChild(row);
     backdrop.appendChild(card);
     document.body.appendChild(backdrop);
     document.addEventListener('keydown', onKey, true);
-    viewBtn.focus();
+
+    if (readyVersion && readyVersion === (info.latest || '') && canDownload(info)) {
+      renderReady();
+    } else {
+      renderAvailable('');
+    }
   }
 
   function runCheck() {
@@ -232,5 +416,16 @@
     setTimeout(function () { check(false); }, AUTO_DELAY_MS);
   }
 
-  window.Updater = { check: check, init: init };
+  window.Updater = {
+    check: check,
+    init: init,
+    showDialog: showDialog,
+    // Pure helpers, exposed for tests.
+    _internals: {
+      canDownload: canDownload,
+      formatMB: formatMB,
+      progressPct: progressPct,
+      isCancelled: isCancelled,
+    },
+  };
 })();

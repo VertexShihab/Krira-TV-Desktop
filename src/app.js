@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.4');
+      return Promise.resolve('0.4.5');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,12 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.4', latest: null, available: false, url: null });
+      return Promise.resolve({ current: '0.4.5', latest: null, available: false, url: null, asset: null, os: 'windows' });
+    case 'download_update':
+      return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
+    case 'cancel_update_download':
+    case 'install_update':
+      return Promise.resolve(null);
     case 'send_notification':
     case 'open_external':
       return Promise.resolve(null);
@@ -462,9 +467,14 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.4',
+  version: '0.4.5',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
+  // Bumped on every successful feed load / favourite toggle; the
+  // page-return render-skip keys below read these, so returning to
+  // a tab whose inputs have not changed keeps its existing DOM.
+  dataVersion: { home: 0, channels: 0, highlights: 0, scores: 0 },
+  favVersion: 0,
   // IPTV (v0.3.3): saved playlists, the open browser playlist, the
   // Channels/Movies/Series tab, the expanded category row, and the
   // now/next EPG fetched per channel (Xtream only).
@@ -788,6 +798,7 @@ function toggleFavourite(key) {
   if (on) state.favourites.add(key);
   else state.favourites.delete(key);
   saveFavs();
+  state.favVersion++;
   document.querySelectorAll('[data-star]').forEach((s) => {
     if (s.dataset.star === key) {
       s.classList.toggle('fav', on);
@@ -1625,6 +1636,55 @@ function showSkeletons(el, n, cls) {
   el.classList.remove('hidden');
 }
 
+// --- cached page return -------------------------------------------------
+// A tab that already has content never shows a skeleton again: the
+// cached DOM stays on screen and the refetch happens behind it,
+// swapping content in place (no enter animation, scroll kept).
+// Skeletons are for the first-ever load only, when there is nothing
+// cached to show. Render-skip keys capture every input a list
+// renders from; switchTab re-renders only when the key moved.
+const renderedKey = { home: null, channels: null, highlights: null, scores: null };
+const visitedTabs = new Set(['home']);
+const tabScroll = {}; // last scroll offset per tab (plain tab clicks)
+const loadInFlight = {};
+
+function homeRenderKey() {
+  return [state.dataVersion.home, state.statusFilter, state.sportFilter,
+    state.homeQuery, state.favOnly, state.favVersion,
+    [...state.expandedGroups].join(','), followedTeams.join(','),
+    Object.keys(state.heroScores).map((k) => k + ':' + state.heroScores[k].length).join(','),
+  ].join('|');
+}
+function channelsRenderKey() {
+  return [state.dataVersion.channels, state.channelQuery,
+    state.channelCategory, state.favOnly, state.favVersion].join('|');
+}
+function highlightsRenderKey() {
+  return [state.dataVersion.highlights, state.hlQuery, state.hlShown].join('|');
+}
+function scoresRenderKey() {
+  return [state.dataVersion.scores, state.scoreSport].join('|');
+}
+// Re-render without the staggered group/card enter effect, keeping
+// the scroll offset the user is looking at.
+let quietRendering = false;
+function renderQuiet(container, render) {
+  const scroll = els.mainScroll ? els.mainScroll.scrollTop : 0;
+  container.classList.add('no-anim');
+  quietRendering = true;
+  try { render(); } finally { quietRendering = false; }
+  if (els.mainScroll && els.mainScroll.scrollTop !== scroll) {
+    els.mainScroll.scrollTop = scroll;
+  }
+  // no-anim stays on: removing it would re-apply (and replay) the
+  // group enter animation on the swapped-in nodes. The next normal
+  // render removes it before building fresh nodes (see below).
+}
+// Normal renders animate; quiet (background-refresh) renders don't.
+function clearNoAnim(container) {
+  if (!quietRendering) container.classList.remove('no-anim');
+}
+
 // --- tabs + view history: back / forward -----------------------------------
 // Entries are places, not just tabs:
 //   { kind:'view', tab, sub, scroll, ui }   sub = IPTV sub-view
@@ -1830,6 +1890,9 @@ function restoreScroll(entry, seq) {
 }
 
 function switchTab(tab, navEntry, seq) {
+  if (state.tab !== tab && els.mainScroll) {
+    tabScroll[state.tab] = els.mainScroll.scrollTop || 0;
+  }
   state.tab = tab;
   els.sideTabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   // The sidebar MATCHES section filters home events only, so it hides
@@ -1840,9 +1903,14 @@ function switchTab(tab, navEntry, seq) {
     const sec = $(id);
     sec.classList.toggle('hidden', key !== tab);
     if (key === tab) {
+      // Enter animation on a tab's first visit only — replaying it
+      // on every cached return made page switches feel slow.
       sec.classList.remove('view-enter');
-      void sec.offsetWidth; // restart the enter animation
-      sec.classList.add('view-enter');
+      if (!visitedTabs.has(tab)) {
+        visitedTabs.add(tab);
+        void sec.offsetWidth; // restart the enter animation
+        sec.classList.add('view-enter');
+      }
     }
   });
   if (navEntry && navEntry.ui) restoreUi(tab, navEntry.ui);
@@ -1868,15 +1936,24 @@ function switchTab(tab, navEntry, seq) {
   // over a minute old, so newly live matches and newly added servers
   // appear without waiting out the 1-hour disk cache.
   if (tab === 'home') {
+    // Cached rows are already in the DOM: show them instantly and
+    // refresh behind them when stale. Only a changed render key
+    // (filter/search/favourites moved while away) re-renders.
+    if (renderedKey.home !== homeRenderKey()) renderEvents();
     if (!state.loaded.home || Date.now() - state.eventsFetchedAt > 60000) loadEvents(true);
-    else renderEvents();
   }
-  if (tab === 'channels' && state.loaded.channels) renderChannels();
-  if (tab === 'highlights' && state.loaded.highlights) renderHighlights();
+  if (tab === 'channels' && state.loaded.channels
+      && renderedKey.channels !== channelsRenderKey()) renderChannels();
+  if (tab === 'highlights' && state.loaded.highlights
+      && renderedKey.highlights !== highlightsRenderKey()) renderHighlights();
   if (tab === 'settings') {
     loadProxySettings();
     loadHighlightCacheInfo();
   }
+  // Cached DOM is already laid out, so the remembered offset can
+  // apply in this same frame (restoreScroll's rAF retry still
+  // covers async first loads that grow the page afterwards).
+  if (navEntry && els.mainScroll) els.mainScroll.scrollTop = navEntry.scroll || 0;
   scheduleLatencyMeasure();
 }
 
@@ -2014,7 +2091,9 @@ function goTab(tab) {
     syncNavButtons();
     return;
   }
-  pushNav(viewEntry(tab, tab === 'iptv' ? iptvSubNow() : null));
+  const entry = viewEntry(tab, tab === 'iptv' ? iptvSubNow() : null);
+  entry.scroll = tabScroll[tab] || 0;
+  pushNav(entry);
 }
 
 function goBack() {
@@ -2246,15 +2325,17 @@ function rowScoreFor(ev) {
 // row scores fill in without blocking the first render. Best-effort:
 // a sport that fails just leaves its rows unscored.
 async function ensureRowScores() {
+  let fetched = false;
   await Promise.all(['football', 'cricket', 'other'].map(async (sport) => {
     if (state.heroScores[sport]) return;
+    fetched = true;
     try {
       const list = asArray(await invoke('get_scores', { sport }));
       state.heroScores[sport] = list;
       state.rowScoreIndex[sport] = buildScoreIndex(list);
     } catch { state.heroScores[sport] = []; }
   }));
-  if (state.tab === 'home' && state.loaded.home) renderEvents();
+  if (fetched && state.tab === 'home' && state.loaded.home) renderEvents();
 }
 
 function fmtKickoffTime(ev) {
@@ -2346,6 +2427,7 @@ function heroScoreSport(ev) {
 const GROUP_CAP = 5;
 
 function renderEvents() {
+  clearNoAnim(els.eventList);
   const list = filteredEvents();
   els.homeEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.home);
   els.homeEmpty.textContent = state.homeQuery.trim()
@@ -2481,12 +2563,21 @@ function renderEvents() {
     frag.appendChild(gh);
   });
   els.eventList.appendChild(frag);
+  renderedKey.home = homeRenderKey();
 }
 
 async function loadEvents(force) {
-  showSkeletons(els.homeLoading, 6, 'skel-row');
+  if (loadInFlight.home) return loadInFlight.home;
+  // Cached content on screen: refresh behind it — no skeleton, no
+  // status flash. Skeleton only when there is nothing to show yet.
+  const cached = state.events.live.length + state.events.upcoming.length
+    + state.events.ended.length > 0;
+  if (!cached) {
+    showSkeletons(els.homeLoading, 6, 'skel-row');
+    els.homeStatus.textContent = 'Loading live events…';
+  }
   els.homeError.classList.add('hidden');
-  els.homeStatus.textContent = 'Loading live events…';
+  const run = (async () => {
   try {
     const res = await invoke('get_live_events', { force: !!force });
     state.events = {
@@ -2498,10 +2589,12 @@ async function loadEvents(force) {
     state.mirrorServerTime = res.mirror_server_time_utc || null;
     state.eventsFetchedAt = Date.now();
     state.loaded.home = true;
+    state.dataVersion.home++;
     els.homeLoading.classList.add('hidden');
     buildSportChips();
     syncAutoReminders(); // followed teams' upcoming matches + refresh
-    renderEvents();
+    if (cached) renderQuiet(els.eventList, renderEvents);
+    else renderEvents();
     checkReminders();
     updateFeedBanner();
     const n = state.events.live.length + state.events.upcoming.length + state.events.ended.length;
@@ -2514,11 +2607,20 @@ async function loadEvents(force) {
     ensureRowScores();
   } catch (e) {
     els.homeLoading.classList.add('hidden');
+    if (cached) {
+      // Keep the cached list; a failed background refresh is a
+      // toast, not an error page replacing good content.
+      toast('Could not refresh live events — showing the last loaded list.');
+      return;
+    }
     els.homeError.innerHTML = `Could not load live events: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryEvents" type="button">Retry</button>`;
     els.homeError.classList.remove('hidden');
     $('btnRetryEvents').onclick = () => loadEvents(true);
     els.homeStatus.textContent = 'Live events failed to load — check your connection and retry.';
   }
+  })();
+  loadInFlight.home = run;
+  try { await run; } finally { if (loadInFlight.home === run) loadInFlight.home = null; }
 }
 
 // --- stream picker + playback -----------------------------------------------
@@ -2951,6 +3053,7 @@ function channelStatusText(shown) {
 }
 
 function renderChannels() {
+  clearNoAnim(els.channelGrid);
   const list = filteredChannels();
   if (state.loaded.channels) els.channelStatus.textContent = channelStatusText(list.length);
   els.channelEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.channels);
@@ -2993,29 +3096,44 @@ function renderChannels() {
     frag.appendChild(more);
   }
   els.channelGrid.appendChild(frag);
+  renderedKey.channels = channelsRenderKey();
   scheduleLatencyMeasure();
 }
 
 async function loadChannels(force) {
-  showSkeletons(els.channelLoading, 12, 'skel-card');
+  if (loadInFlight.channels) return loadInFlight.channels;
+  const cached = state.channels.length > 0;
+  if (!cached) {
+    showSkeletons(els.channelLoading, 12, 'skel-card');
+    els.channelStatus.textContent = 'Loading channels…';
+  }
   els.channelError.classList.add('hidden');
-  els.channelStatus.textContent = 'Loading channels…';
+  const run = (async () => {
   try {
     const res = await invoke('get_channels');
     const parsed = parseChannels(res);
     state.channels = parsed.channels;
     state.channelCategories = parsed.categories;
     state.loaded.channels = true;
+    state.dataVersion.channels++;
     els.channelLoading.classList.add('hidden');
     buildChannelChips();
-    renderChannels(); // sets the (filtered) header count
+    if (cached) renderQuiet(els.channelGrid, renderChannels);
+    else renderChannels(); // sets the (filtered) header count
   } catch (e) {
     els.channelLoading.classList.add('hidden');
+    if (cached) {
+      toast('Could not refresh channels — showing the last loaded list.');
+      return;
+    }
     els.channelError.innerHTML = `Could not load channels: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryChannels" type="button">Retry</button>`;
     els.channelError.classList.remove('hidden');
     $('btnRetryChannels').onclick = () => loadChannels(true);
     els.channelStatus.textContent = 'Channels failed to load — check your connection and retry.';
   }
+  })();
+  loadInFlight.channels = run;
+  try { await run; } finally { if (loadInFlight.channels === run) loadInFlight.channels = null; }
 }
 
 // --- highlights --------------------------------------------------------------
@@ -3040,6 +3158,7 @@ function playHighlight(h) {
 }
 
 function renderHighlights() {
+  clearNoAnim(els.hlGrid);
   const q = state.hlQuery.trim().toLowerCase();
   const list = state.highlights.filter((h) => {
     if (!q) return true;
@@ -3078,6 +3197,7 @@ function renderHighlights() {
   els.hlGrid.appendChild(frag);
   // Cached-state checks run after render, batched, never blocking it.
   scheduleHlCacheChecks(shown.filter((h) => h.id != null).map((h) => h.id));
+  renderedKey.highlights = highlightsRenderKey();
   appendShowMore(els.hlGrid, shown.length, list.length, () => {
     state.hlShown += 400;
     renderHighlights();
@@ -3085,23 +3205,37 @@ function renderHighlights() {
 }
 
 async function loadHighlights(force) {
-  showSkeletons(els.hlLoading, 8, 'skel-card');
+  if (loadInFlight.highlights) return loadInFlight.highlights;
+  const cached = state.highlights.length > 0;
+  if (!cached) {
+    showSkeletons(els.hlLoading, 8, 'skel-card');
+    els.hlStatus.textContent = 'Loading highlights…';
+  }
   els.hlError.classList.add('hidden');
-  els.hlStatus.textContent = 'Loading highlights…';
+  const run = (async () => {
   try {
     const res = await invoke('get_highlights');
     state.highlights = asArray(res);
     state.loaded.highlights = true;
+    state.dataVersion.highlights++;
     els.hlLoading.classList.add('hidden');
-    renderHighlights();
+    if (cached) renderQuiet(els.hlGrid, renderHighlights);
+    else renderHighlights();
     els.hlStatus.textContent = `${state.highlights.length} highlights${MOCK ? ' · demo data (no desktop shell)' : ''}`;
   } catch (e) {
     els.hlLoading.classList.add('hidden');
+    if (cached) {
+      toast('Could not refresh highlights — showing the last loaded list.');
+      return;
+    }
     els.hlError.innerHTML = `Could not load highlights: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryHl" type="button">Retry</button>`;
     els.hlError.classList.remove('hidden');
     $('btnRetryHl').onclick = () => loadHighlights(true);
     els.hlStatus.textContent = 'Highlights failed to load — check your connection and retry.';
   }
+  })();
+  loadInFlight.highlights = run;
+  try { await run; } finally { if (loadInFlight.highlights === run) loadInFlight.highlights = null; }
 }
 
 // --- scores -------------------------------------------------------------------
@@ -3138,6 +3272,7 @@ function scoreFields(m) {
 }
 
 function renderScores() {
+  clearNoAnim(els.scoreList);
   const list = state.scoresCache[state.scoreSport] || [];
   els.scoreEmpty.classList.toggle('hidden', list.length > 0);
   els.scoreList.innerHTML = '';
@@ -3156,14 +3291,25 @@ function renderScores() {
     frag.appendChild(row);
   });
   els.scoreList.appendChild(frag);
+  renderedKey.scores = scoresRenderKey();
 }
 
 async function loadScores(force) {
   const sport = state.scoreSport;
-  if (!force && state.scoresCache[sport]) { renderScores(); return; }
-  showSkeletons(els.scoreLoading, 6, 'skel-row');
+  if (!force && state.scoresCache[sport]) {
+    // Instant cached return; skip the rebuild when nothing moved.
+    if (renderedKey.scores !== scoresRenderKey()) renderScores();
+    return;
+  }
+  const flightKey = 'scores:' + sport;
+  if (loadInFlight[flightKey]) return loadInFlight[flightKey];
+  const cached = !!(state.scoresCache[sport] && state.scoresCache[sport].length);
+  if (!cached) {
+    showSkeletons(els.scoreLoading, 6, 'skel-row');
+    els.scoreStatus.textContent = 'Loading scores…';
+  }
   els.scoreError.classList.add('hidden');
-  els.scoreStatus.textContent = 'Loading scores…';
+  const run = (async () => {
   try {
     const res = await invoke('get_scores', { sport });
     let list = asArray(res);
@@ -3171,16 +3317,25 @@ async function loadScores(force) {
       list = asArray(res[sport]) || asArray(res.matches) || [];
     }
     state.scoresCache[sport] = list;
+    state.dataVersion.scores++;
     els.scoreLoading.classList.add('hidden');
-    renderScores();
+    if (cached) renderQuiet(els.scoreList, renderScores);
+    else renderScores();
     els.scoreStatus.textContent = `${list.length} ${sport} score${list.length === 1 ? '' : 's'}${MOCK ? ' · demo data (no desktop shell)' : ''}`;
   } catch (e) {
     els.scoreLoading.classList.add('hidden');
+    if (cached) {
+      toast('Could not refresh scores — showing the last loaded list.');
+      return;
+    }
     els.scoreError.innerHTML = `Could not load scores: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryScores" type="button">Retry</button>`;
     els.scoreError.classList.remove('hidden');
     $('btnRetryScores').onclick = () => loadScores(true);
     els.scoreStatus.textContent = 'Scores failed to load — check your connection and retry.';
   }
+  })();
+  loadInFlight[flightKey] = run;
+  try { await run; } finally { if (loadInFlight[flightKey] === run) loadInFlight[flightKey] = null; }
 }
 
 // --- IPTV (v0.3.3) ------------------------------------------------------------
@@ -3820,16 +3975,20 @@ function renderIptvBrowse() {
 // that morphs by health: "123ms" when online (fast <150 ms, slow
 // >600 ms), "2/3 online" when a multi-stream channel is mixed,
 // "Offline" when every stream (Krira) or the host (IPTV) is known
-// offline — with the whole card muted grey — and "—" while
-// unknown. Online/unknown stay unobtrusive; only offline shouts,
-// and only in monochrome (no red/orange).
+// offline — with the whole card muted grey — "Unknown" when a
+// probe completed inconclusively (resolve/transport failure), and
+// "—" only while no verdict has landed yet. The dash must never
+// be the final state: an inconclusive probe is a verdict, and a
+// watchdog paints "Unknown" if a batch hangs past its bound.
+// Online/unknown stay unobtrusive; only offline shouts, and only
+// in monochrome (no red/orange).
 //
 // Measurement discipline: probing starts the instant a badge page
 // or playlist renders (no debounce/idle wait), visible chips first
 // then the rest of the rendered grid as background prefetch, one
 // pass in flight per source, 5-minute JS cache (unknown results
-// cached too, so an inconclusive probe is not hammered; a partial
-// or partially-unchecked result retries after 15 s instead),
+// cached for 60 s so recovery shows quickly without hammering; a
+// partial or partially-unchecked result retries after 15 s),
 // re-measure on page enter (stale only — fresh cache paints
 // instantly), on scroll, when the tab becomes visible again, and
 // every 5 minutes while a badge page (or global search) is
@@ -3841,6 +4000,12 @@ function renderIptvBrowse() {
 // fetch, never an Xtream slot).
 const LAT_TTL_MS = 5 * 60 * 1000;
 const LAT_RETRY_MS = 15 * 1000;
+const LAT_UNKNOWN_RETRY_MS = 60 * 1000;
+// A visible chip still showing the probing dash this long after a
+// measure pass starts is painted "Unknown" locally: the backend
+// bounds queue + probe time well inside this, so reaching the
+// watchdog means the batch itself hung or errored.
+const LAT_WATCHDOG_MS = 20 * 1000;
 const latCache = new Map(); // kind:playlistId:id -> { ms, health, streams, at, complete }
 const latInFlight = { krira: false, iptv: false };
 let latPending = false;
@@ -3884,6 +4049,9 @@ function healthChipState(entry, feedStreams) {
   if (!streams && Array.isArray(feedStreams) && feedStreams.length) {
     streams = feedStreams.map((s) => ({
       health: streamAvailable(s) ? 'unknown' : 'offline', ms: null,
+      // Tokenless is a feed-known verdict; a token-bearing stream
+      // is unchecked until a probe lands (dash, not "Unknown").
+      checked: !streamAvailable(s),
     }));
   }
   if (streams) {
@@ -3922,7 +4090,17 @@ function healthChipState(entry, feedStreams) {
           + agg.unknown + ' unknown',
       };
     }
-    return { text: '—', cls: '', cardOffline: false, title: 'Channel health unknown' };
+    // Every stream probed, none proven online or offline: an
+    // explicit "Unknown" verdict (resolve/transport failure),
+    // never the probing dash. Still-unchecked streams keep the
+    // dash — their verdict has not landed yet.
+    if (streams.every((st) => st.checked !== false)) {
+      return {
+        text: 'Unknown', cls: 'unknown', cardOffline: false,
+        title: 'Channel health unknown — stream could not be checked',
+      };
+    }
+    return { text: '—', cls: '', cardOffline: false, title: 'Checking channel health' };
   }
   // Host-level result (IPTV) or nothing yet.
   const health = normalizeHealth(entry && entry.health);
@@ -3939,7 +4117,13 @@ function healthChipState(entry, feedStreams) {
     }
     return { text: 'Online', cls: 'online', cardOffline: false, title: 'Host online' };
   }
-  return { text: '—', cls: '', cardOffline: false, title: 'Channel health unknown' };
+  if (entry && entry.complete) {
+    return {
+      text: 'Unknown', cls: 'unknown', cardOffline: false,
+      title: 'Channel health unknown — stream could not be checked',
+    };
+  }
+  return { text: '—', cls: '', cardOffline: false, title: 'Checking channel health' };
 }
 
 function latKey(kind, playlistId, id) {
@@ -3956,10 +4140,14 @@ function cardOfflineFor(kind, playlistId, id, feedStreams) {
 // A cached entry is stale when forced, past the TTL, or — for a
 // partially unchecked result — past the short retry window, so
 // streams the backend cap skipped get probed on the next pass
-// instead of waiting out the TTL.
+// instead of waiting out the TTL. A complete-but-unknown verdict
+// retries after 60 s: it usually means a transient resolve
+// failure, and recovery should not wait out the full TTL.
 function latEntryStale(entry, now, force) {
   if (!entry || force) return true;
-  return now - entry.at >= (entry.complete ? LAT_TTL_MS : LAT_RETRY_MS);
+  const ttl = !entry.complete ? LAT_RETRY_MS
+    : entry.health === 'unknown' ? LAT_UNKNOWN_RETRY_MS : LAT_TTL_MS;
+  return now - entry.at >= ttl;
 }
 function latBadgeHtml(kind, playlistId, id, opts) {
   const o = opts || {};
@@ -3982,6 +4170,7 @@ function paintLatBadge(el, entry) {
   el.classList.toggle('offline', chip.cls === 'offline');
   el.classList.toggle('mixed', chip.cls === 'mixed');
   el.classList.toggle('online', chip.cls === 'online');
+  el.classList.toggle('unknown', chip.cls === 'unknown');
   const card = el.closest ? el.closest('.card, .gs-row, .event-row') : null;
   if (card && card.classList) card.classList.toggle('is-offline', chip.cardOffline);
 }
@@ -4098,6 +4287,21 @@ function latencyProbeOrder(visibleIds, prefetchIds, cap) {
   return out;
 }
 
+// Paint "Unknown" on badges still showing the probing dash.
+// Local paint only — no cache entry is written, so the next
+// measure pass still probes for a real verdict.
+function paintLatUnknown(kind, ids) {
+  const wanted = new Set(ids.map(String));
+  document.querySelectorAll('[data-lat-badge]').forEach((el) => {
+    if (el.dataset.latKind === kind && wanted.has(el.dataset.latId)
+        && el.textContent === '—') {
+      el.textContent = 'Unknown';
+      el.title = 'Channel health unknown — stream could not be checked';
+      if (el.classList) el.classList.add('unknown');
+    }
+  });
+}
+
 async function measureLatency(force) {
   if (document.hidden || isFullOpen()) return;
   const now = Date.now();
@@ -4126,22 +4330,34 @@ async function measureLatency(force) {
   const jobs = [];
   // Krira: visible + up to ~2 more screenfuls of prefetch per pass
   // (the whole 142-channel grid fills over a couple of passes /
-  // scrolls, all cached for 5 minutes). Chunks go out CONCURRENTLY
-  // in priority order — results stream back per card via
-  // latency:result events, so no chip waits for a batch; the
-  // backend's shared budget + per-host cap bound the real load.
+  // scrolls, all cached for 5 minutes). Chunks go out SEQUENTIALLY
+  // in priority order: concurrent chunks let prefetch channels
+  // compete with visible ones for the backend's shared probe and
+  // resolve budgets, which is how visible chips waited behind the
+  // whole grid. Results still stream back per card via
+  // latency:result events, so no chip waits for a batch to finish.
   const kriraIds = latencyProbeOrder(kriraVisible, kriraPrefetch, 160);
   if (kriraIds.length) {
     if (latInFlight.krira) latPending = true;
     else {
       latInFlight.krira = true;
+      const visibleIds = [...new Set(kriraVisible)];
+      setTimeout(() => paintLatUnknown('krira', visibleIds), LAT_WATCHDOG_MS);
       jobs.push((async () => {
         try {
-          await Promise.all(chunks(kriraIds, 64).map(async (chunk) => {
-            const res = await invoke('channel_latency', { channelIds: chunk });
-            (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('krira', '', r));
-          }));
-        } catch { /* chips keep their last verdict */ } finally {
+          for (const chunk of chunks(kriraIds, 64)) {
+            try {
+              const res = await invoke('channel_latency', { channelIds: chunk });
+              (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('krira', '', r));
+            } catch {
+              // Batch failed (feed load): verdict is "Unknown",
+              // not an eternal dash; later chunks would fail the
+              // same way, so stop and let the retry pass re-probe.
+              paintLatUnknown('krira', chunk);
+              break;
+            }
+          }
+        } finally {
           latInFlight.krira = false;
           if (latPending) { latPending = false; scheduleLatencyMeasure(); }
         }
@@ -4544,7 +4760,6 @@ async function refreshAll() {
   try {
     await invoke('refresh_feeds').catch(() => {});
     state.loaded = { home: false, channels: false, highlights: false, scores: false, iptv: state.loaded.iptv };
-    state.scoresCache = {};
     await loadEvents(true);
     if (state.tab === 'channels') await loadChannels(true);
     if (state.tab === 'highlights') await loadHighlights(true);

@@ -46,11 +46,23 @@
 //! fresh resolve, an empty or HTML body where a manifest belongs,
 //! or a refused TCP connect confirmed by a failed manifest
 //! connect); timeouts, 5xx, resolve failures and anything ambiguous
-//! stay `unknown` rather than a false offline. Results (including
-//! unknowns) are cached per stream for 5 minutes; at most 12 probes
-//! run at once across all calls (at most 4 against one manifest
-//! host), at most 64 channels and 128 stream probes per call (the
-//! rest come back unchecked for the next screenful). Every result
+//! stay `unknown` rather than a false offline — and unknown is an
+//! explicit chip verdict ("Unknown"), never the probing dash: the
+//! dash means no verdict yet, so a resolve failure can no longer
+//! leave a chip looking unprobed forever. Online/offline results
+//! are cached per stream for 5 minutes, unknowns for 60 seconds
+//! (recovery shows quickly); at most 16 probes run at once across
+//! all calls, at most 4 of them in the resolve leg (tv_link
+//! saturates and drops opens under wider resolve concurrency —
+//! the batch shares one prefetched pass, see `resolve.rs`) and at
+//! most 4 against one manifest host, at most 64 channels and 128
+//! stream probes per call (the rest come back unchecked for the
+//! next screenful). Queue waits are deadline-bounded separately
+//! from probe time: a job that cannot start in time comes back
+//! unchecked for a prompt retry instead of an unknown verdict it
+//! never earned. Each channel's first token-bearing stream probes
+//! before any channel's later streams, so every card reaches a
+//! chip verdict before refinement streams fill in. Every result
 //! streams to the frontend the moment it lands as a
 //! `latency:result` event (`partial: true` while a channel still
 //! has streams in flight), so a chip never waits for the slowest
@@ -557,11 +569,17 @@ const LATENCY_MAX_IDS_PER_CALL: usize = 64;
 const HEALTH_MAX_STREAM_PROBES_PER_CALL: usize = 128;
 /// Max probes running at once across ALL calls (visible batch +
 /// background prefetch + periodic refresh share this one budget,
-/// so parallel frontend calls cannot multiply the load). Each
-/// probe is a resolve + a connect + a manifest fetch; 12 keeps a
-/// screenful filling in about one probe-time instead of queuing
-/// behind a 4-wide gate, without bursting a host.
-const LATENCY_CONCURRENCY: usize = 12;
+/// so parallel frontend calls cannot multiply the load). The
+/// resolve leg has its own narrower budget below; this one bounds
+/// the manifest/connect phase and total in-flight probes.
+const LATENCY_CONCURRENCY: usize = 16;
+/// Max probes in the resolve leg at once. tv_link drops a quarter
+/// to a third of first opens when a probe grid resolves 12-wide
+/// (each resolve then also fetched a fresh pass); with one shared
+/// batch pass at 4-wide, resolves average about a second. Playback
+/// resolves do not take this budget, so a user pressing Play never
+/// queues behind grid probing.
+const LATENCY_RESOLVE_CONCURRENCY: usize = 4;
 /// Max probes against one manifest host at once (per-host
 /// politeness: a grid of channels on one CDN must not look like a
 /// burst to that CDN).
@@ -573,6 +591,16 @@ const LATENCY_PER_HOST_CONCURRENCY: usize = 4;
 fn probe_budget() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
     static BUDGET: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
     BUDGET.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(LATENCY_CONCURRENCY)))
+}
+
+/// The resolve-leg budget (see [`LATENCY_RESOLVE_CONCURRENCY`]),
+/// FIFO like the probe budget: caller order (visible cards and
+/// first streams first) resolves first.
+fn resolve_budget() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static BUDGET: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    BUDGET.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(LATENCY_RESOLVE_CONCURRENCY))
+    })
 }
 
 /// Per-manifest-host probe budgets, keyed by lowercase host. Hosts
@@ -592,12 +620,31 @@ fn host_budget(host: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
 const LATENCY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Manifest fetch timeout per probe (headers + first chunk).
 const HEALTH_MANIFEST_TIMEOUT: Duration = Duration::from_secs(6);
-/// Whole-probe guard (resolve + connect + manifest): the resolve
-/// chain's own per-request timeouts can stack past a minute on a
-/// dead host, and a health badge is never worth that.
-const LATENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a probe result (online, offline or unknown) is reused.
+/// Resolve-leg guard per probe: the resolve chain's own
+/// per-request timeouts and transport retries can stack past a
+/// minute on a dead host, and a health badge is never worth that.
+/// Queue waits are NOT counted here (see the queue deadlines) —
+/// a probe that starts gets its full resolve + manifest budget.
+const LATENCY_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a job may wait for the shared probe budget before it
+/// comes back unchecked (the frontend retries promptly) instead
+/// of holding a chip in the probing state behind a saturated
+/// queue. Visible jobs spawn first, so this only bites prefetch
+/// under pathological load.
+const LATENCY_QUEUE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Same bound for the resolve-leg budget.
+const LATENCY_RESOLVE_QUEUE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Same bound for one manifest host's budget; a job that cannot
+/// touch its host in time classifies unknown (checked — the host
+/// is saturated, which is itself inconclusive evidence).
+const LATENCY_HOST_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an online/offline probe result is reused.
 const LATENCY_CACHE_TTL: Duration = Duration::from_secs(300);
+/// How long an unknown result is reused. Shorter: unknown usually
+/// means a transient resolve/transport failure, and the chip
+/// should recover on the next pass instead of sitting on
+/// "Unknown" for the full TTL.
+const LATENCY_UNKNOWN_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// One probe's outcome, as cached per (channel id, stream index).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,9 +663,9 @@ impl ProbeOutcome {
 }
 
 /// Per-stream probe cache: (channel id, stream index) -> outcome.
-/// Unknowns are cached too, so an inconclusive stream is not
-/// re-resolved on every grid render; the TTL bounds staleness and
-/// the frontend's periodic refresh re-probes after it.
+/// Unknowns are cached too (briefly — see
+/// [`LATENCY_UNKNOWN_CACHE_TTL`]), so an inconclusive stream is
+/// not re-resolved on every grid render.
 type LatencyCacheMap = HashMap<(String, usize), (ProbeOutcome, Instant)>;
 type LatencyCache = Mutex<LatencyCacheMap>;
 
@@ -633,10 +680,18 @@ fn latency_cache_get(
     now: Instant,
 ) -> Option<ProbeOutcome> {
     match cache.get(key) {
-        Some((outcome, at)) if now.duration_since(*at) < LATENCY_CACHE_TTL => Some(*outcome),
-        Some(_) => {
-            cache.remove(key);
-            None
+        Some((outcome, at)) => {
+            let ttl = if outcome.health == Health::Unknown {
+                LATENCY_UNKNOWN_CACHE_TTL
+            } else {
+                LATENCY_CACHE_TTL
+            };
+            if now.duration_since(*at) < ttl {
+                Some(*outcome)
+            } else {
+                cache.remove(key);
+                None
+            }
         }
         None => None,
     }
@@ -821,8 +876,18 @@ async fn probe_resolved_stream(
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
     // Per-host politeness: at most a few probes touch one manifest
-    // host at once, however many channels share it.
-    let _host_permit = host_budget(host).acquire_owned().await.ok();
+    // host at once, however many channels share it. The wait is
+    // deadline-bounded so a saturated host cannot hold a probe
+    // (and its chip) hostage; timing out here is unknown, never
+    // offline.
+    let host_permit = tokio::time::timeout(
+        LATENCY_HOST_QUEUE_TIMEOUT,
+        host_budget(host).acquire_owned(),
+    )
+    .await;
+    let Ok(_host_permit) = host_permit else {
+        return ProbeOutcome::unknown();
+    };
     // The timed TCP connect and the manifest fetch run CONCURRENTLY
     // (they used to be serial, so every probe paid connect time on
     // top of fetch time). Classification is unchanged: it combines
@@ -897,26 +962,53 @@ async fn probe_resolved_stream(
 /// resolve failure is inconclusive (dynamic keys, a mirror hiccup
 /// or a stale token can all cause one while the stream itself is
 /// fine), so it classifies unknown, never offline.
+///
+/// `None` means the job never got to probe: it waited past the
+/// resolve-leg queue deadline, so the stream comes back unchecked
+/// for a prompt retry rather than wearing an unknown verdict it
+/// never earned. The resolve leg runs under its own narrow
+/// budget ([`LATENCY_RESOLVE_CONCURRENCY`]) and timeout; the
+/// manifest phase after it is bounded by the probe/host budgets
+/// and the manifest timeout, so queue waits never eat probe time.
 async fn probe_channel_stream(
     client: &reqwest::Client,
     cfg: &crate::feeds::RuntimeConfig,
     snapshot: crate::resolve::ResolverState,
     token: &str,
     proxy_enabled: bool,
-) -> ProbeOutcome {
-    let Ok((url, headers)) =
-        crate::resolve::resolve_token_detached(client, cfg, snapshot, token).await
-    else {
-        return ProbeOutcome::unknown();
-    };
-    probe_resolved_stream(
-        client,
-        &url,
-        &headers,
-        proxy_enabled,
-        HEALTH_MANIFEST_TIMEOUT,
+) -> Option<ProbeOutcome> {
+    let resolve_permit = match tokio::time::timeout(
+        LATENCY_RESOLVE_QUEUE_TIMEOUT,
+        resolve_budget().clone().acquire_owned(),
     )
     .await
+    {
+        Ok(Ok(permit)) => permit,
+        // Queue deadline (or a closed semaphore, which cannot
+        // happen — it is never closed): unchecked, retry soon.
+        _ => return None,
+    };
+    let resolved = tokio::time::timeout(
+        LATENCY_RESOLVE_TIMEOUT,
+        crate::resolve::resolve_token_detached(client, cfg, snapshot, token),
+    )
+    .await;
+    // The manifest phase must not hold a resolve slot: other
+    // channels' resolves proceed while this manifest fetches.
+    drop(resolve_permit);
+    let Ok(Ok((url, headers))) = resolved else {
+        return Some(ProbeOutcome::unknown());
+    };
+    Some(
+        probe_resolved_stream(
+            client,
+            &url,
+            &headers,
+            proxy_enabled,
+            HEALTH_MANIFEST_TIMEOUT,
+        )
+        .await,
+    )
 }
 
 /// Latency + health per channel id (see the module docs). Unknown
@@ -941,7 +1033,37 @@ pub async fn channel_latency(
         .take(LATENCY_MAX_IDS_PER_CALL)
         .cloned()
         .collect();
-    let (feed_streams, cfg) = crate::resolve::channel_streams_and_config(&state, &capped).await?;
+    let emit_app = app.clone();
+    let results = channel_latency_inner(&state, &capped, move |result| {
+        emit_latency_result(&emit_app, "krira", "", result);
+    })
+    .await?;
+    Ok(channel_ids
+        .into_iter()
+        .map(|id| {
+            results
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| ChannelLatency::unknown(id))
+        })
+        .collect())
+}
+
+/// The probe batch itself, split from the Tauri command so the
+/// live-measure harness (ignored test below) drives the exact
+/// production path — feed/config load, cache, queueing, streamed
+/// snapshots — with its own emit sink instead of an `AppHandle`.
+/// `emit` receives every streamed snapshot in landing order; the
+/// returned map holds the final per-channel results.
+async fn channel_latency_inner<F>(
+    state: &crate::AppState,
+    capped: &[String],
+    mut emit: F,
+) -> Result<HashMap<String, ChannelLatency>, String>
+where
+    F: FnMut(ChannelLatency),
+{
+    let (feed_streams, cfg) = crate::resolve::channel_streams_and_config(state, capped).await?;
     let proxy_enabled = proxy_enabled(&state.cache_dir);
     let now = Instant::now();
 
@@ -951,9 +1073,13 @@ pub async fn channel_latency(
     let mut slots: HashMap<String, Vec<Option<StreamHealth>>> = HashMap::new();
     let mut jobs: Vec<(String, Vec<(String, usize)>)> = Vec::new();
     let mut job_index: HashMap<String, usize> = HashMap::new();
+    // First token-bearing stream per channel: its probe decides
+    // the chip verdict, later streams only refine it (mixed
+    // counts, picker health), so first-stream jobs spawn first.
+    let mut first_token: HashMap<String, usize> = HashMap::new();
     {
         let mut cache = latency_cache().lock().unwrap();
-        for id in &capped {
+        for id in capped {
             let Some(list) = feed_streams.get(id) else {
                 continue;
             };
@@ -969,6 +1095,7 @@ pub async fn channel_latency(
                     }));
                     continue;
                 };
+                first_token.entry(id.clone()).or_insert(index);
                 if let Some(outcome) = latency_cache_get(&mut cache, &(id.clone(), index), now) {
                     channel_slots.push(Some(StreamHealth {
                         index,
@@ -990,7 +1117,21 @@ pub async fn channel_latency(
             slots.insert(id.clone(), channel_slots);
         }
     }
-    // Streams past the probe cap stay unchecked for the next call.
+    // First-stream jobs before refinement jobs (stable within
+    // each tier, so caller order — visible cards first — still
+    // decides inside a tier), then the per-call cap: streams past
+    // it stay unchecked for the next call, and the cap can never
+    // drop a chip-deciding stream in favour of a refinement one.
+    jobs.sort_by_key(|(_, targets)| {
+        if targets
+            .iter()
+            .any(|(id, index)| first_token.get(id) == Some(index))
+        {
+            0
+        } else {
+            1
+        }
+    });
     if jobs.len() > HEALTH_MAX_STREAM_PROBES_PER_CALL {
         for (_, targets) in jobs.drain(HEALTH_MAX_STREAM_PROBES_PER_CALL..) {
             for (id, index) in targets {
@@ -1010,61 +1151,106 @@ pub async fn channel_latency(
     // BEFORE any probe runs: revisiting the page, or a channel with
     // one cached stream, paints instantly instead of waiting for
     // the slowest probe in the batch.
-    for id in &capped {
+    for id in capped {
         if let Some(channel_slots) = slots.get(id) {
-            if channel_slots
+            let any_checked = channel_slots
                 .iter()
-                .any(|s| s.as_ref().is_some_and(|s| s.checked))
-            {
-                emit_latency_result(&app, "krira", "", channel_snapshot(id, channel_slots));
+                .any(|s| s.as_ref().is_some_and(|s| s.checked));
+            let all_known = !channel_slots.is_empty() && channel_slots.iter().all(|s| s.is_some());
+            if any_checked || all_known {
+                emit(channel_snapshot(id, channel_slots));
             }
         }
     }
 
     if !jobs.is_empty() {
-        // One resolver snapshot cloned per probe; the dynamic-key
-        // refresh (if any) happens once here, not per probe.
+        // One resolver snapshot cloned per probe, prepared once:
+        // dynamic keys refreshed and ONE fresh tv_link pass
+        // prefetched for the whole batch to share, instead of a
+        // pass fetch per probe saturating tv_link.
         let mut snapshot = { state.resolver.lock().await.clone() };
         let client = state.api.client();
         crate::resolve::prepare_latency_snapshot(&client, &cfg, &mut snapshot).await;
+        // Write the shared pass back so playback resolves (cached
+        // pass first) reuse it instead of fetching their own.
+        if snapshot.tv_link_pass.is_some() {
+            let mut shared = state.resolver.lock().await;
+            shared.tv_link_pass = snapshot.tv_link_pass.clone();
+            if snapshot.tv_link_good_url.is_some() {
+                shared.tv_link_good_url = snapshot.tv_link_good_url.clone();
+            }
+        }
         // Every job spawns now and queues on the shared probe
-        // budget (FIFO: caller order = visible cards first). No
-        // chunk barrier: a finished probe frees its slot at once
-        // and its channel snapshot streams to the UI immediately,
-        // however slow its neighbours are.
+        // budget (FIFO: first streams and visible cards first).
+        // No chunk barrier: a finished probe frees its slot at
+        // once and its channel snapshot streams to the UI
+        // immediately, however slow its neighbours are. A job
+        // that cannot start within the queue deadline returns
+        // unchecked (None) for a prompt retry.
         let mut tasks = tokio::task::JoinSet::new();
+        let mut task_targets: HashMap<tokio::task::Id, Vec<(String, usize)>> = HashMap::new();
         for (token, targets) in jobs {
             let snapshot = snapshot.clone();
             let client = client.clone();
             let cfg = cfg.clone();
             let budget = probe_budget().clone();
-            tasks.spawn(async move {
-                let _permit = budget.acquire_owned().await.ok();
-                let outcome = tokio::time::timeout(
-                    LATENCY_PROBE_TIMEOUT,
-                    probe_channel_stream(&client, &cfg, snapshot, &token, proxy_enabled),
-                )
-                .await
-                .unwrap_or_else(|_| ProbeOutcome::unknown());
-                (targets, outcome)
+            let targets_for_task = targets.clone();
+            let handle = tasks.spawn(async move {
+                let permit =
+                    match tokio::time::timeout(LATENCY_QUEUE_TIMEOUT, budget.acquire_owned()).await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        _ => return (targets_for_task, None),
+                    };
+                let outcome =
+                    probe_channel_stream(&client, &cfg, snapshot, &token, proxy_enabled).await;
+                drop(permit);
+                (targets_for_task, outcome)
             });
+            task_targets.insert(handle.id(), targets);
         }
-        while let Some(joined) = tasks.join_next().await {
-            let Ok((targets, outcome)) = joined else {
-                continue;
+        while let Some(joined) = tasks.join_next_with_id().await {
+            let (targets, outcome) = match joined {
+                Ok((id, pair)) => {
+                    task_targets.remove(&id);
+                    pair
+                }
+                // A panicked probe still owes its channels a
+                // snapshot: unchecked, so the frontend retries
+                // instead of leaving the chip probing forever.
+                Err(e) => match task_targets.remove(&e.id()) {
+                    Some(targets) => (targets, None),
+                    None => continue,
+                },
             };
             let mut touched: Vec<String> = Vec::new();
             {
                 let mut cache = latency_cache().lock().unwrap();
                 for (id, index) in targets {
-                    latency_cache_put(&mut cache, (id.clone(), index), outcome, Instant::now());
-                    if let Some(channel_slots) = slots.get_mut(&id) {
-                        channel_slots[index] = Some(StreamHealth {
+                    let slot = match outcome {
+                        Some(outcome) => {
+                            latency_cache_put(
+                                &mut cache,
+                                (id.clone(), index),
+                                outcome,
+                                Instant::now(),
+                            );
+                            StreamHealth {
+                                index,
+                                ms: outcome.ms,
+                                health: outcome.health.as_str().to_string(),
+                                checked: true,
+                            }
+                        }
+                        None => StreamHealth {
                             index,
-                            ms: outcome.ms,
-                            health: outcome.health.as_str().to_string(),
-                            checked: true,
-                        });
+                            ms: None,
+                            health: Health::Unknown.as_str().to_string(),
+                            checked: false,
+                        },
+                    };
+                    if let Some(channel_slots) = slots.get_mut(&id) {
+                        channel_slots[index] = Some(slot);
                     }
                     if !touched.contains(&id) {
                         touched.push(id);
@@ -1073,29 +1259,21 @@ pub async fn channel_latency(
             }
             for id in touched {
                 if let Some(channel_slots) = slots.get(&id) {
-                    emit_latency_result(&app, "krira", "", channel_snapshot(&id, channel_slots));
+                    emit(channel_snapshot(&id, channel_slots));
                 }
             }
         }
     }
 
     let mut results: HashMap<String, ChannelLatency> = HashMap::new();
-    for id in &capped {
+    for id in capped {
         let Some(channel_slots) = slots.remove(id) else {
             results.insert(id.clone(), ChannelLatency::unknown(id.clone()));
             continue;
         };
         results.insert(id.clone(), channel_snapshot(id, &channel_slots));
     }
-    Ok(channel_ids
-        .into_iter()
-        .map(|id| {
-            results
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| ChannelLatency::unknown(id))
-        })
-        .collect())
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -1493,13 +1671,17 @@ mod tests {
         );
         let later = t0 + LATENCY_CACHE_TTL + Duration::from_secs(1);
         assert_eq!(latency_cache_get(&mut cache, &key, later), None);
-        // Unknowns are cached too (no re-probe storm), then expire
-        // so the periodic refresh re-checks them.
+        // Unknowns are cached too (no re-probe storm) but expire
+        // on the short unknown TTL, so a transient resolve failure
+        // recovers on the next pass instead of pinning "Unknown"
+        // for the full TTL.
         latency_cache_put(&mut cache, key.clone(), ProbeOutcome::unknown(), t0);
         assert_eq!(
             latency_cache_get(&mut cache, &key, t0),
             Some(ProbeOutcome::unknown())
         );
+        let unknown_later = t0 + LATENCY_UNKNOWN_CACHE_TTL + Duration::from_secs(1);
+        assert_eq!(latency_cache_get(&mut cache, &key, unknown_later), None);
         assert_eq!(latency_cache_get(&mut cache, &key, later), None);
     }
 
@@ -1817,5 +1999,389 @@ mod tests {
             .expect("socks5 body");
         assert_eq!(body, "via-socks5");
         assert_eq!(*connects.lock().unwrap(), 1);
+    }
+
+    /// Live measure harness (ignored; run explicitly with
+    /// `-- --ignored --nocapture measure_channel_latency_live`):
+    /// drives `channel_latency_inner` against the real channels
+    /// feed exactly as the frontend does — visible ids first, then
+    /// prefetch up to the 160 cap, in 64-id chunks
+    /// (`VERTEXTV_LAT_MEASURE=concurrent` mirrors the shipped
+    /// frontend, `sequential` awaits each chunk) — and prints
+    /// first-chip / visible-complete / all-complete timings plus
+    /// the verdict distribution. Counts and timings only: no
+    /// stream URLs, tokens or headers are printed. The feed is
+    /// warmed first (the app loads it before rendering chips, so
+    /// chip timing starts from a warm feed); the cold feed load
+    /// is reported separately.
+    #[tokio::test]
+    #[ignore]
+    async fn measure_channel_latency_live() {
+        let scratch =
+            std::env::temp_dir().join(format!("vertextv-lat-measure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let state = std::sync::Arc::new(crate::AppState {
+            api: crate::feeds::ApiClient::new(),
+            proxy: std::sync::Arc::new(crate::hls::ProxyState::new()),
+            resolver: tokio::sync::Mutex::new(crate::resolve::load_device_state(&scratch)),
+            cache_dir: scratch.clone(),
+            iptv_catalogs: Mutex::new(HashMap::new()),
+        });
+        // Warm the merged feed (cold-load time reported apart).
+        let feed_started = Instant::now();
+        let feed = crate::feeds::load_merged_channels_feed(&state.api.client(), &scratch, false)
+            .await
+            .expect("channels feed loads");
+        let feed_ms = feed_started.elapsed().as_millis();
+        let source = feed.get("data").unwrap_or(&feed);
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(cats) = source.get("categories").and_then(|v| v.as_array()) {
+            for cat in cats {
+                if let Some(channels) = cat.get("channels").and_then(|v| v.as_array()) {
+                    for ch in channels {
+                        let id = match ch.get("id") {
+                            Some(serde_json::Value::String(v)) => v.clone(),
+                            Some(serde_json::Value::Number(n)) => n.to_string(),
+                            _ => continue,
+                        };
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!ids.is_empty(), "feed carries channels");
+        let visible_n: usize = std::env::var("VERTEXTV_LAT_VISIBLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        let ids: Vec<String> = ids.into_iter().take(160).collect();
+        let visible: Vec<String> = ids.iter().take(visible_n).cloned().collect();
+        let sequential = std::env::var("VERTEXTV_LAT_MEASURE")
+            .map(|v| v == "sequential")
+            .unwrap_or(false);
+        // (elapsed_ms, id, health, partial, checked, total)
+        type Event = (u128, String, String, bool, usize, usize);
+        let events: std::sync::Arc<Mutex<Vec<Event>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let started = Instant::now();
+        let chunks: Vec<Vec<String>> = ids.chunks(64).map(|c| c.to_vec()).collect();
+        let mut finals: HashMap<String, ChannelLatency> = HashMap::new();
+        if sequential {
+            for chunk in &chunks {
+                let events = std::sync::Arc::clone(&events);
+                let map = channel_latency_inner(&state, chunk, move |r| {
+                    let checked = r.streams.iter().filter(|s| s.checked).count();
+                    events.lock().unwrap().push((
+                        started.elapsed().as_millis(),
+                        r.id.clone(),
+                        r.health.clone(),
+                        r.partial,
+                        checked,
+                        r.streams.len(),
+                    ));
+                })
+                .await
+                .expect("latency batch");
+                finals.extend(map);
+            }
+        } else {
+            let mut tasks = tokio::task::JoinSet::new();
+            for chunk in chunks {
+                let state = std::sync::Arc::clone(&state);
+                let events = std::sync::Arc::clone(&events);
+                tasks.spawn(async move {
+                    channel_latency_inner(&state, &chunk, move |r| {
+                        let checked = r.streams.iter().filter(|s| s.checked).count();
+                        events.lock().unwrap().push((
+                            started.elapsed().as_millis(),
+                            r.id.clone(),
+                            r.health.clone(),
+                            r.partial,
+                            checked,
+                            r.streams.len(),
+                        ));
+                    })
+                    .await
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                finals.extend(joined.expect("chunk task").expect("latency batch"));
+            }
+        }
+        let total_ms = started.elapsed().as_millis();
+        let events = events.lock().unwrap();
+        let first_chip = events
+            .iter()
+            .find(|(_, _, health, _, _, _)| health != "unknown")
+            .map(|(t, ..)| *t);
+        let first_event = events.first().map(|(t, ..)| *t);
+        // Visible-complete: last visible id to reach a final
+        // (non-partial) streamed verdict; ids that never streamed
+        // a final count at total_ms (invoke return).
+        let mut visible_complete = 0u128;
+        let mut visible_streamed_final = 0usize;
+        for id in &visible {
+            match events
+                .iter()
+                .filter(|(_, eid, _, partial, _, _)| eid == id && !partial)
+                .map(|(t, ..)| *t)
+                .min()
+            {
+                Some(t) => {
+                    visible_streamed_final += 1;
+                    visible_complete = visible_complete.max(t);
+                }
+                None => visible_complete = visible_complete.max(total_ms),
+            }
+        }
+        let dist = |subset: &[String]| {
+            let (mut on, mut off, mut unk, mut unchecked) = (0, 0, 0, 0);
+            for id in subset {
+                if let Some(r) = finals.get(id) {
+                    match r.health.as_str() {
+                        "online" => on += 1,
+                        "offline" => off += 1,
+                        _ => unk += 1,
+                    }
+                    if r.streams.iter().any(|s| !s.checked) {
+                        unchecked += 1;
+                    }
+                }
+            }
+            (on, off, unk, unchecked)
+        };
+        let (von, voff, vunk, vunch) = dist(&visible);
+        let (aon, aoff, aunk, aunch) = dist(&ids);
+        let stream_dist = {
+            let (mut on, mut off, mut unk, mut unch) = (0, 0, 0, 0);
+            for r in finals.values() {
+                for s in &r.streams {
+                    if !s.checked {
+                        unch += 1;
+                    }
+                    match s.health.as_str() {
+                        "online" => on += 1,
+                        "offline" => off += 1,
+                        _ => unk += 1,
+                    }
+                }
+            }
+            (on, off, unk, unch)
+        };
+        println!(
+            "MEASURE mode={} feed_cold_ms={} channels={} visible={} events={}",
+            if sequential {
+                "sequential"
+            } else {
+                "concurrent"
+            },
+            feed_ms,
+            ids.len(),
+            visible.len(),
+            events.len()
+        );
+        // Visible chip-verdict complete: every visible card has
+        // left the probing dash — a non-unknown aggregate, or a
+        // final (non-partial) unknown, which renders "Unknown".
+        let mut visible_chip_complete = 0u128;
+        for id in &visible {
+            let t = events
+                .iter()
+                .filter(|(_, eid, health, partial, _, _)| {
+                    eid == id && (health != "unknown" || !partial)
+                })
+                .map(|(t, ..)| *t)
+                .min()
+                .unwrap_or(total_ms);
+            visible_chip_complete = visible_chip_complete.max(t);
+        }
+        println!(
+            "MEASURE first_event_ms={:?} first_chip_ms={:?} visible_chip_complete_ms={} visible_complete_ms={} visible_streamed_final={}/{} all_complete_ms={}",
+            first_event, first_chip, visible_chip_complete, visible_complete,
+            visible_streamed_final, visible.len(), total_ms
+        );
+        println!(
+            "MEASURE visible_dist online={} offline={} unknown={} has_unchecked={}",
+            von, voff, vunk, vunch
+        );
+        println!(
+            "MEASURE all_dist online={} offline={} unknown={} has_unchecked={}",
+            aon, aoff, aunk, aunch
+        );
+        println!(
+            "MEASURE stream_dist online={} offline={} unknown={} unchecked={}",
+            stream_dist.0, stream_dist.1, stream_dist.2, stream_dist.3
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Stage diagnostic (ignored): for the first token-bearing
+    /// streams in feed order, time resolve vs TCP+manifest
+    /// separately under the same 12-wide budget, printing only
+    /// stage timings, outcome classes and manifest hosts — never
+    /// URLs, tokens, headers or raw error strings (reqwest errors
+    /// can embed URLs, so errors are bucketed by keyword only).
+    #[tokio::test]
+    #[ignore]
+    async fn measure_probe_stages_live() {
+        let scratch =
+            std::env::temp_dir().join(format!("vertextv-lat-stages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let client = crate::feeds::ApiClient::new().client();
+        let feed = crate::feeds::load_merged_channels_feed(&client, &scratch, false)
+            .await
+            .expect("channels feed loads");
+        let cfg = crate::feeds::load_runtime_config(&client, &scratch).await;
+        let source = feed.get("data").unwrap_or(&feed);
+        let mut tokens: Vec<String> = Vec::new();
+        if let Some(cats) = source.get("categories").and_then(|v| v.as_array()) {
+            for cat in cats {
+                if let Some(channels) = cat.get("channels").and_then(|v| v.as_array()) {
+                    for ch in channels {
+                        if let Some(streams) = ch.get("streams").and_then(|v| v.as_array()) {
+                            for stream in streams {
+                                let token = stream
+                                    .get("stream_url")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|t| !t.trim().is_empty())
+                                    .or_else(|| {
+                                        stream
+                                            .get("stream_url_n")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|t| !t.trim().is_empty())
+                                    });
+                                if let Some(token) = token {
+                                    if !tokens.contains(&token.to_string()) {
+                                        tokens.push(token.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let take: usize = std::env::var("VERTEXTV_LAT_STAGE_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(36);
+        tokens.truncate(take);
+        let mut snapshot = crate::resolve::load_device_state(&scratch);
+        crate::resolve::prepare_latency_snapshot(&client, &cfg, &mut snapshot).await;
+        let bucket = |e: &str| -> &'static str {
+            let lower = e.to_ascii_lowercase();
+            if lower.contains("timed out") || lower.contains("timeout") {
+                "timeout"
+            } else if lower.contains("401") {
+                "http401"
+            } else if lower.contains("403") {
+                "http403"
+            } else if lower.contains("404") {
+                "http404"
+            } else if lower.contains("tv_link") {
+                "tv_link"
+            } else if lower.contains("iptv") {
+                "iptv_resolve"
+            } else if lower.contains("securelive") || lower.contains("ok.ru") {
+                "securelive"
+            } else if lower.contains("unsupported") || lower.contains("yacine") {
+                "unsupported_scheme"
+            } else if lower.contains("connect") {
+                "connect"
+            } else {
+                "other"
+            }
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for (i, token) in tokens.into_iter().enumerate() {
+            let client = client.clone();
+            let cfg = cfg.clone();
+            let snapshot = snapshot.clone();
+            let budget = probe_budget().clone();
+            tasks.spawn(async move {
+                let queued = Instant::now();
+                let _permit = budget.acquire_owned().await.ok();
+                let queue_ms = queued.elapsed().as_millis();
+                let resolve_started = Instant::now();
+                let resolved = tokio::time::timeout(
+                    LATENCY_RESOLVE_TIMEOUT,
+                    crate::resolve::resolve_token_detached(&client, &cfg, snapshot, &token),
+                )
+                .await;
+                let resolve_ms = resolve_started.elapsed().as_millis();
+                match resolved {
+                    Err(_) => (
+                        i,
+                        queue_ms,
+                        resolve_ms,
+                        "resolve_timeout",
+                        String::new(),
+                        0,
+                        Health::Unknown,
+                        None,
+                    ),
+                    Ok(Err(e)) => (
+                        i,
+                        queue_ms,
+                        resolve_ms,
+                        bucket(&e),
+                        String::new(),
+                        0,
+                        Health::Unknown,
+                        None,
+                    ),
+                    Ok(Ok((url, headers))) => {
+                        let host = ::url::Url::parse(&url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(|h| h.to_string()))
+                            .unwrap_or_default();
+                        let manifest_started = Instant::now();
+                        let outcome = probe_resolved_stream(
+                            &client,
+                            &url,
+                            &headers,
+                            false,
+                            HEALTH_MANIFEST_TIMEOUT,
+                        )
+                        .await;
+                        (
+                            i,
+                            queue_ms,
+                            resolve_ms,
+                            "resolved",
+                            host,
+                            manifest_started.elapsed().as_millis(),
+                            outcome.health,
+                            outcome.ms,
+                        )
+                    }
+                }
+            });
+        }
+        let mut rows = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(row) = joined {
+                rows.push(row);
+            }
+        }
+        rows.sort_by_key(|r| r.0);
+        for (i, queue_ms, resolve_ms, class, host, manifest_ms, health, ms) in &rows {
+            println!(
+                "STAGE i={} queue_ms={} resolve_ms={} class={} host={} manifest_ms={} health={} ms={:?}",
+                i, queue_ms, resolve_ms, class, host, manifest_ms,
+                health.as_str(), ms
+            );
+        }
+        let resolved = rows.iter().filter(|r| r.3 == "resolved").count();
+        println!(
+            "STAGE_SUMMARY n={} resolved={} resolve_failed={}",
+            rows.len(),
+            resolved,
+            rows.len() - resolved
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -196,6 +196,9 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
    does NOT stretch — its width collapses to fit-content. */
 #main { width: 100%; max-width: 1180px; margin: 0 auto; padding: 20px 20px 40px; }
 .view-enter { animation: viewIn var(--slow) var(--ease); }
+/* Background refresh swap: cached content is replaced in place with
+   no enter effect (see renderQuiet in app.js). */
+.no-anim .tournament-group { animation: none; }
 @keyframes viewIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 .filter-row { display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap; margin-bottom: 8px; }
 .filter-row .chips { flex: 1 1 0; min-width: 0; }
@@ -1120,10 +1123,14 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 }
 .lat-badge.mixed { color: #C7C7CC; }
 .lat-badge.online { color: #E8E8ED; }
+/* Checked but inconclusive: quiet grey verdict, distinct from
+   the probing dash and from Offline (card does not mute). */
+.lat-badge.unknown { color: #A8A8B0; }
 .lat-badge.inline.offline {
   background: var(--card2); color: var(--muted); border-color: var(--line);
 }
-.lat-badge.inline.mixed, .lat-badge.inline.online { color: var(--muted); }
+.lat-badge.inline.mixed, .lat-badge.inline.online,
+.lat-badge.inline.unknown { color: var(--muted); }
 /* Offline cards/rows: muted grey treatment — logo desaturated,
    name/meta dimmed — while star / multi-view / the chip itself
    stay fully readable and clickable (offline is a verdict, not
@@ -1270,3 +1277,37 @@ body.player-mode #multiview { top: 40px; }
 .iptv-row { content-visibility: auto; contain-intrinsic-size: auto 76px; }
 .iptv-cat { content-visibility: auto; contain-intrinsic-size: auto 54px; }
 .iptv-ep-row { content-visibility: auto; contain-intrinsic-size: auto 48px; }
+
+/* --- in-app update dialog (src/updater.js) ---
+   AniStation monochrome tokens only: no red/orange, no emoji.
+   States: available / downloading (progress bar) / ready / error. */
+.upd-backdrop {
+  position: fixed; inset: 0; z-index: 400; display: flex;
+  align-items: center; justify-content: center; padding: 24px;
+  background: rgba(0, 0, 0, .45);
+}
+.upd-card {
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 18px 48px var(--shadow);
+  max-width: 440px; width: 100%; padding: 22px 22px 18px;
+}
+.upd-title { margin: 0 0 8px; font-size: 18px; font-weight: 800; }
+.upd-body { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.55; }
+.upd-bar {
+  margin-top: 16px; height: 6px; border-radius: 3px;
+  background: var(--accent-dim); overflow: hidden;
+}
+.upd-fill {
+  height: 100%; width: 0%; border-radius: 3px;
+  background: var(--pill); transition: width 180ms var(--ease);
+}
+.upd-status { margin: 10px 0 0; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
+.upd-error { margin: 12px 0 0; color: var(--text); font-size: 13.5px; line-height: 1.5; }
+.upd-row {
+  display: flex; gap: 10px; justify-content: flex-end;
+  flex-wrap: wrap; margin-top: 18px;
+}
+/* Monochrome focus ring inside the dialog (the global ring is
+   the LIVE red, which does not belong in the updater). */
+.upd-card .btn:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
