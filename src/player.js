@@ -145,6 +145,7 @@
   const P = {
     hls: null,
     dash: null,           // dash.js MediaPlayer instance (DASH streams)
+    mpegts: null,         // mpegts.js player instance (raw .ts streams, v0.3.3)
     ctx: null,            // { title, sub, isLive, streams, streamIndex }
     levels: null,
     qualityPick: null,    // null = auto, else level index
@@ -367,6 +368,7 @@
     els.video.pause();
     if (P.hls) { try { P.hls.destroy(); } catch { /* ignore */ } P.hls = null; }
     if (P.dash) { try { P.dash.reset(); } catch { /* ignore */ } P.dash = null; }
+    if (P.mpegts) { try { P.mpegts.destroy(); } catch { /* ignore */ } P.mpegts = null; }
     els.video.removeAttribute('src');
     els.video.load();
   };
@@ -770,6 +772,7 @@
     const kind = (resolved.kind || '').toLowerCase();
     if (kind === 'dash') P._attachDash(url, gen, resolved.drm);
     else if (kind === 'mp4') P._attachMp4(url, gen);
+    else if (kind === 'ts') P._attachMpegTs(url, gen);
     else P._attachHls(url, gen);
   };
 
@@ -959,6 +962,43 @@
     P.levels = null;
     P._renderMenu();
     v.src = url;
+    P._setStage('First frame…');
+    v.play().catch(() => P._autoplayBlocked());
+    P._armStallTimer();
+  };
+
+  // Raw MPEG-TS (v0.3.3, IPTV Xtream/M3U `.ts` streams): no browser
+  // plays video/mp2t natively, so the vendored mpegts.js 1.8.2
+  // transmuxes it in JS (demux + remux to fMP4 over MSE) — the same
+  // engine iptvnator routes `.ts` to. The video element's generic
+  // `playing` / `canplay` listeners clear the spinner and stamp the
+  // first frame, exactly as for HLS/DASH/MP4. mpegts.js retries a
+  // dropped connection itself; the stall timer + watchdog stay the
+  // backstop that surfaces a truly dead stream, and _stopPlayback
+  // destroys the player. Without MSE support the stream is reported
+  // as unplayable instead of spinning forever.
+  P._attachMpegTs = function (url, gen) {
+    const v = els.video;
+    P.levels = null;
+    P._renderMenu();
+    if (!window.mpegts || !mpegts.isSupported()) {
+      P._showErrorWith(
+        'Raw MPEG-TS is not playable here',
+        'This browser has no Media Source support for the MPEG-TS player. Pick the HLS (.m3u8) stream type for this playlist instead.'
+      );
+      return;
+    }
+    const player = mpegts.createPlayer({ type: 'mpegts', isLive: !!P.ctx.isLive, url });
+    P.mpegts = player;
+    player.attachMediaElement(v);
+    player.load();
+    if (mpegts.Events && mpegts.Events.ERROR) {
+      player.on(mpegts.Events.ERROR, (_type, _detail) => {
+        if (window.console && console.warn) console.warn('[krira] mpegts error', _type);
+        // mpegts.js retries internally; the stall timer surfaces a
+        // stream that never recovers.
+      });
+    }
     P._setStage('First frame…');
     v.play().catch(() => P._autoplayBlocked());
     P._armStallTimer();

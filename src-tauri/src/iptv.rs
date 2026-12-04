@@ -1,0 +1,2260 @@
+//! IPTV playlists (v0.3.3): user-imported M3U + Xtream Codes sources.
+//!
+//! Modelled on the iptvnator reference (`scratch-probe/IPTVNATOR-REFERENCE.md`,
+//! MIT) — playlist/channel shapes, the Xtream `player_api.php` actions and
+//! the `{server}/live/{u}/{p}/{id}.{ext}` URL patterns — adapted to this
+//! app's Tauri + Rust + vanilla-JS stack. The Televizo form fields the
+//! user asked for that iptvnator does NOT have (update interval, per-
+//! playlist stream type, archive duration, "use default User-Agent",
+//! "turn on playlist", "load EPG", "use all program guides") are stored
+//! here as first-class playlist fields.
+//!
+//! Storage: playlist metadata + Xtream credentials live in
+//! `krira_iptv.json` in the app-data dir (same trust level as the
+//! app's existing `krira_device.json` — device ids + tv_link pass).
+//! Channel lists are NEVER written to disk: they are fetched fresh on
+//! open/refresh and kept only in the in-memory catalog cache in
+//! `AppState` (the same rule as the feed M3U cache in `resolve.rs` —
+//! channel lists contain stream URLs). Passwords are never logged and
+//! never appear in an error message: network errors are sanitised
+//! (`net_err`) because a reqwest error Display can embed the request
+//! URL, which for Xtream carries the password in its query string.
+//! The frontend never receives a password or a stream URL — playback
+//! goes through `iptv_resolve_channel`, which registers a loopback
+//! proxy session exactly like `resolve_channel` does.
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use tauri::State;
+
+use crate::feeds::now_secs;
+use crate::hls::{self, StreamKind};
+
+/// Default Xtream User-Agent (iptvnator's `XTREAM_CLIENT_USER_AGENT`):
+/// panels behind a WAF challenge generic/browser UAs, so a per-playlist
+/// override wins over the browser UA, and this VLC UA is the default.
+pub const XTREAM_DEFAULT_UA: &str = "VLC/3.0.18 LibVLC/3.0.18";
+
+const IPTV_FILE: &str = "krira_iptv.json";
+/// Catalog cache TTL (seconds): a browse within an hour of a fetch
+/// reuses the in-memory catalog instead of re-calling the API.
+const CATALOG_TTL_SECS: u64 = 3600;
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Stored model
+// ---------------------------------------------------------------------------
+
+/// One saved playlist. `url` is the M3U URL (kind `m3u`) or the Xtream
+/// server URL (kind `xtream`). `password` is stored in the app-data
+/// file only — it is stripped by `to_public()` before anything
+/// reaches the frontend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IptvPlaylist {
+    pub id: String,
+    /// "m3u" | "xtream".
+    pub kind: String,
+    pub title: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub use_default_ua: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_agent: String,
+    /// "daily" | "3days" | "weekly" | "monthly" | "never".
+    #[serde(default)]
+    pub update_interval: String,
+    #[serde(default = "default_true")]
+    pub enable_channels: bool,
+    #[serde(default = "default_true")]
+    pub enable_movies: bool,
+    #[serde(default = "default_true")]
+    pub enable_series: bool,
+    /// "ts" | "m3u8" — the extension used for Xtream live URLs.
+    #[serde(default)]
+    pub stream_type: String,
+    /// "auto" | days ("1" | "3" | "7" | "14" | "30").
+    #[serde(default)]
+    pub archive_duration: String,
+    #[serde(default = "default_true")]
+    pub load_epg: bool,
+    #[serde(default = "default_true")]
+    pub use_all_guides: bool,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub movie_count: usize,
+    #[serde(default)]
+    pub series_count: usize,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub epg_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_timezone: Option<String>,
+    #[serde(default)]
+    pub allowed_formats: Vec<String>,
+}
+
+/// The playlist as the frontend sees it: identical to the stored form
+/// except the password is always empty (the frontend never needs it —
+/// resolve happens server-side with the stored credentials).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IptvPlaylistView {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub url: String,
+    pub username: String,
+    pub enabled: bool,
+    pub use_default_ua: bool,
+    pub user_agent: String,
+    pub update_interval: String,
+    pub enable_channels: bool,
+    pub enable_movies: bool,
+    pub enable_series: bool,
+    pub stream_type: String,
+    pub archive_duration: String,
+    pub load_epg: bool,
+    pub use_all_guides: bool,
+    pub count: usize,
+    pub movie_count: usize,
+    pub series_count: usize,
+    pub updated_at: u64,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub status: Option<String>,
+    pub epg_urls: Vec<String>,
+    pub server_timezone: Option<String>,
+    pub allowed_formats: Vec<String>,
+}
+
+impl IptvPlaylist {
+    pub fn to_public(&self) -> IptvPlaylistView {
+        IptvPlaylistView {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            title: self.title.clone(),
+            url: self.url.clone(),
+            username: self.username.clone(),
+            enabled: self.enabled,
+            use_default_ua: self.use_default_ua,
+            user_agent: self.user_agent.clone(),
+            update_interval: self.update_interval.clone(),
+            enable_channels: self.enable_channels,
+            enable_movies: self.enable_movies,
+            enable_series: self.enable_series,
+            stream_type: self.stream_type.clone(),
+            archive_duration: self.archive_duration.clone(),
+            load_epg: self.load_epg,
+            use_all_guides: self.use_all_guides,
+            count: self.count,
+            movie_count: self.movie_count,
+            series_count: self.series_count,
+            updated_at: self.updated_at,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            status: self.status.clone(),
+            epg_urls: self.epg_urls.clone(),
+            server_timezone: self.server_timezone.clone(),
+            allowed_formats: self.allowed_formats.clone(),
+        }
+    }
+}
+
+/// One channel / movie / series item, in-memory only (never on disk).
+/// `url` is the direct stream URL for M3U entries; for Xtream entries
+/// it is empty and the URL is built at resolve time from `stream_id`
+/// + the playlist's stream type (or `direct_source` when set).
+#[derive(Debug, Clone)]
+pub struct IptvChannel {
+    pub id: String,
+    pub name: String,
+    pub logo: String,
+    pub group: String,
+    pub url: String,
+    pub user_agent: String,
+    pub referrer: String,
+    pub stream_id: Option<i64>,
+    pub epg_id: String,
+    pub container_ext: String,
+    pub direct_source: String,
+    /// "live" | "movie" | "series".
+    pub kind: String,
+}
+
+/// The frontend's view of one item: no stream URL (resolve is
+/// server-side), just identity + display fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IptvChannelView {
+    pub id: String,
+    pub name: String,
+    pub logo: String,
+    pub group: String,
+    pub epg_id: String,
+    pub kind: String,
+}
+
+/// One EPG programme (Xtream `get_short_epg`): now/next for a channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpgProgram {
+    pub title: String,
+    pub description: String,
+    pub start: String,
+    pub end: String,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+}
+
+/// One series episode (from `get_series_info`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeriesEpisode {
+    pub id: String,
+    pub title: String,
+    pub season: i64,
+    pub episode: i64,
+    pub container_ext: String,
+}
+
+/// A playlist's whole fetched catalog (in-memory cache only).
+#[derive(Debug, Clone, Default)]
+pub struct IptvCatalog {
+    pub channels: Vec<IptvChannel>,
+    pub movies: Vec<IptvChannel>,
+    pub series: Vec<IptvChannel>,
+}
+
+// ---------------------------------------------------------------------------
+// Storage (playlists only — channels stay in memory)
+// ---------------------------------------------------------------------------
+
+pub fn iptv_file(cache_dir: &Path) -> std::path::PathBuf {
+    cache_dir.join(IPTV_FILE)
+}
+
+pub fn load_playlists(cache_dir: &Path) -> Vec<IptvPlaylist> {
+    std::fs::read_to_string(iptv_file(cache_dir))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<IptvPlaylist>>(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_playlists(cache_dir: &Path, playlists: &[IptvPlaylist]) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(
+        iptv_file(cache_dir),
+        serde_json::to_string(playlists).unwrap_or_default(),
+    );
+}
+
+/// Seconds for an update-interval value; `None` = never auto-refresh.
+pub fn update_interval_secs(interval: &str) -> Option<u64> {
+    match interval {
+        "daily" => Some(86_400),
+        "3days" => Some(3 * 86_400),
+        "weekly" => Some(7 * 86_400),
+        "monthly" => Some(30 * 86_400),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Sanitise a network error for display: reqwest's error Display can
+/// embed the request URL, and Xtream URLs carry the password in the
+/// query string — so the message is reduced to the status (when
+/// known) and never includes the URL or the underlying text.
+fn net_err(e: &reqwest::Error) -> String {
+    if let Some(status) = e.status() {
+        format!("request failed (HTTP {status})")
+    } else if e.is_timeout() {
+        "request timed out".to_string()
+    } else if e.is_connect() {
+        "could not reach the server".to_string()
+    } else {
+        "request failed".to_string()
+    }
+}
+
+/// Normalise an Xtream server address (iptvnator
+/// `normalizeXtreamServerUrl`): trim, default to http:// when no
+/// scheme is given, strip a trailing `/`, strip a trailing
+/// `/player_api.php` | `/panel_api.php` | `/get.php` so the client can
+/// safely append `/player_api.php`. Provider subpaths are preserved.
+pub fn normalize_xtream_server(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+    let lower = s.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        s = format!("http://{s}");
+    }
+    loop {
+        let trimmed = s.trim_end_matches('/');
+        let low = trimmed.to_ascii_lowercase();
+        let mut cut = None;
+        for suffix in ["/player_api.php", "/panel_api.php", "/get.php"] {
+            if low.ends_with(suffix) {
+                cut = Some(trimmed.len() - suffix.len());
+                break;
+            }
+        }
+        match cut {
+            Some(n) => s = trimmed[..n].to_string(),
+            None => {
+                s = trimmed.to_string();
+                break;
+            }
+        }
+    }
+    s
+}
+
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// One Xtream API URL: `GET {server}/player_api.php?action=…&username=…&password=…`
+/// plus optional extra `key=value` params (already encoded by the caller).
+pub fn xtream_api_url(server: &str, action: &str, username: &str, password: &str) -> String {
+    format!(
+        "{server}/player_api.php?action={action}&username={}&password={}",
+        enc(username),
+        enc(password)
+    )
+}
+
+/// The live-stream format for a playlist (iptvnator's `auto` rule):
+/// `auto` → `m3u8` when the panel advertises it, else `ts` when
+/// advertised, else the first advertised format, else `m3u8`. A manual
+/// `ts`/`m3u8` is honoured when advertised and falls back to the first
+/// advertised format when the panel disallows it.
+pub fn resolve_xtream_format(allowed: &[String], wanted: &str) -> String {
+    let has = |f: &str| allowed.iter().any(|a| a.eq_ignore_ascii_case(f));
+    let wanted = wanted.to_ascii_lowercase();
+    if wanted == "auto" || wanted.is_empty() {
+        if has("m3u8") {
+            return "m3u8".to_string();
+        }
+        if has("ts") {
+            return "ts".to_string();
+        }
+        if let Some(first) = allowed.first() {
+            return first.to_ascii_lowercase();
+        }
+        return "m3u8".to_string();
+    }
+    if wanted == "ts" || wanted == "m3u8" {
+        if has(&wanted) {
+            return wanted;
+        }
+        if let Some(first) = allowed.first() {
+            return first.to_ascii_lowercase();
+        }
+        return wanted;
+    }
+    wanted
+}
+
+/// Live stream URL: `{server}/live/{u}/{p}/{id}.{format}`.
+pub fn xtream_live_url(
+    server: &str,
+    username: &str,
+    password: &str,
+    stream_id: i64,
+    format: &str,
+) -> String {
+    format!(
+        "{server}/live/{}/{}/{stream_id}.{format}",
+        enc(username),
+        enc(password)
+    )
+}
+
+/// VOD URL: `{server}/movie/{u}/{p}/{id}.{containerExtension}`.
+pub fn xtream_movie_url(
+    server: &str,
+    username: &str,
+    password: &str,
+    stream_id: i64,
+    ext: &str,
+) -> String {
+    let ext = if ext.is_empty() { "mp4" } else { ext };
+    format!(
+        "{server}/movie/{}/{}/{stream_id}.{ext}",
+        enc(username),
+        enc(password)
+    )
+}
+
+/// Series episode URL: `{server}/series/{u}/{p}/{episode_id}.{ext}`.
+pub fn xtream_series_url(
+    server: &str,
+    username: &str,
+    password: &str,
+    episode_id: i64,
+    ext: &str,
+) -> String {
+    let ext = if ext.is_empty() { "mp4" } else { ext };
+    format!(
+        "{server}/series/{}/{}/{episode_id}.{ext}",
+        enc(username),
+        enc(password)
+    )
+}
+
+/// Xtream account info (from `get_account_info`).
+#[derive(Debug, Clone, Default)]
+pub struct XtreamAccount {
+    pub auth: bool,
+    pub status: String,
+    pub exp_date: Option<u64>,
+    /// Parsed for completeness (the panel echoes the login name);
+    /// the app never displays it.
+    #[allow(dead_code)]
+    pub username: String,
+    pub allowed_formats: Vec<String>,
+    pub timezone: String,
+    /// Parsed for completeness (reported but not enforced client-side,
+    /// per iptvnator); the app never displays it.
+    #[allow(dead_code)]
+    pub max_connections: String,
+}
+
+fn json_i64(v: &serde_json::Value) -> Option<i64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_bool(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        serde_json::Value::String(s) => s.trim() != "0" && !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Parse a `get_account_info` body. `exp_date` is unix seconds as a
+/// string or a number; 0 / missing / invalid = no expiry.
+pub fn parse_xtream_account(body: &str) -> Result<XtreamAccount, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "server did not return a valid Xtream response".to_string())?;
+    let user = value
+        .get("user_info")
+        .ok_or_else(|| "server response has no user_info — check the server address".to_string())?;
+    let server = value.get("server_info");
+    let exp_raw = user.get("exp_date").and_then(json_i64).unwrap_or(0);
+    let exp_date = if exp_raw > 0 {
+        Some(exp_raw as u64)
+    } else {
+        None
+    };
+    let allowed_formats = user
+        .get("allowed_output_formats")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(XtreamAccount {
+        auth: user.get("auth").map(json_bool).unwrap_or(false),
+        status: user
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        exp_date,
+        username: user
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        allowed_formats,
+        timezone: server
+            .and_then(|s| s.get("timezone"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        max_connections: user
+            .get("max_connections")
+            .map(|v| match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// Account status (iptvnator `resolveXtreamPortalStatus`): auth 0 →
+/// `inactive`; a past positive `exp_date` → `expired` even when the
+/// status text says active; otherwise the status text, lower-cased
+/// (`active` when the panel says so, `unknown` when it says nothing).
+pub fn xtream_account_status(acct: &XtreamAccount, now: u64) -> String {
+    if !acct.auth {
+        return "inactive".to_string();
+    }
+    if let Some(exp) = acct.exp_date {
+        if exp < now {
+            return "expired".to_string();
+        }
+    }
+    let s = acct.status.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        "active".to_string()
+    } else {
+        s
+    }
+}
+
+fn cat_name(categories: &HashMap<String, String>, id: &serde_json::Value) -> String {
+    let key = match id {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    categories.get(&key).cloned().unwrap_or_default()
+}
+
+/// Parse an Xtream categories response (`get_*_categories`) into
+/// (category_id, category_name) pairs. A non-array response is an
+/// error — only a real empty array proves an empty catalog.
+pub fn parse_xtream_categories(body: &str) -> Result<Vec<(String, String)>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "server did not return a valid catalog".to_string())?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "server did not return a valid catalog".to_string())?;
+    Ok(arr
+        .iter()
+        .filter_map(|c| {
+            let id = match c.get("category_id") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                _ => return None,
+            };
+            let name = c
+                .get("category_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some((id, name))
+        })
+        .collect())
+}
+
+fn stream_id_of(v: &serde_json::Value) -> Option<i64> {
+    v.get("stream_id").and_then(json_i64)
+}
+
+/// Parse an Xtream live-streams response (`get_live_streams`) into
+/// channels, grouped by category name. `direct_source` (an absolute
+/// URL) is kept verbatim for resolve, per iptvnator.
+pub fn parse_xtream_live(
+    body: &str,
+    categories: &HashMap<String, String>,
+) -> Result<Vec<IptvChannel>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "server did not return a valid catalog".to_string())?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "server did not return a valid catalog".to_string())?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(sid) = stream_id_of(item) else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let group = item
+            .get("category_id")
+            .map(|c| cat_name(categories, c))
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| "All".to_string());
+        out.push(IptvChannel {
+            id: format!("live-{sid}"),
+            name,
+            logo: item
+                .get("stream_icon")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            group,
+            url: String::new(),
+            user_agent: String::new(),
+            referrer: String::new(),
+            stream_id: Some(sid),
+            epg_id: item
+                .get("epg_channel_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            container_ext: String::new(),
+            direct_source: item
+                .get("direct_source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            kind: "live".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Parse an Xtream VOD response (`get_vod_streams`) into movies.
+pub fn parse_xtream_vod(
+    body: &str,
+    categories: &HashMap<String, String>,
+) -> Result<Vec<IptvChannel>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "server did not return a valid catalog".to_string())?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "server did not return a valid catalog".to_string())?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(sid) = stream_id_of(item) else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let group = item
+            .get("category_id")
+            .map(|c| cat_name(categories, c))
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| "Movies".to_string());
+        out.push(IptvChannel {
+            id: format!("movie-{sid}"),
+            name,
+            logo: item
+                .get("stream_icon")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            group,
+            url: String::new(),
+            user_agent: String::new(),
+            referrer: String::new(),
+            stream_id: Some(sid),
+            epg_id: String::new(),
+            container_ext: item
+                .get("container_extension")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            direct_source: item
+                .get("direct_source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            kind: "movie".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Parse an Xtream series response (`get_series`) into series rows.
+/// Episodes come from `get_series_info` at play time, not here.
+pub fn parse_xtream_series(
+    body: &str,
+    categories: &HashMap<String, String>,
+) -> Result<Vec<IptvChannel>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "server did not return a valid catalog".to_string())?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "server did not return a valid catalog".to_string())?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(sid) = item.get("series_id").and_then(json_i64) else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let group = item
+            .get("category_id")
+            .map(|c| cat_name(categories, c))
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| "Series".to_string());
+        out.push(IptvChannel {
+            id: format!("series-{sid}"),
+            name,
+            logo: item
+                .get("cover")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            group,
+            url: String::new(),
+            user_agent: String::new(),
+            referrer: String::new(),
+            stream_id: Some(sid),
+            epg_id: String::new(),
+            container_ext: String::new(),
+            direct_source: String::new(),
+            kind: "series".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Parse a `get_series_info` body into playable episodes
+/// (`seasons[].episodes[]` → id, title, season/episode, ext).
+pub fn parse_series_episodes(body: &str) -> Result<Vec<SeriesEpisode>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "server did not return a valid series".to_string())?;
+    let mut out = Vec::new();
+    if let Some(seasons) = value.get("seasons").and_then(|v| v.as_array()) {
+        for season in seasons {
+            let season_no = season.get("season_number").and_then(json_i64).unwrap_or(0);
+            if let Some(eps) = season.get("episodes").and_then(|v| v.as_array()) {
+                for ep in eps {
+                    let Some(id) = ep.get("id").and_then(json_i64) else {
+                        continue;
+                    };
+                    let title = ep
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let ep_no = ep.get("episode_num").and_then(json_i64).unwrap_or(0);
+                    out.push(SeriesEpisode {
+                        id: format!("ep-{id}"),
+                        title: if title.is_empty() {
+                            format!("Episode {ep_no}")
+                        } else {
+                            title
+                        },
+                        season: season_no,
+                        episode: ep_no,
+                        container_ext: ep
+                            .get("container_extension")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+    // Flat `episodes` map form (some panels): {"episodes": {"1": [...]}}.
+    if out.is_empty() {
+        if let Some(eps) = value.get("episodes").and_then(|v| v.as_object()) {
+            for (season_key, list) in eps {
+                let season_no = season_key.parse::<i64>().unwrap_or(0);
+                if let Some(list) = list.as_array() {
+                    for ep in list {
+                        let Some(id) = ep.get("id").and_then(json_i64) else {
+                            continue;
+                        };
+                        out.push(SeriesEpisode {
+                            id: format!("ep-{id}"),
+                            title: ep
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            season: season_no,
+                            episode: ep.get("episode_num").and_then(json_i64).unwrap_or(0),
+                            container_ext: ep
+                                .get("container_extension")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|e| (e.season, e.episode));
+    Ok(out)
+}
+
+/// Base64-decode an EPG title/description when it is base64, else
+/// return the raw text (some panels send plain text).
+fn epg_text(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if !clean.is_empty()
+        && clean.len().is_multiple_of(4)
+        && clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')
+    {
+        if let Ok(bytes) = B64.decode(clean.as_bytes()) {
+            if let Ok(s) = String::from_utf8(bytes) {
+                if !s.trim().is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    raw.to_string()
+}
+
+/// Parse a `get_short_epg` body (`{"epg_listings": [...]}`) into
+/// programmes, sorted by start time.
+pub fn parse_short_epg(body: &str) -> Result<Vec<EpgProgram>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| "server did not return a valid guide".to_string())?;
+    let arr = value
+        .get("epg_listings")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out: Vec<EpgProgram> = arr
+        .iter()
+        .map(|p| EpgProgram {
+            title: p
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(epg_text)
+                .unwrap_or_default(),
+            description: p
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(epg_text)
+                .unwrap_or_default(),
+            start: p
+                .get("start")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            end: p
+                .get("end")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            start_timestamp: p.get("start_timestamp").and_then(json_i64).unwrap_or(0),
+            end_timestamp: p.get("end_timestamp").and_then(json_i64).unwrap_or(0),
+        })
+        .filter(|p| !p.title.is_empty())
+        .collect();
+    out.sort_by_key(|p| p.start_timestamp);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// M3U parsing (playlist-level; richer than resolve.rs parse_m3u)
+// ---------------------------------------------------------------------------
+
+fn m3u_attr(line: &str, key: &str) -> String {
+    let needle = format!("{key}=\"");
+    let Some(start) = line.find(&needle) else {
+        return String::new();
+    };
+    let rest = &line[start + needle.len()..];
+    match rest.find('"') {
+        Some(end) => rest[..end].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Split a stream URL at the first `|` (iptvnator pipe params):
+/// returns (clean URL, user-agent, referer). A `|` with no
+/// recognised param is treated as data and kept in the URL.
+fn split_pipe_params(url: &str) -> (String, String, String) {
+    let Some((head, tail)) = url.split_once('|') else {
+        return (url.to_string(), String::new(), String::new());
+    };
+    let mut ua = String::new();
+    let mut referer = String::new();
+    let mut known = false;
+    for part in tail.split('&') {
+        if let Some((k, v)) = part.split_once('=') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "user-agent" => {
+                    ua = v.trim().to_string();
+                    known = true;
+                }
+                "referer" | "referrer" => {
+                    referer = v.trim().to_string();
+                    known = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if known {
+        (head.to_string(), ua, referer)
+    } else {
+        (url.to_string(), String::new(), String::new())
+    }
+}
+
+/// Display name after the `#EXTINF:` attributes: the first comma
+/// OUTSIDE double quotes. Attribute values (e.g. `http-user-agent=
+/// "…(KHTML, like Gecko)…"`) contain commas, so a naive first-comma
+/// split cuts the name out of the middle of a UA string.
+fn extinf_display_name(rest: &str) -> String {
+    let mut in_quotes = false;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => return rest[i + 1..].trim().to_string(),
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+/// Parse an M3U playlist into channels + the EPG URLs from its
+/// `#EXTM3U` header (`x-tvg-url` / `url-tvg` / `tvg-url`). Rules follow
+/// the iptvnator contract: `#EXTINF` attrs `tvg-id` / `tvg-name` /
+/// `tvg-logo` / `group-title`, `http-user-agent` / `http-referrer`
+/// attrs, `#EXTVLCOPT:http-user-agent` lines, pipe params; an entry
+/// with no URL line is skipped (counted in the returned `skipped`)
+/// instead of breaking the parse; `group-title` lists (`A;B`) group
+/// under their first entry; a missing group becomes "Ungrouped".
+pub fn parse_m3u_full(text: &str) -> (Vec<IptvChannel>, Vec<String>, usize) {
+    let mut out: Vec<IptvChannel> = Vec::new();
+    let mut epg_urls: Vec<String> = Vec::new();
+    let mut skipped = 0usize;
+    let mut pending: Option<IptvChannel> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTM3U") {
+            for key in ["x-tvg-url", "url-tvg", "tvg-url"] {
+                let v = m3u_attr(rest, key);
+                if !v.is_empty() {
+                    for u in v.split(',') {
+                        let u = u.trim().to_string();
+                        if !u.is_empty() && !epg_urls.contains(&u) {
+                            epg_urls.push(u);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            // A previous entry with no URL line is dropped, not kept.
+            if pending.is_some() {
+                skipped += 1;
+            }
+            let name = extinf_display_name(rest);
+            let tvg_name = m3u_attr(rest, "tvg-name");
+            let group_raw = m3u_attr(rest, "group-title");
+            let group = group_raw
+                .split(';')
+                .next()
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .unwrap_or_else(|| "Ungrouped".to_string());
+            pending = Some(IptvChannel {
+                id: m3u_attr(rest, "tvg-id"),
+                name: if name.is_empty() { tvg_name } else { name },
+                logo: m3u_attr(rest, "tvg-logo"),
+                group,
+                url: String::new(),
+                user_agent: m3u_attr(rest, "http-user-agent"),
+                referrer: m3u_attr(rest, "http-referrer"),
+                stream_id: None,
+                epg_id: m3u_attr(rest, "tvg-id"),
+                container_ext: String::new(),
+                direct_source: String::new(),
+                kind: "live".to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix("#EXTVLCOPT:") {
+            // Applies to the pending entry (must come before its URL).
+            if let Some(ch) = pending.as_mut() {
+                if let Some(ua) = rest.strip_prefix("http-user-agent=") {
+                    if ch.user_agent.is_empty() {
+                        ch.user_agent = ua.trim().to_string();
+                    }
+                }
+            }
+        } else if line.starts_with('#') {
+            continue;
+        } else if let Some(mut ch) = pending.take() {
+            let (url, ua, referer) = split_pipe_params(line);
+            ch.url = url;
+            if ch.user_agent.is_empty() {
+                ch.user_agent = ua;
+            }
+            if ch.referrer.is_empty() {
+                ch.referrer = referer;
+            }
+            if ch.id.is_empty() {
+                ch.id = format!("ch-{}", out.len());
+            }
+            if ch.name.is_empty() {
+                ch.name = ch.id.clone();
+            }
+            out.push(ch);
+        }
+    }
+    if pending.is_some() {
+        skipped += 1;
+    }
+    (out, epg_urls, skipped)
+}
+
+/// Group channels by category with counts, in first-seen order
+/// (Televizo's "All channels N" + category rows). Groups are keyed by
+/// `group`; "All channels" is the total, not a group.
+pub fn group_channels(channels: &[IptvChannel]) -> Vec<(String, usize)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for ch in channels {
+        let g = if ch.group.is_empty() {
+            "Ungrouped".to_string()
+        } else {
+            ch.group.clone()
+        };
+        if !counts.contains_key(&g) {
+            order.push(g.clone());
+        }
+        *counts.entry(g).or_insert(0) += 1;
+    }
+    order
+        .into_iter()
+        .map(|g| {
+            let n = counts.get(&g).copied().unwrap_or(0);
+            (g, n)
+        })
+        .collect()
+}
+
+impl IptvChannel {
+    pub fn to_view(&self) -> IptvChannelView {
+        IptvChannelView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            logo: self.logo.clone(),
+            group: self.group.clone(),
+            epg_id: self.epg_id.clone(),
+            kind: self.kind.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fetch helpers (commands)
+// ---------------------------------------------------------------------------
+
+/// Effective User-Agent for a playlist's fetches: the default VLC UA
+/// when "Use default User-Agent" is on (or no custom UA is set), else
+/// the playlist's own UA.
+fn playlist_ua(pl: &IptvPlaylist) -> String {
+    if pl.use_default_ua || pl.user_agent.trim().is_empty() {
+        XTREAM_DEFAULT_UA.to_string()
+    } else {
+        pl.user_agent.trim().to_string()
+    }
+}
+
+async fn fetch_text(
+    client: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+) -> Result<String, String> {
+    let resp = client
+        .get(url)
+        .header("User-Agent", user_agent)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| net_err(&e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("server returned HTTP {status}"));
+    }
+    resp.text()
+        .await
+        .map_err(|_| "response could not be read".to_string())
+}
+
+/// Fetch + parse one M3U playlist's channels (used by add + refresh +
+/// browse). The fetch goes through Rust (no CORS in the webview), with
+/// the playlist's User-Agent.
+async fn fetch_m3u_channels(
+    client: &reqwest::Client,
+    pl: &IptvPlaylist,
+) -> Result<(Vec<IptvChannel>, Vec<String>, usize), String> {
+    if pl.url.trim().is_empty() {
+        return Err("playlist has no M3U URL".to_string());
+    }
+    let text = fetch_text(client, pl.url.trim(), &playlist_ua(pl)).await?;
+    Ok(parse_m3u_full(&text))
+}
+
+/// Fetch one Xtream catalog set (live / VOD / series) for a playlist.
+/// Each enabled type is fetched and stored before the next starts
+/// (iptvnator's sequential import). A failed type is an error naming
+/// the type — a half-imported playlist is never stored.
+async fn fetch_xtream_catalog(
+    client: &reqwest::Client,
+    pl: &IptvPlaylist,
+) -> Result<IptvCatalog, String> {
+    let server = normalize_xtream_server(&pl.url);
+    let ua = playlist_ua(pl);
+    let mut catalog = IptvCatalog::default();
+    let mut live_cats: HashMap<String, String> = HashMap::new();
+    if pl.enable_channels {
+        let body = fetch_text(
+            client,
+            &xtream_api_url(&server, "get_live_categories", &pl.username, &pl.password),
+            &ua,
+        )
+        .await
+        .map_err(|e| format!("live categories failed: {e}"))?;
+        for (id, name) in
+            parse_xtream_categories(&body).map_err(|e| format!("live categories failed: {e}"))?
+        {
+            live_cats.insert(id, name);
+        }
+        let body = fetch_text(
+            client,
+            &xtream_api_url(&server, "get_live_streams", &pl.username, &pl.password),
+            &ua,
+        )
+        .await
+        .map_err(|e| format!("live streams failed: {e}"))?;
+        catalog.channels = parse_xtream_live(&body, &live_cats)
+            .map_err(|e| format!("live streams failed: {e}"))?;
+    }
+    if pl.enable_movies {
+        let body = fetch_text(
+            client,
+            &xtream_api_url(&server, "get_vod_categories", &pl.username, &pl.password),
+            &ua,
+        )
+        .await
+        .map_err(|e| format!("movies failed: {e}"))?;
+        let mut cats: HashMap<String, String> = HashMap::new();
+        for (id, name) in
+            parse_xtream_categories(&body).map_err(|e| format!("movies failed: {e}"))?
+        {
+            cats.insert(id, name);
+        }
+        let body = fetch_text(
+            client,
+            &xtream_api_url(&server, "get_vod_streams", &pl.username, &pl.password),
+            &ua,
+        )
+        .await
+        .map_err(|e| format!("movies failed: {e}"))?;
+        catalog.movies =
+            parse_xtream_vod(&body, &cats).map_err(|e| format!("movies failed: {e}"))?;
+    }
+    if pl.enable_series {
+        let body = fetch_text(
+            client,
+            &xtream_api_url(&server, "get_series_categories", &pl.username, &pl.password),
+            &ua,
+        )
+        .await
+        .map_err(|e| format!("series failed: {e}"))?;
+        let mut cats: HashMap<String, String> = HashMap::new();
+        for (id, name) in
+            parse_xtream_categories(&body).map_err(|e| format!("series failed: {e}"))?
+        {
+            cats.insert(id, name);
+        }
+        let body = fetch_text(
+            client,
+            &xtream_api_url(&server, "get_series", &pl.username, &pl.password),
+            &ua,
+        )
+        .await
+        .map_err(|e| format!("series failed: {e}"))?;
+        catalog.series =
+            parse_xtream_series(&body, &cats).map_err(|e| format!("series failed: {e}"))?;
+    }
+    Ok(catalog)
+}
+
+fn cache_catalog(state: &crate::AppState, id: &str, catalog: IptvCatalog) {
+    if let Ok(mut cache) = state.iptv_catalogs.lock() {
+        cache.insert(id.to_string(), (catalog, now_secs()));
+    }
+}
+
+fn cached_catalog(state: &crate::AppState, id: &str) -> Option<IptvCatalog> {
+    let cache = state.iptv_catalogs.lock().ok()?;
+    let (cat, fetched_at) = cache.get(id)?;
+    if now_secs().saturating_sub(*fetched_at) < CATALOG_TTL_SECS {
+        Some(cat.clone())
+    } else {
+        None
+    }
+}
+
+/// Re-fetch one playlist's catalog (M3U re-download, Xtream re-call),
+/// update its counts / updated time / expiry, persist it, and refresh
+/// the in-memory catalog. Used by manual refresh and by the
+/// due-interval auto-refresh.
+async fn refresh_playlist_catalog(
+    state: &crate::AppState,
+    pl: &mut IptvPlaylist,
+) -> Result<(), String> {
+    if pl.kind == "xtream" {
+        let server = normalize_xtream_server(&pl.url);
+        let body = fetch_text(
+            &state.api.client,
+            &xtream_api_url(&server, "get_account_info", &pl.username, &pl.password),
+            &playlist_ua(pl),
+        )
+        .await
+        .map_err(|e| format!("account check failed: {e}"))?;
+        let acct = parse_xtream_account(&body)?;
+        if !acct.auth {
+            return Err("invalid username or password (server reports auth failed)".to_string());
+        }
+        pl.expires_at = acct.exp_date;
+        pl.status = Some(xtream_account_status(&acct, now_secs()));
+        pl.server_timezone = if acct.timezone.is_empty() {
+            None
+        } else {
+            Some(acct.timezone)
+        };
+        pl.allowed_formats = acct.allowed_formats;
+        let catalog = fetch_xtream_catalog(&state.api.client, pl).await?;
+        pl.count = catalog.channels.len();
+        pl.movie_count = catalog.movies.len();
+        pl.series_count = catalog.series.len();
+        pl.updated_at = now_secs();
+        cache_catalog(state, &pl.id.clone(), catalog);
+    } else {
+        let (channels, epg_urls, _skipped) = fetch_m3u_channels(&state.api.client, pl).await?;
+        pl.count = channels.len();
+        pl.epg_urls = epg_urls;
+        pl.updated_at = now_secs();
+        cache_catalog(
+            state,
+            &pl.id.clone(),
+            IptvCatalog {
+                channels,
+                movies: Vec::new(),
+                series: Vec::new(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Auto-refresh a playlist when its update interval has elapsed
+/// (enabled playlists only). Best-effort: a failed refresh keeps the
+/// old data and never blocks the list/browse call.
+async fn maybe_auto_refresh(state: &crate::AppState, playlists: &mut [IptvPlaylist]) {
+    let now = now_secs();
+    for pl in playlists.iter_mut() {
+        if !pl.enabled {
+            continue;
+        }
+        let Some(secs) = update_interval_secs(&pl.update_interval) else {
+            continue;
+        };
+        if pl.updated_at == 0 || now.saturating_sub(pl.updated_at) < secs {
+            continue;
+        }
+        let mut trial = pl.clone();
+        if refresh_playlist_catalog(state, &mut trial).await.is_ok() {
+            *pl = trial;
+        }
+    }
+    save_playlists(&state.cache_dir, playlists);
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+/// Saved playlists (newest first), without passwords.
+#[tauri::command]
+pub async fn iptv_list_playlists(
+    state: State<'_, crate::AppState>,
+) -> Result<Vec<IptvPlaylistView>, String> {
+    let mut playlists = load_playlists(&state.cache_dir);
+    maybe_auto_refresh(&state, &mut playlists).await;
+    playlists.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    Ok(playlists.iter().map(|p| p.to_public()).collect())
+}
+
+/// The form the frontend sends for a new Xtream Codes playlist —
+// all of the user's screenshot fields.
+#[derive(Debug, Clone, Deserialize)]
+pub struct XtreamForm {
+    pub title: String,
+    pub username: String,
+    pub password: String,
+    pub server: String,
+    #[serde(default = "default_true")]
+    pub use_default_ua: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub update_interval: String,
+    #[serde(default = "default_true")]
+    pub enable_channels: bool,
+    #[serde(default = "default_true")]
+    pub enable_movies: bool,
+    #[serde(default = "default_true")]
+    pub enable_series: bool,
+    #[serde(default)]
+    pub stream_type: String,
+    #[serde(default)]
+    pub archive_duration: String,
+    #[serde(default = "default_true")]
+    pub load_epg: bool,
+    #[serde(default = "default_true")]
+    pub use_all_guides: bool,
+}
+
+/// Add an M3U playlist by URL: fetch + parse in Rust, store the
+/// playlist (count + updated time), cache the channels in memory.
+#[tauri::command]
+pub async fn iptv_add_m3u(
+    state: State<'_, crate::AppState>,
+    title: String,
+    url: String,
+    user_agent: Option<String>,
+) -> Result<IptvPlaylistView, String> {
+    let title = title.trim().to_string();
+    let url = url.trim().to_string();
+    if title.is_empty() {
+        return Err("give the playlist a name".to_string());
+    }
+    if url.is_empty() {
+        return Err("give the M3U URL".to_string());
+    }
+    if !(url.to_ascii_lowercase().starts_with("http://")
+        || url.to_ascii_lowercase().starts_with("https://"))
+    {
+        return Err("M3U URL must start with http:// or https://".to_string());
+    }
+    let now = now_secs();
+    let mut pl = IptvPlaylist {
+        id: new_uuid(),
+        kind: "m3u".to_string(),
+        title,
+        url,
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        use_default_ua: user_agent.as_deref().unwrap_or("").trim().is_empty(),
+        user_agent: user_agent.unwrap_or_default().trim().to_string(),
+        update_interval: "daily".to_string(),
+        enable_channels: true,
+        enable_movies: false,
+        enable_series: false,
+        stream_type: "m3u8".to_string(),
+        archive_duration: "auto".to_string(),
+        load_epg: true,
+        use_all_guides: true,
+        count: 0,
+        movie_count: 0,
+        series_count: 0,
+        updated_at: 0,
+        created_at: now,
+        expires_at: None,
+        status: None,
+        epg_urls: Vec::new(),
+        server_timezone: None,
+        allowed_formats: Vec::new(),
+    };
+    let (channels, epg_urls, skipped) = fetch_m3u_channels(&state.api.client, &pl).await?;
+    if channels.is_empty() {
+        return Err(format!(
+            "the M3U parsed to no playable channels{}",
+            if skipped > 0 {
+                format!(" ({skipped} entries had no stream URL)")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    pl.count = channels.len();
+    pl.epg_urls = epg_urls;
+    pl.updated_at = now;
+    cache_catalog(
+        &state,
+        &pl.id.clone(),
+        IptvCatalog {
+            channels,
+            movies: Vec::new(),
+            series: Vec::new(),
+        },
+    );
+    let mut playlists = load_playlists(&state.cache_dir);
+    playlists.push(pl.clone());
+    save_playlists(&state.cache_dir, &playlists);
+    Ok(pl.to_public())
+}
+
+/// Add an M3U playlist from pasted / picked file text (no URL fetch).
+/// Same parse + store as `iptv_add_m3u`; the origin URL is empty.
+#[tauri::command]
+pub async fn iptv_add_m3u_text(
+    state: State<'_, crate::AppState>,
+    title: String,
+    text: String,
+    user_agent: Option<String>,
+) -> Result<IptvPlaylistView, String> {
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err("give the playlist a name".to_string());
+    }
+    if text.trim().is_empty() {
+        return Err("the M3U file is empty".to_string());
+    }
+    let now = now_secs();
+    let (channels, epg_urls, skipped) = parse_m3u_full(&text);
+    if channels.is_empty() {
+        return Err(format!(
+            "the M3U parsed to no playable channels{}",
+            if skipped > 0 {
+                format!(" ({skipped} entries had no stream URL)")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    let pl = IptvPlaylist {
+        id: new_uuid(),
+        kind: "m3u".to_string(),
+        title,
+        url: String::new(),
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        use_default_ua: user_agent.as_deref().unwrap_or("").trim().is_empty(),
+        user_agent: user_agent.unwrap_or_default().trim().to_string(),
+        update_interval: "daily".to_string(),
+        enable_channels: true,
+        enable_movies: false,
+        enable_series: false,
+        stream_type: "m3u8".to_string(),
+        archive_duration: "auto".to_string(),
+        load_epg: true,
+        use_all_guides: true,
+        count: channels.len(),
+        movie_count: 0,
+        series_count: 0,
+        updated_at: now,
+        created_at: now,
+        expires_at: None,
+        status: None,
+        epg_urls,
+        server_timezone: None,
+        allowed_formats: Vec::new(),
+    };
+    cache_catalog(
+        &state,
+        &pl.id.clone(),
+        IptvCatalog {
+            channels,
+            movies: Vec::new(),
+            series: Vec::new(),
+        },
+    );
+    let mut playlists = load_playlists(&state.cache_dir);
+    playlists.push(pl.clone());
+    save_playlists(&state.cache_dir, &playlists);
+    Ok(pl.to_public())
+}
+
+/// Add an Xtream Codes playlist: validate by calling
+/// `get_account_info` (bad credentials / unreachable server are a
+/// clear error, never a stored playlist), then fetch the enabled
+/// catalogs. Expiry / status / allowed formats come from the account
+/// response and are shown on the playlist row.
+#[tauri::command]
+pub async fn iptv_add_xtream(
+    state: State<'_, crate::AppState>,
+    form: XtreamForm,
+) -> Result<IptvPlaylistView, String> {
+    let title = form.title.trim().to_string();
+    let username = form.username.trim().to_string();
+    let password = form.password.trim().to_string();
+    let server = normalize_xtream_server(&form.server);
+    if title.is_empty() {
+        return Err("give the playlist a name".to_string());
+    }
+    if username.is_empty() || password.is_empty() {
+        return Err("username and password are required".to_string());
+    }
+    if server.is_empty() {
+        return Err("give the server address".to_string());
+    }
+    let now = now_secs();
+    let mut pl = IptvPlaylist {
+        id: new_uuid(),
+        kind: "xtream".to_string(),
+        title,
+        url: server.clone(),
+        username: username.clone(),
+        password: password.clone(),
+        enabled: form.enabled,
+        use_default_ua: form.use_default_ua,
+        user_agent: String::new(),
+        update_interval: if form.update_interval.is_empty() {
+            "daily".to_string()
+        } else {
+            form.update_interval
+        },
+        enable_channels: form.enable_channels,
+        enable_movies: form.enable_movies,
+        enable_series: form.enable_series,
+        stream_type: if form.stream_type.is_empty() {
+            "ts".to_string()
+        } else {
+            form.stream_type
+        },
+        archive_duration: if form.archive_duration.is_empty() {
+            "auto".to_string()
+        } else {
+            form.archive_duration
+        },
+        load_epg: form.load_epg,
+        use_all_guides: form.use_all_guides,
+        count: 0,
+        movie_count: 0,
+        series_count: 0,
+        updated_at: 0,
+        created_at: now,
+        expires_at: None,
+        status: None,
+        epg_urls: Vec::new(),
+        server_timezone: None,
+        allowed_formats: Vec::new(),
+    };
+    // Validate against the live panel before storing anything.
+    let body = fetch_text(
+        &state.api.client,
+        &xtream_api_url(&server, "get_account_info", &username, &password),
+        &playlist_ua(&pl),
+    )
+    .await
+    .map_err(|e| {
+        if e.contains("HTTP 401") || e.contains("HTTP 403") {
+            "server rejected the request (HTTP 401/403) — check the server address".to_string()
+        } else if e.contains("could not reach") {
+            "could not reach the server — check the server address and your connection".to_string()
+        } else {
+            format!("account check failed: {e}")
+        }
+    })?;
+    let acct = parse_xtream_account(&body)?;
+    if !acct.auth {
+        return Err("invalid username or password (server reports auth failed)".to_string());
+    }
+    pl.expires_at = acct.exp_date;
+    pl.status = Some(xtream_account_status(&acct, now));
+    pl.server_timezone = if acct.timezone.is_empty() {
+        None
+    } else {
+        Some(acct.timezone)
+    };
+    pl.allowed_formats = acct.allowed_formats;
+    let catalog = fetch_xtream_catalog(&state.api.client, &pl).await?;
+    pl.count = catalog.channels.len();
+    pl.movie_count = catalog.movies.len();
+    pl.series_count = catalog.series.len();
+    pl.updated_at = now;
+    cache_catalog(&state, &pl.id.clone(), catalog);
+    let mut playlists = load_playlists(&state.cache_dir);
+    playlists.push(pl.clone());
+    save_playlists(&state.cache_dir, &playlists);
+    Ok(pl.to_public())
+}
+
+/// Delete a saved playlist (and drop its cached catalog).
+#[tauri::command]
+pub async fn iptv_delete_playlist(
+    state: State<'_, crate::AppState>,
+    id: String,
+) -> Result<(), String> {
+    let mut playlists = load_playlists(&state.cache_dir);
+    let before = playlists.len();
+    playlists.retain(|p| p.id != id);
+    if playlists.len() == before {
+        return Err("no playlist with that id".to_string());
+    }
+    save_playlists(&state.cache_dir, &playlists);
+    if let Ok(mut cache) = state.iptv_catalogs.lock() {
+        cache.remove(&id);
+    }
+    Ok(())
+}
+
+/// Turn a playlist on/off ("Turn on playlist"). A disabled playlist
+/// stays listed but is not auto-refreshed and its channels do not play.
+#[tauri::command]
+pub async fn iptv_set_playlist_enabled(
+    state: State<'_, crate::AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<IptvPlaylistView, String> {
+    let mut playlists = load_playlists(&state.cache_dir);
+    let pl = playlists
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    pl.enabled = enabled;
+    let view = pl.to_public();
+    save_playlists(&state.cache_dir, &playlists);
+    Ok(view)
+}
+
+/// Re-fetch one playlist now (manual Refresh): M3U re-download or
+/// Xtream account + catalog re-call. Returns the updated playlist.
+#[tauri::command]
+pub async fn iptv_refresh_playlist(
+    state: State<'_, crate::AppState>,
+    id: String,
+) -> Result<IptvPlaylistView, String> {
+    let mut playlists = load_playlists(&state.cache_dir);
+    let idx = playlists
+        .iter()
+        .position(|p| p.id == id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    let mut pl = playlists[idx].clone();
+    refresh_playlist_catalog(&state, &mut pl).await?;
+    playlists[idx] = pl.clone();
+    save_playlists(&state.cache_dir, &playlists);
+    Ok(pl.to_public())
+}
+
+/// What the channel browser shows for one playlist: the playlist
+/// itself, the live channels (views, no URLs) grouped with counts,
+/// and the movies / series lists when the playlist has them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IptvBrowse {
+    pub playlist: IptvPlaylistView,
+    pub groups: Vec<(String, usize)>,
+    pub channels: Vec<IptvChannelView>,
+    pub movies: Vec<IptvChannelView>,
+    pub series: Vec<IptvChannelView>,
+    pub total: usize,
+}
+
+#[tauri::command]
+pub async fn iptv_browse(
+    state: State<'_, crate::AppState>,
+    id: String,
+) -> Result<IptvBrowse, String> {
+    let mut playlists = load_playlists(&state.cache_dir);
+    let pl = playlists
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "no playlist with that id".to_string())?
+        .clone();
+    if !pl.enabled {
+        return Err("this playlist is turned off — turn it on to browse it".to_string());
+    }
+    // Due-interval auto-refresh, same as the list view.
+    maybe_auto_refresh(&state, &mut playlists).await;
+    let pl = playlists.iter().find(|p| p.id == id).cloned().unwrap_or(pl);
+    let catalog = match cached_catalog(&state, &id) {
+        Some(c) => c,
+        None => {
+            let mut trial = pl.clone();
+            refresh_playlist_catalog(&state, &mut trial).await?;
+            let mut all = load_playlists(&state.cache_dir);
+            if let Some(slot) = all.iter_mut().find(|p| p.id == id) {
+                *slot = trial;
+            }
+            save_playlists(&state.cache_dir, &all);
+            cached_catalog(&state, &id).unwrap_or_default()
+        }
+    };
+    let groups = group_channels(&catalog.channels);
+    let total = catalog.channels.len();
+    Ok(IptvBrowse {
+        playlist: pl.to_public(),
+        groups,
+        channels: catalog.channels.iter().map(|c| c.to_view()).collect(),
+        movies: catalog.movies.iter().map(|c| c.to_view()).collect(),
+        series: catalog.series.iter().map(|c| c.to_view()).collect(),
+        total,
+    })
+}
+
+/// Episodes of one series (Xtream `get_series_info`), playable rows.
+#[tauri::command]
+pub async fn iptv_series_episodes(
+    state: State<'_, crate::AppState>,
+    playlist_id: String,
+    series_id: String,
+) -> Result<Vec<SeriesEpisode>, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    let pl = playlists
+        .iter()
+        .find(|p| p.id == playlist_id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    if pl.kind != "xtream" {
+        return Err("series episodes need an Xtream playlist".to_string());
+    }
+    let sid = series_id
+        .trim_start_matches("series-")
+        .parse::<i64>()
+        .map_err(|_| "bad series id".to_string())?;
+    let server = normalize_xtream_server(&pl.url);
+    let mut url = xtream_api_url(&server, "get_series_info", &pl.username, &pl.password);
+    url.push_str(&format!("&series_id={sid}"));
+    let body = fetch_text(&state.api.client, &url, &playlist_ua(pl)).await?;
+    parse_series_episodes(&body)
+}
+
+/// Now/next guide for one channel (Xtream `get_short_epg`, limit 10).
+/// M3U playlists have no portal EPG: the XMLTV files from the M3U
+/// header are listed on the playlist but not parsed in v0.3.3 (see
+/// the report), so this returns an empty list for them.
+#[tauri::command]
+pub async fn iptv_epg(
+    state: State<'_, crate::AppState>,
+    playlist_id: String,
+    channel_id: String,
+) -> Result<Vec<EpgProgram>, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    let pl = playlists
+        .iter()
+        .find(|p| p.id == playlist_id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    if pl.kind != "xtream" || !pl.load_epg {
+        return Ok(Vec::new());
+    }
+    let sid = channel_id
+        .trim_start_matches("live-")
+        .parse::<i64>()
+        .map_err(|_| "bad channel id".to_string())?;
+    let server = normalize_xtream_server(&pl.url);
+    let mut url = xtream_api_url(&server, "get_short_epg", &pl.username, &pl.password);
+    url.push_str(&format!("&stream_id={sid}&limit=10"));
+    let body = fetch_text(&state.api.client, &url, &playlist_ua(pl)).await?;
+    parse_short_epg(&body)
+}
+
+/// Resolve one imported-playlist item to a loopback proxy URL, in the
+/// existing player. `kind` is "live" | "movie" | "series"; for series
+/// `item_id` is the episode id (`ep-<n>`). M3U channels play by direct
+/// URL through the proxy (with the channel's own User-Agent /
+/// Referer when the playlist carries them); Xtream live channels use
+/// `{server}/live/{u}/{p}/{id}.{ext}` with the playlist's stream type
+/// resolved against the panel's advertised formats.
+#[tauri::command]
+pub async fn iptv_resolve_channel(
+    state: State<'_, crate::AppState>,
+    playlist_id: String,
+    item_id: String,
+    kind: String,
+) -> Result<crate::resolve::ResolveResult, String> {
+    let playlists = load_playlists(&state.cache_dir);
+    let pl = playlists
+        .iter()
+        .find(|p| p.id == playlist_id)
+        .ok_or_else(|| "no playlist with that id".to_string())?
+        .clone();
+    if !pl.enabled {
+        return Err("this playlist is turned off — turn it on to play it".to_string());
+    }
+    // The catalog must be in memory: browse (or a refresh) loads it.
+    // A cold start after a restart re-fetches it here instead of
+    // failing — the playlist is the source of truth, not the cache.
+    let catalog = match cached_catalog(&state, &playlist_id) {
+        Some(c) => c,
+        None => {
+            let mut trial = pl.clone();
+            refresh_playlist_catalog(&state, &mut trial).await?;
+            cached_catalog(&state, &playlist_id).unwrap_or_default()
+        }
+    };
+    let (url, headers, title, stream_type, ext_hint) = if pl.kind == "xtream" {
+        let server = normalize_xtream_server(&pl.url);
+        let format = resolve_xtream_format(&pl.allowed_formats, &pl.stream_type);
+        match kind.as_str() {
+            "movie" => {
+                let item = catalog
+                    .movies
+                    .iter()
+                    .find(|c| c.id == item_id)
+                    .ok_or_else(|| "movie not found in this playlist".to_string())?;
+                let sid = item
+                    .stream_id
+                    .ok_or_else(|| "movie has no stream id".to_string())?;
+                let ext = if item.container_ext.is_empty() {
+                    "mp4".to_string()
+                } else {
+                    item.container_ext.clone()
+                };
+                let url = if item.direct_source.starts_with("http") {
+                    item.direct_source.clone()
+                } else {
+                    xtream_movie_url(&server, &pl.username, &pl.password, sid, &ext)
+                };
+                (
+                    url,
+                    HashMap::new(),
+                    item.name.clone(),
+                    "movie".to_string(),
+                    ext,
+                )
+            }
+            "series" => {
+                let ep_id = item_id
+                    .trim_start_matches("ep-")
+                    .parse::<i64>()
+                    .map_err(|_| "bad episode id".to_string())?;
+                // Episode extension: look it up from the series info
+                // would cost a call; the stored catalog has no episode
+                // rows, so default mp4 and let the sniff correct it.
+                let url = xtream_series_url(&server, &pl.username, &pl.password, ep_id, "mp4");
+                (
+                    url,
+                    HashMap::new(),
+                    format!("Episode {ep_id}"),
+                    "series".to_string(),
+                    "mp4".to_string(),
+                )
+            }
+            _ => {
+                let item = catalog
+                    .channels
+                    .iter()
+                    .find(|c| c.id == item_id)
+                    .ok_or_else(|| "channel not found in this playlist".to_string())?;
+                let sid = item
+                    .stream_id
+                    .ok_or_else(|| "channel has no stream id".to_string())?;
+                let url = if item.direct_source.starts_with("http") {
+                    item.direct_source.clone()
+                } else {
+                    xtream_live_url(&server, &pl.username, &pl.password, sid, &format)
+                };
+                let mut headers = HashMap::new();
+                headers.insert("User-Agent".to_string(), playlist_ua(&pl));
+                (url, headers, item.name.clone(), "live".to_string(), format)
+            }
+        }
+    } else {
+        let item = catalog
+            .channels
+            .iter()
+            .find(|c| c.id == item_id)
+            .ok_or_else(|| "channel not found in this playlist".to_string())?;
+        if item.url.trim().is_empty() {
+            return Err("this channel has no stream URL".to_string());
+        }
+        let mut headers = HashMap::new();
+        let ua = if item.user_agent.is_empty() {
+            playlist_ua(&pl)
+        } else {
+            item.user_agent.clone()
+        };
+        headers.insert("User-Agent".to_string(), ua);
+        if !item.referrer.is_empty() {
+            headers.insert("Referer".to_string(), item.referrer.clone());
+        }
+        let ext = item
+            .url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (
+            item.url.clone(),
+            headers,
+            item.name.clone(),
+            "live".to_string(),
+            ext,
+        )
+    };
+    let (url, drm) = crate::resolve::extract_drm(&url);
+    // Kind by extension first (Xtream .ts / M3U .ts need the mpegts
+    // engine, not hls.js), else the ranged sniff.
+    let kind = if ext_hint.eq_ignore_ascii_case("ts") {
+        StreamKind::Ts
+    } else if ext_hint.eq_ignore_ascii_case("m3u8") {
+        StreamKind::Hls
+    } else if ext_hint.eq_ignore_ascii_case("mp4") {
+        StreamKind::Mp4
+    } else {
+        crate::resolve::sniff_kind(&state.api.client, &url, &headers, &stream_type).await
+    };
+    let (proxy_url, _token) =
+        hls::register_session(&state.proxy, url, headers, kind.clone(), drm.clone());
+    Ok(crate::resolve::ResolveResult {
+        proxy_url,
+        title,
+        stream_type,
+        kind: kind.as_str().to_string(),
+        drm,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_M3U: &str = "#EXTM3U x-tvg-url=\"https://example.invalid/epg.xml,https://example.invalid/epg2.xml\"\n\
+        #EXTINF:-1 tvg-id=\"sky1\" tvg-name=\"Sky One\" tvg-logo=\"https://example.invalid/l.png\" group-title=\"Sports\" catchup=\"default\" http-user-agent=\"UA/1\",Sky Sports 1\n\
+        https://example.invalid/sky1.m3u8\n\
+        #EXTINF:-1 tvg-id=\"news1\" group-title=\"News;World\",News One\n\
+        https://example.invalid/n1.m3u8|User-Agent=CustomUA/2&Referer=https://example.invalid/\n\
+        #EXTINF:-1 tvg-id=\"\" group-title=\"\",Nameless\n\
+        https://example.invalid/n2.ts\n\
+        #EXTINF:-1 tvg-id=\"dead\" group-title=\"Sports\",Dead Entry\n\
+        #EXTINF:-1 tvg-id=\"vlc1\" group-title=\"Sports\",VLC UA\n\
+        #EXTVLCOPT:http-user-agent=VLCUA/3\n\
+        https://example.invalid/vlc.m3u8\n";
+
+    #[test]
+    fn m3u_full_parse_groups_pipe_vlcopt_and_epg_header() {
+        let (chans, epg_urls, skipped) = parse_m3u_full(SAMPLE_M3U);
+        // The entry with no URL line is skipped, not kept.
+        assert_eq!(skipped, 1);
+        assert_eq!(chans.len(), 4);
+        assert_eq!(chans[0].id, "sky1");
+        assert_eq!(chans[0].name, "Sky Sports 1");
+        assert_eq!(chans[0].group, "Sports");
+        assert_eq!(chans[0].logo, "https://example.invalid/l.png");
+        assert_eq!(chans[0].user_agent, "UA/1");
+        assert_eq!(chans[0].url, "https://example.invalid/sky1.m3u8");
+        // Pipe params: URL cut at `|`, UA + referer captured.
+        assert_eq!(chans[1].id, "news1");
+        assert_eq!(chans[1].group, "News"); // first of "News;World"
+        assert_eq!(chans[1].url, "https://example.invalid/n1.m3u8");
+        assert_eq!(chans[1].user_agent, "CustomUA/2");
+        assert_eq!(chans[1].referrer, "https://example.invalid/");
+        // Missing id + group: generated id, "Ungrouped".
+        assert_eq!(chans[2].id, "ch-2");
+        assert_eq!(chans[2].name, "Nameless");
+        assert_eq!(chans[2].group, "Ungrouped");
+        // #EXTVLCOPT UA applies to the pending entry.
+        assert_eq!(chans[3].user_agent, "VLCUA/3");
+        // Header EPG URLs harvested.
+        assert_eq!(
+            epg_urls,
+            vec![
+                "https://example.invalid/epg.xml".to_string(),
+                "https://example.invalid/epg2.xml".to_string()
+            ]
+        );
+        // Grouping counts, first-seen order.
+        let groups = group_channels(&chans);
+        assert_eq!(
+            groups,
+            vec![
+                ("Sports".to_string(), 2),
+                ("News".to_string(), 1),
+                ("Ungrouped".to_string(), 1),
+            ]
+        );
+        assert!(parse_m3u_full("#EXTM3U\n").0.is_empty());
+    }
+
+    #[test]
+    fn extinf_name_ignores_commas_inside_quoted_attrs() {
+        // Regression (v0.3.3 VM check): the DMAX entry's http-user-agent
+        // contains "(KHTML, like Gecko)" — a naive first-comma split
+        // named the channel "like Gecko) Chrome/156.0.0.0 …".
+        let text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"dmax\" tvg-logo=\"https://example.invalid/d.png\" http-user-agent=\"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36\" group-title=\"Lifestyle\",DMAX (Spain)\nhttps://example.invalid/dmax.m3u8\n";
+        let (chans, _, _) = parse_m3u_full(text);
+        assert_eq!(chans.len(), 1);
+        assert_eq!(chans[0].name, "DMAX (Spain)");
+        assert_eq!(chans[0].group, "Lifestyle");
+        assert!(chans[0].user_agent.contains("like Gecko"));
+        assert_eq!(
+            extinf_display_name("-1 tvg-id=\"x\",Plain Name"),
+            "Plain Name"
+        );
+        assert_eq!(extinf_display_name("-1"), "");
+    }
+
+    #[test]
+    fn pipe_params_without_known_keys_keep_the_url() {
+        let (url, ua, referer) = split_pipe_params("https://example.invalid/x.m3u8|Foo=bar");
+        assert_eq!(url, "https://example.invalid/x.m3u8|Foo=bar");
+        assert!(ua.is_empty() && referer.is_empty());
+        let (url, ua, _) = split_pipe_params("https://example.invalid/x.ts|User-Agent=A%20B");
+        assert_eq!(url, "https://example.invalid/x.ts");
+        assert_eq!(ua, "A%20B");
+    }
+
+    #[test]
+    fn xtream_server_normalisation() {
+        assert_eq!(
+            normalize_xtream_server("  example.com:8080/ "),
+            "http://example.com:8080"
+        );
+        assert_eq!(
+            normalize_xtream_server("https://panel.example.com/player_api.php"),
+            "https://panel.example.com"
+        );
+        assert_eq!(
+            normalize_xtream_server("http://host/panel_api.php"),
+            "http://host"
+        );
+        assert_eq!(
+            normalize_xtream_server("http://host/sub/get.php"),
+            "http://host/sub"
+        );
+        assert_eq!(normalize_xtream_server(""), "");
+    }
+
+    #[test]
+    fn xtream_url_building_and_format_rule() {
+        let server = "http://panel.example.com";
+        assert_eq!(
+            xtream_api_url(server, "get_account_info", "user", "p@ss"),
+            "http://panel.example.com/player_api.php?action=get_account_info&username=user&password=p%40ss"
+        );
+        assert_eq!(
+            xtream_live_url(server, "user", "p@ss", 42, "m3u8"),
+            "http://panel.example.com/live/user/p%40ss/42.m3u8"
+        );
+        assert_eq!(
+            xtream_movie_url(server, "u", "p", 7, "mkv"),
+            "http://panel.example.com/movie/u/p/7.mkv"
+        );
+        assert_eq!(
+            xtream_movie_url(server, "u", "p", 7, ""),
+            "http://panel.example.com/movie/u/p/7.mp4"
+        );
+        assert_eq!(
+            xtream_series_url(server, "u", "p", 99, "mp4"),
+            "http://panel.example.com/series/u/p/99.mp4"
+        );
+        // Format rule: auto prefers m3u8, then ts, then first advertised.
+        assert_eq!(
+            resolve_xtream_format(&["m3u8".to_string(), "ts".to_string()], "auto"),
+            "m3u8"
+        );
+        assert_eq!(resolve_xtream_format(&["ts".to_string()], "auto"), "ts");
+        assert_eq!(resolve_xtream_format(&["mp4".to_string()], "auto"), "mp4");
+        assert_eq!(resolve_xtream_format(&[], "auto"), "m3u8");
+        // Manual choice honoured when advertised, else first advertised.
+        assert_eq!(
+            resolve_xtream_format(&["m3u8".to_string(), "ts".to_string()], "ts"),
+            "ts"
+        );
+        assert_eq!(resolve_xtream_format(&["m3u8".to_string()], "ts"), "m3u8");
+    }
+
+    #[test]
+    fn xtream_account_parse_and_status() {
+        let body = serde_json::json!({
+            "user_info": {
+                "auth": 1, "status": "Active", "exp_date": "1893456000",
+                "username": "user", "max_connections": "2",
+                "allowed_output_formats": ["m3u8", "ts"]
+            },
+            "server_info": {"timezone": "Europe/London", "url": "http://panel.example.com"}
+        })
+        .to_string();
+        let acct = parse_xtream_account(&body).expect("parses");
+        assert!(acct.auth);
+        assert_eq!(acct.exp_date, Some(1893456000));
+        assert_eq!(acct.timezone, "Europe/London");
+        assert_eq!(acct.allowed_formats, vec!["m3u8", "ts"]);
+        assert_eq!(xtream_account_status(&acct, 1764600000), "active");
+        // Past expiry beats an "Active" status text.
+        let mut expired = acct.clone();
+        expired.exp_date = Some(1000000000);
+        assert_eq!(xtream_account_status(&expired, 1764600000), "expired");
+        // auth 0 -> inactive even with a future expiry.
+        let mut inactive = acct.clone();
+        inactive.auth = false;
+        assert_eq!(xtream_account_status(&inactive, 1764600000), "inactive");
+        // exp_date 0 / missing = no expiry.
+        let body =
+            serde_json::json!({"user_info": {"auth": 1, "status": "Active", "exp_date": "0"}})
+                .to_string();
+        let acct = parse_xtream_account(&body).expect("parses");
+        assert_eq!(acct.exp_date, None);
+        // Missing user_info is an error naming the step.
+        assert!(parse_xtream_account(r#"{"server_info": {}}"#).is_err());
+        // Non-JSON is an error.
+        assert!(parse_xtream_account("not json").is_err());
+    }
+
+    #[test]
+    fn xtream_catalog_parsing() {
+        let cats = serde_json::json!([
+            {"category_id": "1", "category_name": "Sports"},
+            {"category_id": 2, "category_name": "News"}
+        ])
+        .to_string();
+        let parsed = parse_xtream_categories(&cats).expect("parses");
+        assert_eq!(parsed.len(), 2);
+        assert!(parse_xtream_categories(r#"{"error": "x"}"#).is_err());
+        let mut map: HashMap<String, String> = HashMap::new();
+        for (id, name) in parsed {
+            map.insert(id, name);
+        }
+        let live = serde_json::json!([
+            {"num": 1, "name": "Sky 1", "stream_type": "live", "stream_id": 42,
+             "stream_icon": "https://example.invalid/i.png", "category_id": "1",
+             "epg_channel_id": "sky1", "direct_source": ""},
+            {"num": 2, "name": "NoCat", "stream_type": "live", "stream_id": 43,
+             "stream_icon": "", "category_id": "99", "epg_channel_id": ""}
+        ])
+        .to_string();
+        let chans = parse_xtream_live(&live, &map).expect("parses");
+        assert_eq!(chans.len(), 2);
+        assert_eq!(chans[0].id, "live-42");
+        assert_eq!(chans[0].group, "Sports");
+        assert_eq!(chans[0].epg_id, "sky1");
+        assert_eq!(chans[1].group, "All"); // unknown category -> All
+        let vod = serde_json::json!([
+            {"name": "Film", "stream_id": 7, "category_id": 2, "container_extension": "mkv",
+             "stream_icon": "", "direct_source": "https://cdn.example.invalid/f.mp4"}
+        ])
+        .to_string();
+        let movies = parse_xtream_vod(&vod, &map).expect("parses");
+        assert_eq!(movies[0].id, "movie-7");
+        assert_eq!(movies[0].container_ext, "mkv");
+        assert_eq!(movies[0].direct_source, "https://cdn.example.invalid/f.mp4");
+        let series = serde_json::json!([
+            {"name": "Show", "series_id": 9, "category_id": "1", "cover": ""}
+        ])
+        .to_string();
+        let shows = parse_xtream_series(&series, &map).expect("parses");
+        assert_eq!(shows[0].id, "series-9");
+        assert_eq!(shows[0].kind, "series");
+    }
+
+    #[test]
+    fn series_episodes_and_short_epg_parsing() {
+        let body = serde_json::json!({
+            "seasons": [{"season_number": 1, "episodes": [
+                {"id": 101, "title": "Pilot", "episode_num": 1, "container_extension": "mp4"},
+                {"id": 102, "title": "Second", "episode_num": 2, "container_extension": "mkv"}
+            ]}]
+        })
+        .to_string();
+        let eps = parse_series_episodes(&body).expect("parses");
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].id, "ep-101");
+        assert_eq!(eps[1].container_ext, "mkv");
+        // get_short_epg titles/descriptions are base64.
+        let title = B64.encode("Evening News");
+        let desc = B64.encode("Top stories");
+        let epg = serde_json::json!({"epg_listings": [
+            {"title": title, "description": desc, "start": "2026-12-04 18:00:00",
+             "end": "2026-12-04 19:00:00", "start_timestamp": 1764871200, "end_timestamp": 1764874800},
+            {"title": "Plain Title", "description": "", "start": "", "end": "",
+             "start_timestamp": 1764874800, "end_timestamp": 1764878400}
+        ]})
+        .to_string();
+        let progs = parse_short_epg(&epg).expect("parses");
+        assert_eq!(progs.len(), 2);
+        assert_eq!(progs[0].title, "Evening News");
+        assert_eq!(progs[0].description, "Top stories");
+        assert_eq!(progs[1].title, "Plain Title");
+    }
+
+    #[test]
+    fn update_intervals_and_playlist_persistence_roundtrip() {
+        assert_eq!(update_interval_secs("daily"), Some(86_400));
+        assert_eq!(update_interval_secs("3days"), Some(3 * 86_400));
+        assert_eq!(update_interval_secs("weekly"), Some(7 * 86_400));
+        assert_eq!(update_interval_secs("monthly"), Some(30 * 86_400));
+        assert_eq!(update_interval_secs("never"), None);
+        assert_eq!(update_interval_secs("bogus"), None);
+        // Persist + reload: credentials survive, the public view
+        // never carries the password.
+        let dir = std::env::temp_dir().join("krira-iptv-persist-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let pl = IptvPlaylist {
+            id: "pl-1".to_string(),
+            kind: "xtream".to_string(),
+            title: "Test".to_string(),
+            url: "http://panel.example.com".to_string(),
+            username: "user".to_string(),
+            password: "s3cret".to_string(),
+            enabled: true,
+            use_default_ua: true,
+            user_agent: String::new(),
+            update_interval: "daily".to_string(),
+            enable_channels: true,
+            enable_movies: true,
+            enable_series: false,
+            stream_type: "ts".to_string(),
+            archive_duration: "auto".to_string(),
+            load_epg: true,
+            use_all_guides: true,
+            count: 214,
+            movie_count: 12,
+            series_count: 0,
+            updated_at: 1764600000,
+            created_at: 1764600000,
+            expires_at: Some(1893456000),
+            status: Some("active".to_string()),
+            epg_urls: vec![],
+            server_timezone: Some("Europe/London".to_string()),
+            allowed_formats: vec!["m3u8".to_string(), "ts".to_string()],
+        };
+        save_playlists(&dir, std::slice::from_ref(&pl));
+        let loaded = load_playlists(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].password, "s3cret");
+        assert_eq!(loaded[0].count, 214);
+        assert_eq!(loaded[0].stream_type, "ts");
+        let view = loaded[0].to_public();
+        let view_json = serde_json::to_string(&view).expect("view serializes");
+        assert!(
+            !view_json.contains("s3cret"),
+            "password must not leak into the view"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

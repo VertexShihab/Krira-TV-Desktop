@@ -16,11 +16,14 @@
 
 mod feeds;
 mod hls;
+mod iptv;
 mod resolve;
 
 use feeds::ApiClient;
 use hls::ProxyState;
+use iptv::IptvCatalog;
 use resolve::ResolverState;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -33,6 +36,10 @@ pub struct AppState {
     pub proxy: Arc<ProxyState>,
     pub resolver: Mutex<ResolverState>,
     pub cache_dir: PathBuf,
+    /// Imported-IPTV catalog cache (v0.3.3): playlist id ->
+    /// (channels/movies/series, fetched unix). Memory only — channel
+    /// lists contain stream URLs and are never written to disk.
+    pub iptv_catalogs: std::sync::Mutex<HashMap<String, (IptvCatalog, u64)>>,
 }
 
 /// App data dir, mirroring what Tauri's `app_data_dir()` returns for
@@ -78,6 +85,7 @@ fn main() {
             proxy,
             resolver: Mutex::new(resolver_state),
             cache_dir,
+            iptv_catalogs: std::sync::Mutex::new(HashMap::new()),
         })
         .setup(move |_app| {
             // Start the loopback proxy before the window is created, so
@@ -102,6 +110,17 @@ fn main() {
             resolve::resolve_stream,
             resolve::resolve_channel,
             resolve::resolve_highlight,
+            iptv::iptv_list_playlists,
+            iptv::iptv_add_m3u,
+            iptv::iptv_add_m3u_text,
+            iptv::iptv_add_xtream,
+            iptv::iptv_delete_playlist,
+            iptv::iptv_set_playlist_enabled,
+            iptv::iptv_refresh_playlist,
+            iptv::iptv_browse,
+            iptv::iptv_series_episodes,
+            iptv::iptv_epg,
+            iptv::iptv_resolve_channel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Krira TV");

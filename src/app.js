@@ -81,7 +81,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'Krira TV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.3.2');
+      return Promise.resolve('0.3.3');
     case 'resolve_stream':
     case 'resolve_channel': {
       const u = new URLSearchParams(location.search).get('mockStream');
@@ -90,6 +90,69 @@ function mockInvoke(cmd, args) {
     }
     case 'refresh_feeds':
       return Promise.resolve({ status: 'ok' });
+    case 'iptv_list_playlists':
+      return Promise.resolve([{
+        id: 'mock-pl', kind: 'm3u', title: 'Sample IPTV', url: 'https://example.invalid/sample.m3u',
+        username: '', enabled: true, use_default_ua: true, user_agent: '', update_interval: 'daily',
+        enable_channels: true, enable_movies: false, enable_series: false, stream_type: 'm3u8',
+        archive_duration: 'auto', load_epg: true, use_all_guides: true, count: 3, movie_count: 0,
+        series_count: 0, updated_at: now, created_at: now, expires_at: null, status: null,
+        epg_urls: [], server_timezone: null, allowed_formats: ['m3u8'],
+      }]);
+    case 'iptv_browse':
+      return Promise.resolve({
+        playlist: {
+          id: 'mock-pl', kind: 'm3u', title: 'Sample IPTV', url: 'https://example.invalid/sample.m3u',
+          username: '', enabled: true, use_default_ua: true, user_agent: '', update_interval: 'daily',
+          enable_channels: true, enable_movies: false, enable_series: false, stream_type: 'm3u8',
+          archive_duration: 'auto', load_epg: true, use_all_guides: true, count: 3, movie_count: 0,
+          series_count: 0, updated_at: now, created_at: now, expires_at: null, status: null,
+          epg_urls: [], server_timezone: null, allowed_formats: ['m3u8'],
+        },
+        groups: [['News', 2], ['Sports', 1]],
+        channels: [
+          { id: 'ch-0', name: 'Sample News 1', logo: '', group: 'News', epg_id: '', kind: 'live' },
+          { id: 'ch-1', name: 'Sample News 2', logo: '', group: 'News', epg_id: '', kind: 'live' },
+          { id: 'ch-2', name: 'Sample Sports 1', logo: '', group: 'Sports', epg_id: '', kind: 'live' },
+        ],
+        movies: [], series: [], total: 3,
+      });
+    case 'iptv_add_m3u':
+    case 'iptv_add_m3u_text':
+      return Promise.resolve({
+        id: 'mock-pl', kind: 'm3u', title: (args && args.title) || 'Sample IPTV',
+        url: (args && args.url) || '', username: '', enabled: true, use_default_ua: true,
+        user_agent: '', update_interval: 'daily', enable_channels: true, enable_movies: false,
+        enable_series: false, stream_type: 'm3u8', archive_duration: 'auto', load_epg: true,
+        use_all_guides: true, count: 3, movie_count: 0, series_count: 0, updated_at: now,
+        created_at: now, expires_at: null, status: null, epg_urls: [],
+        server_timezone: null, allowed_formats: ['m3u8'],
+      });
+    case 'iptv_add_xtream':
+      return Promise.resolve({
+        id: 'mock-xt', kind: 'xtream', title: (args && args.form && args.form.title) || 'Xtream',
+        url: (args && args.form && args.form.server) || '', username: (args && args.form && args.form.username) || '',
+        enabled: true, use_default_ua: true, user_agent: '', update_interval: 'daily',
+        enable_channels: true, enable_movies: true, enable_series: true, stream_type: 'ts',
+        archive_duration: 'auto', load_epg: true, use_all_guides: true, count: 2, movie_count: 1,
+        series_count: 1, updated_at: now, created_at: now, expires_at: now + 86400 * 30,
+        status: 'active', epg_urls: [], server_timezone: null, allowed_formats: ['m3u8', 'ts'],
+      });
+    case 'iptv_delete_playlist':
+      return Promise.resolve(null);
+    case 'iptv_set_playlist_enabled':
+      return Promise.resolve({ id: args.id, enabled: args.enabled });
+    case 'iptv_refresh_playlist':
+      return Promise.resolve({ id: args.id, updated_at: now });
+    case 'iptv_epg':
+      return Promise.resolve([]);
+    case 'iptv_series_episodes':
+      return Promise.resolve([]);
+    case 'iptv_resolve_channel': {
+      const u = new URLSearchParams(location.search).get('mockStream');
+      if (u) return Promise.resolve({ proxy_url: u, title: 'Mock IPTV stream', stream_type: 'hls' });
+      return Promise.reject(new Error('mock: no ?mockStream= given'));
+    }
     default:
       return Promise.reject(new Error('mock: unknown command ' + cmd));
   }
@@ -159,9 +222,43 @@ const els = {
   // feed health banner (degraded feed only — v0.3.1 removed the
   // dynamic-keys note; the limitation is no longer announced)
   feedBanner: $('feedBanner'),
+  // iptv (v0.3.3)
+  iptvStatus: $('iptvStatus'),
+  iptvError: $('iptvError'),
+  iptvListBody: $('iptvListBody'),
+  iptvEmpty: $('iptvEmpty'),
+  iptvList: $('iptvList'),
+  iptvFormM3u: $('iptvFormM3u'),
+  iptvFormXtream: $('iptvFormXtream'),
+  iptvBrowse: $('iptvBrowse'),
+  iptvBrowseTitle: $('iptvBrowseTitle'),
+  iptvBrowseStatus: $('iptvBrowseStatus'),
+  iptvBrowseError: $('iptvBrowseError'),
+  iptvBrowseBody: $('iptvBrowseBody'),
+  iptvSeg: $('iptvSeg'),
+  m3uName: $('m3uName'),
+  m3uUrl: $('m3uUrl'),
+  m3uFile: $('m3uFile'),
+  m3uUa: $('m3uUa'),
+  m3uError: $('m3uError'),
+  xtName: $('xtName'),
+  xtUser: $('xtUser'),
+  xtPass: $('xtPass'),
+  xtServer: $('xtServer'),
+  xtDefaultUa: $('xtDefaultUa'),
+  xtEnabled: $('xtEnabled'),
+  xtInterval: $('xtInterval'),
+  xtEnableChannels: $('xtEnableChannels'),
+  xtEnableMovies: $('xtEnableMovies'),
+  xtEnableSeries: $('xtEnableSeries'),
+  xtStreamType: $('xtStreamType'),
+  xtArchive: $('xtArchive'),
+  xtLoadEpg: $('xtLoadEpg'),
+  xtAllGuides: $('xtAllGuides'),
+  xtError: $('xtError'),
 };
 
-const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', settings: 'view-settings' };
+const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', iptv: 'view-iptv', settings: 'view-settings' };
 
 const state = {
   tab: 'home',
@@ -182,9 +279,21 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.3.2',
+  version: '0.3.3',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
-  loaded: { home: false, channels: false, highlights: false, scores: false },
+  loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
+  // IPTV (v0.3.3): saved playlists, the open browser playlist, the
+  // Channels/Movies/Series tab, the expanded category row, and the
+  // now/next EPG fetched per channel (Xtream only).
+  iptv: {
+    playlists: [],
+    browse: null, // { playlist, groups, channels, movies, series, total }
+    kind: 'live',
+    openGroup: null, // group title, or '__all__'
+    openSeries: null, // series id with its episodes expanded
+    episodes: {}, // series id -> [episodes]
+    epg: {}, // channel id -> [programmes]
+  },
   qualityPref: localStorage.getItem('krira.quality') || 'auto',
   forceLow: localStorage.getItem('krira.forceLow') === '1',
 };
@@ -432,6 +541,11 @@ function switchTab(tab) {
   if (tab === 'channels' && !state.loaded.channels) loadChannels(false);
   if (tab === 'highlights' && !state.loaded.highlights) loadHighlights(false);
   if (tab === 'scores') loadScores(false);
+  if (tab === 'iptv') {
+    showIptvSub('list');
+    if (!state.loaded.iptv) loadIptvPlaylists();
+    else renderIptvList();
+  }
   // Live list: refetch on entering the Live tab when the last fetch is
   // over a minute old, so newly live matches and newly added servers
   // appear without waiting out the 1-hour disk cache.
@@ -1368,6 +1482,347 @@ async function loadScores(force) {
   }
 }
 
+// --- IPTV (v0.3.3) ------------------------------------------------------------
+// The user's own M3U / Xtream Codes playlists. Playlists persist in
+// the Rust app-data file (krira_iptv.json) and survive restarts;
+// channels are fetched fresh on open/refresh and live only in Rust
+// memory. Playback reuses the existing player (playStreams) —
+// resolve goes through iptv_resolve_channel, which registers a
+// loopback proxy session exactly like resolve_channel. Passwords are
+// never logged here: the form value is passed straight to the invoke
+// and never stored in state or localStorage.
+
+function fmtDateTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleString([], { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function showIptvSub(which) {
+  els.iptvList.classList.toggle('hidden', which !== 'list');
+  els.iptvFormM3u.classList.toggle('hidden', which !== 'm3u');
+  els.iptvFormXtream.classList.toggle('hidden', which !== 'xtream');
+  els.iptvBrowse.classList.toggle('hidden', which !== 'browse');
+}
+
+function iptvExpiryLine(pl) {
+  const updated = pl.updated_at ? fmtDateTime(pl.updated_at) : '';
+  const parts = [];
+  if (updated) parts.push('Updated: ' + updated);
+  if (pl.expires_at) parts.push('expires: ' + fmtDateTime(pl.expires_at));
+  else if (pl.kind === 'xtream') parts.push('no expiry reported');
+  return parts.join(', ');
+}
+
+async function loadIptvPlaylists() {
+  els.iptvError.classList.add('hidden');
+  els.iptvStatus.textContent = 'Loading playlists…';
+  try {
+    const list = await invoke('iptv_list_playlists');
+    state.iptv.playlists = Array.isArray(list) ? list : [];
+    state.loaded.iptv = true;
+    renderIptvList();
+    els.iptvStatus.textContent = state.iptv.playlists.length
+      ? `${state.iptv.playlists.length} playlist${state.iptv.playlists.length === 1 ? '' : 's'}${MOCK ? ' · demo data (no desktop shell)' : ''}`
+      : 'No playlists yet.';
+  } catch (e) {
+    els.iptvError.textContent = 'Could not load playlists: ' + esc(e && e.message ? e.message : e);
+    els.iptvError.classList.remove('hidden');
+    els.iptvStatus.textContent = 'Playlists failed to load.';
+  }
+}
+
+function renderIptvList() {
+  const list = state.iptv.playlists;
+  els.iptvEmpty.classList.toggle('hidden', list.length > 0);
+  els.iptvListBody.innerHTML = '';
+  list.forEach((pl) => {
+    const row = document.createElement('div');
+    row.className = 'iptv-row';
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
+    const expired = pl.status === 'expired';
+    const inactive = pl.status === 'inactive';
+    row.innerHTML = `
+      <span class="iptv-row-main">
+        <span class="iptv-row-name">${esc(pl.title)}
+          ${pl.kind === 'xtream' ? '<span class="badge">Xtream</span>' : '<span class="badge">M3U</span>'}
+          ${expired ? '<span class="iptv-badge-exp">Expired</span>' : ''}
+          ${inactive ? '<span class="iptv-badge-exp">Inactive</span>' : ''}
+          ${pl.enabled ? '' : '<span class="iptv-badge-off">Off</span>'}
+        </span>
+        <span class="iptv-row-sub">${esc(pl.url || 'File import')}</span>
+        <span class="iptv-row-sub">${esc(iptvExpiryLine(pl))}${pl.count ? ` · ${pl.count} channel${pl.count === 1 ? '' : 's'}` : ''}${pl.movie_count ? ` · ${pl.movie_count} movies` : ''}${pl.series_count ? ` · ${pl.series_count} series` : ''}</span>
+      </span>
+      <label class="iptv-row-meta" title="Turn on playlist"><input type="checkbox" class="set-check" data-iptv-toggle="${esc(pl.id)}" ${pl.enabled ? 'checked' : ''}> On</label>
+      <button class="btn iptv-row-btn" type="button" data-iptv-refresh="${esc(pl.id)}">Refresh</button>
+      <button class="btn iptv-row-btn" type="button" data-iptv-delete="${esc(pl.id)}">Delete</button>`;
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('[data-iptv-toggle], [data-iptv-refresh], [data-iptv-delete], label')) return;
+      openIptvBrowse(pl.id);
+    });
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.target.closest('button, input, label')) openIptvBrowse(pl.id);
+    });
+    row.querySelector('[data-iptv-toggle]').addEventListener('change', async (e) => {
+      e.stopPropagation();
+      try {
+        await invoke('iptv_set_playlist_enabled', { id: pl.id, enabled: e.target.checked });
+        pl.enabled = e.target.checked;
+        renderIptvList();
+        toast(e.target.checked ? 'Playlist turned on.' : 'Playlist turned off.');
+      } catch (err) {
+        e.target.checked = !e.target.checked;
+        toast('Could not change playlist: ' + (err && err.message ? err.message : err));
+      }
+    });
+    row.querySelector('[data-iptv-refresh]').addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Refreshing…';
+      try {
+        const updated = await invoke('iptv_refresh_playlist', { id: pl.id });
+        Object.assign(pl, updated);
+        renderIptvList();
+        toast(`Refreshed — ${pl.count} channels.`);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Refresh';
+        toast('Refresh failed: ' + (err && err.message ? err.message : err));
+      }
+    });
+    const delBtn = row.querySelector('[data-iptv-delete]');
+    delBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      // Two-step delete: first click arms, second confirms.
+      if (!delBtn.dataset.armed) {
+        delBtn.dataset.armed = '1';
+        delBtn.textContent = 'Confirm delete?';
+        setTimeout(() => { delete delBtn.dataset.armed; delBtn.textContent = 'Delete'; }, 4000);
+        return;
+      }
+      try {
+        await invoke('iptv_delete_playlist', { id: pl.id });
+        state.iptv.playlists = state.iptv.playlists.filter((p) => p.id !== pl.id);
+        renderIptvList();
+        els.iptvStatus.textContent = state.iptv.playlists.length
+          ? `${state.iptv.playlists.length} playlist${state.iptv.playlists.length === 1 ? '' : 's'}`
+          : 'No playlists yet.';
+        toast('Playlist deleted.');
+      } catch (err) {
+        toast('Delete failed: ' + (err && err.message ? err.message : err));
+      }
+    });
+    els.iptvListBody.appendChild(row);
+  });
+}
+
+async function openIptvBrowse(id) {
+  els.iptvBrowseError.classList.add('hidden');
+  els.iptvBrowseStatus.textContent = 'Loading channels…';
+  els.iptvBrowseBody.innerHTML = '';
+  showIptvSub('browse');
+  try {
+    const data = await invoke('iptv_browse', { id });
+    state.iptv.browse = data;
+    state.iptv.kind = 'live';
+    state.iptv.openGroup = null;
+    state.iptv.openSeries = null;
+    state.iptv.episodes = {};
+    renderIptvBrowse();
+  } catch (e) {
+    els.iptvBrowseError.textContent = 'Could not open playlist: ' + esc(e && e.message ? e.message : e);
+    els.iptvBrowseError.classList.remove('hidden');
+    els.iptvBrowseStatus.textContent = '';
+  }
+}
+
+function iptvNowNext(progs) {
+  if (!Array.isArray(progs) || !progs.length) return '';
+  const now = Math.floor(Date.now() / 1000);
+  const cur = progs.find((p) => p.start_timestamp <= now && now < p.end_timestamp);
+  const next = progs.find((p) => p.start_timestamp > now);
+  const parts = [];
+  if (cur) parts.push('Now: ' + cur.title);
+  if (next) parts.push('Next: ' + next.title);
+  return parts.join(' · ');
+}
+
+function iptvChannelCard(ch, kind, playlistTitle) {
+  const card = document.createElement('button');
+  card.type = 'button';
+  card.className = 'card';
+  const letter = esc((ch.name || '?').trim().charAt(0).toUpperCase());
+  const logo = ch.logo
+    ? `<img class="logo" src="${esc(ch.logo)}" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
+    : `<span class="logo logo-fallback">${letter}</span>`;
+  card.innerHTML = `
+    <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
+    <span class="meta">${ch.group ? `<span class="badge">${esc(ch.group)}</span>` : ''}<span>▶ Play</span></span>
+    <span class="iptv-epg" id="epg-${esc(ch.id)}"></span>`;
+  card.addEventListener('click', () => playIptvItem(ch, kind, playlistTitle));
+  return card;
+}
+
+function playIptvItem(item, kind, playlistTitle) {
+  const isLive = kind === 'live';
+  const sub = playlistTitle + (item.group ? ' · ' + item.group : '');
+  playStreams(item.name || 'Channel', sub, isLive,
+    [{ label: item.name || 'Stream', resolve: () => invoke('iptv_resolve_channel', { playlistId: state.iptv.browse.playlist.id, itemId: item.id, kind }) }], 0);
+}
+
+// Fetch now/next EPG for the channels of one expanded group (Xtream
+// only, load-EPG on): up to 8 channels, best-effort — a channel with
+// no guide data simply shows no line. The spans are filled in place
+// so the list does not re-render (and lose its scroll position).
+async function fetchIptvEpgForGroup(groupChannels) {
+  const browse = state.iptv.browse;
+  if (!browse || browse.playlist.kind !== 'xtream' || !browse.playlist.load_epg) return;
+  for (const ch of groupChannels.slice(0, 8)) {
+    if (state.iptv.epg[ch.id]) continue;
+    try {
+      const progs = await invoke('iptv_epg', { playlistId: browse.playlist.id, channelId: ch.id });
+      state.iptv.epg[ch.id] = Array.isArray(progs) ? progs : [];
+      const span = document.getElementById('epg-' + ch.id);
+      if (span) span.textContent = iptvNowNext(state.iptv.epg[ch.id]);
+    } catch { /* no guide for this channel — leave the line empty */ }
+  }
+}
+
+function renderIptvBrowse() {
+  const browse = state.iptv.browse;
+  if (!browse) return;
+  const pl = browse.playlist;
+  els.iptvBrowseTitle.textContent = pl.title;
+  els.iptvSeg.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.kind === state.iptv.kind));
+  const q = state.query.trim().toLowerCase();
+  const matchQ = (ch) => !q || (ch.name || '').toLowerCase().includes(q) || (ch.group || '').toLowerCase().includes(q);
+  els.iptvBrowseBody.innerHTML = '';
+  if (state.iptv.kind === 'live') {
+    els.iptvBrowseStatus.textContent = `${browse.total} channels · ${pl.kind === 'xtream' ? 'Xtream Codes' : 'M3U'}${pl.expires_at ? ' · expires ' + fmtDateTime(pl.expires_at) : ''}`;
+    const allRow = document.createElement('button');
+    allRow.type = 'button';
+    allRow.className = 'iptv-cat' + (state.iptv.openGroup === '__all__' ? ' open' : '');
+    allRow.innerHTML = `<span class="iptv-cat-name">All channels</span><span class="iptv-cat-count">${browse.total}</span><span class="iptv-cat-chev">›</span>`;
+    allRow.addEventListener('click', () => {
+      state.iptv.openGroup = state.iptv.openGroup === '__all__' ? null : '__all__';
+      renderIptvBrowse();
+    });
+    els.iptvBrowseBody.appendChild(allRow);
+    if (state.iptv.openGroup === '__all__') {
+      const grid = document.createElement('div');
+      grid.className = 'grid';
+      grid.style.marginBottom = '12px';
+      const chans = browse.channels.filter(matchQ).slice(0, 400);
+      chans.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
+      els.iptvBrowseBody.appendChild(grid);
+      fetchIptvEpgForGroup(chans);
+    }
+    browse.groups.forEach(([group, count]) => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'iptv-cat' + (state.iptv.openGroup === group ? ' open' : '');
+      row.innerHTML = `<span class="iptv-cat-name">${esc(group)}</span><span class="iptv-cat-count">${count}</span><span class="iptv-cat-chev">›</span>`;
+      row.addEventListener('click', () => {
+        state.iptv.openGroup = state.iptv.openGroup === group ? null : group;
+        renderIptvBrowse();
+      });
+      els.iptvBrowseBody.appendChild(row);
+      if (state.iptv.openGroup === group) {
+        const grid = document.createElement('div');
+        grid.className = 'grid';
+        grid.style.marginBottom = '12px';
+        const chans = browse.channels.filter((ch) => ch.group === group && matchQ(ch));
+        chans.forEach((ch) => grid.appendChild(iptvChannelCard(ch, 'live', pl.title)));
+        els.iptvBrowseBody.appendChild(grid);
+        fetchIptvEpgForGroup(chans);
+      }
+    });
+    if (!browse.channels.length) {
+      const p = document.createElement('p');
+      p.className = 'muted empty';
+      p.textContent = 'No channels in this playlist.';
+      els.iptvBrowseBody.appendChild(p);
+    }
+  } else if (state.iptv.kind === 'movie') {
+    els.iptvBrowseStatus.textContent = `${browse.movies.length} movies`;
+    if (!browse.movies.length) {
+      const p = document.createElement('p');
+      p.className = 'muted empty';
+      p.textContent = pl.kind === 'xtream'
+        ? 'No movies — the panel returned none, or movies are disabled for this playlist.'
+        : 'M3U playlists have no movies section.';
+      els.iptvBrowseBody.appendChild(p);
+    } else {
+      const grid = document.createElement('div');
+      grid.className = 'grid';
+      browse.movies.filter(matchQ).forEach((m) => grid.appendChild(iptvChannelCard(m, 'movie', pl.title)));
+      els.iptvBrowseBody.appendChild(grid);
+    }
+  } else {
+    els.iptvBrowseStatus.textContent = `${browse.series.length} series`;
+    if (!browse.series.length) {
+      const p = document.createElement('p');
+      p.className = 'muted empty';
+      p.textContent = pl.kind === 'xtream'
+        ? 'No series — the panel returned none, or series are disabled for this playlist.'
+        : 'M3U playlists have no series section.';
+      els.iptvBrowseBody.appendChild(p);
+    } else {
+      browse.series.filter(matchQ).forEach((s) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'iptv-cat' + (state.iptv.openSeries === s.id ? ' open' : '');
+        row.innerHTML = `<span class="iptv-cat-name">${esc(s.name)}</span>${s.group ? `<span class="iptv-cat-count">${esc(s.group)}</span>` : ''}<span class="iptv-cat-chev">›</span>`;
+        row.addEventListener('click', async () => {
+          if (state.iptv.openSeries === s.id) {
+            state.iptv.openSeries = null;
+            renderIptvBrowse();
+            return;
+          }
+          state.iptv.openSeries = s.id;
+          renderIptvBrowse();
+          try {
+            const eps = await invoke('iptv_series_episodes', { playlistId: pl.id, seriesId: s.id });
+            state.iptv.episodes[s.id] = Array.isArray(eps) ? eps : [];
+          } catch {
+            state.iptv.episodes[s.id] = [];
+          }
+          if (state.iptv.openSeries === s.id) renderIptvBrowse();
+        });
+        els.iptvBrowseBody.appendChild(row);
+        if (state.iptv.openSeries === s.id) {
+          const eps = state.iptv.episodes[s.id];
+          const wrap = document.createElement('div');
+          wrap.className = 'iptv-ep-list';
+          if (!eps) {
+            wrap.innerHTML = '<p class="muted">Loading episodes…</p>';
+          } else if (!eps.length) {
+            wrap.innerHTML = '<p class="muted">No episodes returned for this series.</p>';
+          } else {
+            eps.forEach((ep) => {
+              const b = document.createElement('button');
+              b.type = 'button';
+              b.className = 'iptv-ep-row';
+              b.innerHTML = `<span class="iptv-cat-name">S${ep.season} E${ep.episode} — ${esc(ep.title)}</span><span class="iptv-cat-chev">▶</span>`;
+              b.addEventListener('click', () => playIptvItem({ id: ep.id, name: `${s.name} — ${ep.title}`, group: `Season ${ep.season}` }, 'series', pl.title));
+              wrap.appendChild(b);
+            });
+          }
+          els.iptvBrowseBody.appendChild(wrap);
+        }
+      });
+    }
+  }
+  // Restore already-fetched EPG lines after a re-render.
+  Object.entries(state.iptv.epg).forEach(([id, progs]) => {
+    const span = document.getElementById('epg-' + id);
+    if (span) span.textContent = iptvNowNext(progs);
+  });
+}
+
 // --- refresh / settings --------------------------------------------------------
 
 async function refreshAll() {
@@ -1406,6 +1861,7 @@ els.search.addEventListener('input', (e) => {
   if (state.tab === 'home') renderEvents();
   else if (state.tab === 'channels') renderChannels();
   else if (state.tab === 'highlights') renderHighlights();
+  else if (state.tab === 'iptv' && state.iptv.browse) renderIptvBrowse();
 });
 els.favFilter.addEventListener('click', () => {
   // Favourites lives in the sidebar on every tab. From another tab it
@@ -1438,6 +1894,106 @@ els.forceLow.addEventListener('change', () => {
   localStorage.setItem('krira.forceLow', state.forceLow ? '1' : '0');
   applySettingsToPlayer();
   toast(state.forceLow ? 'Force low quality on' : 'Force low quality off');
+});
+
+// --- IPTV wiring (v0.3.3) -----------------------------------------------------
+// The two "add" buttons open the matching form; the empty-state
+// buttons do the same. Forms validate in Rust (M3U fetch + parse,
+// Xtream get_account_info) and report the error inline — nothing is
+// stored until the server answers. The password value is passed
+// straight to the invoke; it is never kept in state or localStorage.
+
+function iptvShowForm(which) {
+  els.m3uError.classList.add('hidden');
+  els.xtError.classList.add('hidden');
+  showIptvSub(which);
+}
+
+$('btnIptvAddM3u').addEventListener('click', () => iptvShowForm('m3u'));
+$('btnIptvEmptyM3u').addEventListener('click', () => iptvShowForm('m3u'));
+$('btnIptvAddXtream').addEventListener('click', () => iptvShowForm('xtream'));
+$('btnIptvEmptyXtream').addEventListener('click', () => iptvShowForm('xtream'));
+$('btnM3uCancel').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
+$('btnXtreamCancel').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
+$('btnIptvBack').addEventListener('click', () => { showIptvSub('list'); loadIptvPlaylists(); });
+els.iptvSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
+  state.iptv.kind = b.dataset.kind;
+  state.iptv.openGroup = null;
+  state.iptv.openSeries = null;
+  renderIptvBrowse();
+}));
+
+$('btnM3uSave').addEventListener('click', async () => {
+  const btn = $('btnM3uSave');
+  const name = els.m3uName.value.trim();
+  const url = els.m3uUrl.value.trim();
+  const ua = els.m3uUa.value.trim();
+  els.m3uError.classList.add('hidden');
+  btn.disabled = true;
+  btn.textContent = 'Adding…';
+  try {
+    let added;
+    const file = els.m3uFile.files && els.m3uFile.files[0];
+    if (file) {
+      const text = await file.text();
+      added = await invoke('iptv_add_m3u_text', { title: name, text, userAgent: ua || null });
+    } else {
+      added = await invoke('iptv_add_m3u', { title: name, url, userAgent: ua || null });
+    }
+    toast(`Playlist added — ${added.count} channels.`);
+    els.m3uName.value = '';
+    els.m3uUrl.value = '';
+    els.m3uUa.value = '';
+    els.m3uFile.value = '';
+    showIptvSub('list');
+    await loadIptvPlaylists();
+  } catch (e) {
+    els.m3uError.textContent = e && e.message ? e.message : String(e);
+    els.m3uError.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Add playlist';
+  }
+});
+
+$('btnXtreamSave').addEventListener('click', async () => {
+  const btn = $('btnXtreamSave');
+  els.xtError.classList.add('hidden');
+  btn.disabled = true;
+  btn.textContent = 'Checking account…';
+  try {
+    const form = {
+      title: els.xtName.value.trim(),
+      username: els.xtUser.value.trim(),
+      password: els.xtPass.value,
+      server: els.xtServer.value.trim(),
+      use_default_ua: els.xtDefaultUa.checked,
+      enabled: els.xtEnabled.checked,
+      update_interval: els.xtInterval.value,
+      enable_channels: els.xtEnableChannels.checked,
+      enable_movies: els.xtEnableMovies.checked,
+      enable_series: els.xtEnableSeries.checked,
+      stream_type: els.xtStreamType.value,
+      archive_duration: els.xtArchive.value,
+      load_epg: els.xtLoadEpg.checked,
+      use_all_guides: els.xtAllGuides.checked,
+    };
+    const added = await invoke('iptv_add_xtream', { form });
+    const exp = added.expires_at ? ' · expires ' + fmtDateTime(added.expires_at) : ' · no expiry reported';
+    toast(`Playlist added — ${added.count} channels${exp}.`);
+    els.xtName.value = '';
+    els.xtUser.value = '';
+    els.xtPass.value = '';
+    els.xtServer.value = '';
+    showIptvSub('list');
+    await loadIptvPlaylists();
+  } catch (e) {
+    els.xtError.textContent = e && e.message ? e.message : String(e);
+    els.xtError.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Check account & add playlist';
+  }
 });
 
 // --- start --------------------------------------------------------------------

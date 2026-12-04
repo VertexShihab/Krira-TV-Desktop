@@ -28,12 +28,17 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::resolve::DrmInfo;
 
 /// Stream kind, sniffed from the resolved URL (`resolve.rs`) and used
-/// by the frontend to pick hls.js / dash.js / a plain `<video>`.
+/// by the frontend to pick hls.js / dash.js / a plain `<video>` /
+/// mpegts.js (raw MPEG-TS, which no browser plays natively).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamKind {
     Hls,
     Dash,
     Mp4,
+    /// Raw MPEG-TS (`.ts`): played with the vendored mpegts.js, which
+    /// transmuxes to fMP4 over MSE. The proxy streams it through as
+    /// media (not a manifest).
+    Ts,
     Unknown,
 }
 
@@ -43,6 +48,7 @@ impl StreamKind {
             StreamKind::Hls => "hls",
             StreamKind::Dash => "dash",
             StreamKind::Mp4 => "mp4",
+            StreamKind::Ts => "ts",
             StreamKind::Unknown => "unknown",
         }
     }
@@ -242,7 +248,8 @@ pub fn looks_like_mpd(body: &[u8]) -> bool {
 }
 
 /// Sniff a resolved URL's kind from its first bytes: `#EXTM3U` -> HLS,
-/// `<MPD` -> DASH, `ftyp` box at offset 4 -> MP4, else Unknown.
+/// `<MPD` -> DASH, `ftyp` box at offset 4 -> MP4, `0x47` MPEG-TS sync
+/// byte at offset 0 -> raw TS, else Unknown.
 pub fn sniff_kind(first_bytes: &[u8]) -> StreamKind {
     if looks_like_playlist(first_bytes) {
         StreamKind::Hls
@@ -250,6 +257,12 @@ pub fn sniff_kind(first_bytes: &[u8]) -> StreamKind {
         StreamKind::Dash
     } else if first_bytes.len() >= 8 && &first_bytes[4..8] == b"ftyp" {
         StreamKind::Mp4
+    } else if first_bytes.len() >= 189 && first_bytes[0] == 0x47 && first_bytes[188] == 0x47 {
+        // MPEG-TS sync byte at offset 0, repeated at the 188-byte
+        // packet boundary. A body shorter than one full packet cannot
+        // prove TS (a lone 0x47 is just the letter 'G'), so it stays
+        // Unknown — the ranged sniff always fetches 8 KiB.
+        StreamKind::Ts
     } else {
         StreamKind::Unknown
     }
@@ -1391,6 +1404,13 @@ mod tests {
         assert_eq!(sniff_kind(&mp4), StreamKind::Mp4);
         assert_eq!(sniff_kind(b"random bytes here"), StreamKind::Unknown);
         assert_eq!(sniff_kind(b""), StreamKind::Unknown);
+        // MPEG-TS: 0x47 sync byte at 0 and at the 188-byte boundary.
+        let mut ts = vec![0u8; 376];
+        ts[0] = 0x47;
+        ts[188] = 0x47;
+        assert_eq!(sniff_kind(&ts), StreamKind::Ts);
+        // A lone 0x47 with no packet repeat is not enough.
+        assert_eq!(sniff_kind(&[0x47, 0x40, 0x00, 0x10]), StreamKind::Unknown);
         assert!(looks_like_mpd(b"<?xml version=\"1.0\"?>\n<MPD>"));
         assert!(!looks_like_mpd(b"<html><body>not a manifest"));
         assert!(looks_like_playlist(b"#EXTM3U\n"));

@@ -54,6 +54,15 @@
   --muted: #5b6b7f;
 }
 * { box-sizing: border-box; }
+/* Scrollbar removal (v0.3.3, user ask): no scrollbar track or thumb
+   anywhere — main content, sidebar, grids, settings sheet, player
+   areas, IPTV pages. Wheel / touchpad / keyboard scrolling still
+   works: this only hides the chrome, it never sets overflow:hidden
+   (that would kill scrolling). `scrollbar-width: none` is the
+   standard property; `::-webkit-scrollbar { display: none }` is what
+   WebKitGTK honours. */
+* { scrollbar-width: none; }
+*::-webkit-scrollbar { display: none; }
 html, body { margin: 0; padding: 0; }
 /* v0.3.0: no text selection/copy app-wide — this is an app, not a
    document. Inputs stay editable/selectable so search still works. */
@@ -107,7 +116,11 @@ input, select { font-family: inherit; }
    untouched). */
 .tb-nav { display: flex; align-items: center; gap: 2px; flex: none; }
 .brand-mark { display: flex; }
-.brand-logo { display: block; -webkit-user-drag: none; }
+/* (v0.3.3: explicit 24px — the 22px box + loose viewBox rendered the
+   mark at only ~14px wide. The tight viewBox in logo.svg makes the art
+   fill this box, so the mark reads at the same scale as the 19px name
+   and the 30px title-bar buttons.) */
+.brand-logo { display: block; -webkit-user-drag: none; width: 24px; height: 24px; }
 .brand-name { font-weight: 800; font-size: 19px; letter-spacing: 0.2px; }
 .tb-right { display: flex; align-items: center; gap: 8px; margin-left: auto; position: relative; flex: none; }
 
@@ -196,7 +209,11 @@ input, select { font-family: inherit; }
   display: flex; flex-direction: column;
   background: var(--bg2);
   border-right: 1px solid var(--border-soft);
-  padding: 14px 12px 12px;
+  /* (v0.3.3: NO top padding — the 40px brand row sits flush at y 0–40,
+     exactly level with the 40px title bar. The old 14px pushed the brand
+     to y 14–54, so in player mode the player (top: 40px) clipped its
+     bottom 14px. The gap below the brand lives on .side-nav instead.) */
+  padding: 0 12px 12px;
   z-index: 20;
 }
 :root[data-theme="light"] #sidebar { background: #e9f2f9; }
@@ -481,6 +498,59 @@ input, select { font-family: inherit; }
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
 }
 
+/* --- IPTV (v0.3.3) ---------------------------------------------------------
+   Playlists list, the two add forms (reusing .settings-card / .set-row
+   / .set-select / .set-check from Settings) and the Televizo-style
+   channel browser ("All channels N" + category rows with counts). */
+.iptv-head { display: flex; align-items: flex-start; gap: 14px; margin-bottom: 12px; flex-wrap: wrap; }
+.iptv-title { margin: 0; font-size: 20px; }
+.iptv-actions { display: flex; gap: 10px; margin-left: auto; flex-wrap: wrap; }
+.iptv-head .iptv-actions { align-self: center; }
+.iptv-empty { text-align: center; padding: 48px 20px; }
+.iptv-empty-title { font-size: 17px; font-weight: 700; margin: 0 0 6px; }
+.iptv-empty .iptv-actions { justify-content: center; margin: 18px 0 0; }
+.iptv-row {
+  display: flex; align-items: center; gap: 14px;
+  background: var(--surface); border: 1px solid var(--border-soft);
+  border-radius: var(--radius); padding: 14px 16px; margin-bottom: 10px;
+  cursor: pointer; width: 100%; text-align: left; color: var(--text);
+}
+.iptv-row:hover { border-color: var(--accent); background: var(--surface2); }
+.iptv-row-main { flex: 1; min-width: 0; }
+.iptv-row-name { font-weight: 700; font-size: 15.5px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.iptv-row-sub { color: var(--muted); font-size: 13px; margin-top: 3px; line-height: 1.5; word-break: break-all; }
+.iptv-row-meta { color: var(--muted); font-size: 13px; white-space: nowrap; }
+.iptv-badge-off { color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 700; }
+.iptv-badge-exp { color: var(--danger); font-size: 12.5px; font-weight: 700; }
+.iptv-row-btn { flex: none; }
+.iptv-form { max-width: 720px; }
+.iptv-input {
+  grid-row: 1 / span 2; grid-column: 2;
+  padding: 9px 11px; border-radius: 9px; min-width: 260px;
+  border: 1px solid var(--border); background: var(--surface2); color: var(--text);
+}
+.iptv-input::placeholder { color: var(--muted); }
+.iptv-form .iptv-actions { margin: 14px 0 0; }
+.iptv-cat {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  background: var(--surface); border: 1px solid var(--border-soft);
+  border-radius: var(--radius); padding: 14px 16px; margin-bottom: 9px;
+  color: var(--text); text-align: left; font-size: 15px;
+}
+.iptv-cat:hover { border-color: var(--accent); background: var(--surface2); }
+.iptv-cat-name { flex: 1; font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.iptv-cat-count { color: var(--muted); font-variant-numeric: tabular-nums; }
+.iptv-cat-chev { color: var(--muted); font-size: 18px; }
+.iptv-cat.open .iptv-cat-chev { transform: rotate(90deg); }
+.iptv-epg { color: var(--accent-soft); font-size: 12.5px; display: block; margin-top: 2px; line-height: 1.45; }
+.iptv-ep-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px; }
+.iptv-ep-row {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  background: var(--surface); border: 1px solid var(--border-soft);
+  border-radius: 11px; padding: 11px 14px; color: var(--text); text-align: left;
+}
+.iptv-ep-row:hover { border-color: var(--accent); }
+
 /* ==========================================================================
    PLAYER — chrome rules ported from AniFam (round 8–10)
    ========================================================================== */
@@ -527,6 +597,16 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .p-top { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px;
   padding: 14px 22px; border-bottom: none;
   user-select: none; -webkit-user-select: none; }
+/* Player brand (v0.3.3): the SAME mark + wordmark as the sidebar brand
+   (24px logo, 19px .brand-name — no second, bigger brand), sitting in
+   the in-player top bar right after the back chevron. White + drop
+   shadows like the other player glyphs, so it reads over any frame.
+   It lives inside .p-top, so idle hides it with the rest of the
+   player chrome, windowed and fullscreen alike. */
+.p-brand { display: flex; align-items: center; gap: 8px; flex: none; }
+.p-brand .brand-name { color: #fff;
+  text-shadow: 0 1px 4px rgba(0,0,0,.85), 0 0 12px rgba(0,0,0,.55); }
+.p-brand .brand-logo { filter: drop-shadow(0 1px 3px rgba(0,0,0,.85)); }
 .p-title-block { flex: 1; min-width: 0; margin-left: 2px; }
 .p-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .p-title { color: #fff; font-size: 17px; font-weight: 700; overflow: hidden;
@@ -782,7 +862,7 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 }
 @media (max-width: 760px) {
   /* Narrow rail: icons only, labels and count badges hidden. */
-  #sidebar { width: 60px; padding: 14px 8px 12px; }
+  #sidebar { width: 60px; padding: 0 8px 12px; }
   .side-brand { justify-content: center; padding: 0; height: 40px; }
   .side-brand .brand-name { display: none; }
   .side-item { justify-content: center; padding: 0; }

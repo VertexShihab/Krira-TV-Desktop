@@ -757,6 +757,23 @@ fn attr(line: &str, key: &str) -> String {
     }
 }
 
+/// Display name after the `#EXTINF:` attributes: the first comma
+/// OUTSIDE double quotes. Attribute values (e.g. `http-user-agent=
+/// "…(KHTML, like Gecko)…"`) contain commas, so a naive first-comma
+/// split cuts the name out of the middle of a UA string. (Same rule as
+/// `iptv::extinf_display_name` — the two parsers stay in step.)
+fn extinf_display_name(rest: &str) -> String {
+    let mut in_quotes = false;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => return rest[i + 1..].trim().to_string(),
+            _ => {}
+        }
+    }
+    String::new()
+}
+
 /// Parse an M3U playlist into channels. `#EXTINF` lines carry the
 /// metadata (`tvg-id`, `tvg-logo`, `group-title`, display name after
 /// the comma); the next non-comment line is the stream URL.
@@ -769,7 +786,14 @@ pub fn parse_m3u(text: &str) -> Vec<M3uChannel> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
-            let name = rest.split_once(',').map(|(_, n)| n.trim().to_string());
+            let name = {
+                let n = extinf_display_name(rest);
+                if n.is_empty() {
+                    None
+                } else {
+                    Some(n)
+                }
+            };
             let id = attr(rest, "tvg-id");
             pending = Some(M3uChannel {
                 id,
@@ -1260,9 +1284,10 @@ fn parse_iptv_token(rest: &str) -> Result<(String, i64), String> {
 }
 
 /// Sniff a resolved URL's kind with a ranged GET (first 8 KiB):
-/// `#EXTM3U` -> HLS, `<MPD` -> DASH, `ftyp` box -> MP4. Falls back to
-/// the feed `stream_type` when the sniff is inconclusive.
-async fn sniff_kind(
+/// `#EXTM3U` -> HLS, `<MPD` -> DASH, `ftyp` box -> MP4, `0x47` sync
+/// byte -> raw MPEG-TS. Falls back to the feed `stream_type` when the
+/// sniff is inconclusive.
+pub async fn sniff_kind(
     client: &reqwest::Client,
     url: &str,
     headers: &HashMap<String, String>,
@@ -1287,6 +1312,8 @@ async fn sniff_kind(
         StreamKind::Hls
     } else if hint.contains("mp4") {
         StreamKind::Mp4
+    } else if hint == "ts" || hint.ends_with(".ts") {
+        StreamKind::Ts
     } else {
         StreamKind::Unknown
     }
@@ -2117,6 +2144,13 @@ mod tests {
         assert_eq!(chans[1].id, "ch-1");
         assert_eq!(chans[1].name, "Nameless");
         assert!(parse_m3u("#EXTM3U\n").is_empty());
+        // Commas inside quoted attribute values must not split the name
+        // (same rule as iptv::parse_m3u_full — DMAX regression, v0.3.3).
+        let ua_text = "#EXTM3U\n#EXTINF:-1 tvg-id=\"dmax\" http-user-agent=\"Mozilla/5.0 (KHTML, like Gecko) Chrome/156\" group-title=\"Lifestyle\",DMAX (Spain)\nhttps://example.invalid/dmax.m3u8\n";
+        let ua_chans = parse_m3u(ua_text);
+        assert_eq!(ua_chans.len(), 1);
+        assert_eq!(ua_chans[0].name, "DMAX (Spain)");
+        assert_eq!(ua_chans[0].group, "Lifestyle");
     }
 
     #[test]
@@ -2691,7 +2725,8 @@ mod tests {
         match kind {
             StreamKind::Dash => probe_dash(ctx, &proxy_url, tag, &mut probe).await,
             StreamKind::Hls => probe_hls(ctx, &proxy_url, tag, &mut probe).await,
-            StreamKind::Mp4 => probe_mp4(ctx, &proxy_url, tag, &mut probe).await,
+            // Raw TS is media like MP4 for probing: ffprobe reads it.
+            StreamKind::Mp4 | StreamKind::Ts => probe_mp4(ctx, &proxy_url, tag, &mut probe).await,
             StreamKind::Unknown => unreachable!(),
         }
         probe

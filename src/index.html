@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="styles.css">
 <script src="vendor/hls.min.js"></script>
 <script src="vendor/dash.all.min.js"></script>
+<script src="vendor/mpegts.min.js"></script>
 </head>
 <body>
 <div id="app">
@@ -25,7 +26,7 @@
     <!-- Sidebar brand (v0.3.1): logo + name at the VERY TOP of the rail,
          so the app is identified in the sidebar as well as the bar. -->
     <div class="side-brand">
-      <span class="brand-mark" aria-hidden="true"><img class="brand-logo" src="assets/logo.svg" width="22" height="22" alt="" draggable="false"></span>
+      <span class="brand-mark" aria-hidden="true"><img class="brand-logo" src="assets/logo.svg" width="24" height="24" alt="" draggable="false"></span>
       <span class="brand-name">Krira TV</span>
     </div>
     <nav class="side-nav" aria-label="Sections">
@@ -40,6 +41,14 @@
       <button class="side-item" data-tab="highlights" type="button">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5Z" fill="currentColor" stroke="none"/></svg>
         <span>Highlights</span>
+      </button>
+      <!-- IPTV (v0.3.3): the user's own M3U / Xtream Codes playlists —
+           after Highlights, matching his phone's Home / Channels /
+           Highlights / Scores / Favourites order with IPTV between
+           Highlights and Scores. -->
+      <button class="side-item" data-tab="iptv" type="button">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="13" rx="2"/><path d="M8 2l4 5 4-5"/><path d="M10 11.5v4l3.5-2Z" fill="currentColor" stroke="none"/></svg>
+        <span>IPTV</span>
       </button>
       <button class="side-item" data-tab="scores" type="button">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
@@ -70,7 +79,7 @@
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg>
         <span>Settings</span>
       </button>
-      <span class="side-ver">Krira TV · <span id="sideVersion">0.3.2</span></span>
+      <span class="side-ver">Krira TV · <span id="sideVersion">0.3.3</span></span>
     </div>
   </aside>
   <div class="app-main">
@@ -183,6 +192,188 @@
       <p id="scoreEmpty" class="muted empty hidden">No scores for this sport right now.</p>
     </section>
 
+    <!-- IPTV (v0.3.3): the user's own M3U / Xtream Codes playlists.
+         Four sub-views in one section: the playlist list, the New M3U
+         form, the New Xtream Codes form (every field from his phone
+         screenshots), and the channel browser (Televizo-style "All
+         channels N" + category rows with counts). Channels play in the
+         existing player — there is no second player. -->
+    <section id="view-iptv" class="view hidden">
+      <!-- Playlist list -->
+      <div id="iptvList">
+        <div class="iptv-head">
+          <div>
+            <h2 class="iptv-title">IPTV</h2>
+            <p id="iptvStatus" class="status">Loading playlists…</p>
+          </div>
+          <div class="iptv-actions">
+            <button id="btnIptvAddM3u" class="btn primary" type="button">New M3U playlist</button>
+            <button id="btnIptvAddXtream" class="btn" type="button">New Xtream Codes playlist</button>
+          </div>
+        </div>
+        <div id="iptvError" class="error hidden"></div>
+        <div id="iptvListBody"></div>
+        <div id="iptvEmpty" class="iptv-empty hidden">
+          <p class="iptv-empty-title">No playlists yet</p>
+          <p class="muted">Import your own M3U playlist, or add an Xtream Codes account, to browse its channels here. Playlists are saved on this computer and stay after a restart.</p>
+          <div class="iptv-actions">
+            <button id="btnIptvEmptyM3u" class="btn primary" type="button">New M3U playlist</button>
+            <button id="btnIptvEmptyXtream" class="btn" type="button">New Xtream Codes playlist</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- New M3U playlist -->
+      <div id="iptvFormM3u" class="hidden">
+        <div class="iptv-head">
+          <h2 class="iptv-title">New M3U playlist</h2>
+          <button class="btn" id="btnM3uCancel" type="button">Back</button>
+        </div>
+        <div class="settings-card iptv-form">
+          <label class="set-row" for="m3uName">
+            <span class="set-label">Playlist name</span>
+            <span class="set-desc">Shown in the playlist list.</span>
+            <input id="m3uName" class="iptv-input" type="text" placeholder="e.g. My IPTV" autocomplete="off">
+          </label>
+          <label class="set-row" for="m3uUrl">
+            <span class="set-label">M3U URL</span>
+            <span class="set-desc">The playlist is fetched and parsed on this computer.</span>
+            <input id="m3uUrl" class="iptv-input" type="url" placeholder="https://example.com/playlist.m3u" autocomplete="off">
+          </label>
+          <div class="set-row">
+            <span class="set-label">Or pick an .m3u file</span>
+            <span class="set-desc">The file is read on this computer — it is never uploaded anywhere.</span>
+            <input id="m3uFile" class="iptv-input" type="file" accept=".m3u,.m3u8,text/plain">
+          </div>
+          <label class="set-row" for="m3uUa">
+            <span class="set-label">User-Agent (optional)</span>
+            <span class="set-desc">Sent when fetching the playlist and its streams. Empty uses the default.</span>
+            <input id="m3uUa" class="iptv-input" type="text" placeholder="Leave empty for the default" autocomplete="off">
+          </label>
+          <div id="m3uError" class="error hidden"></div>
+          <div class="iptv-actions">
+            <button id="btnM3uSave" class="btn primary" type="button">Add playlist</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- New Xtream Codes playlist: every field from his screenshots. -->
+      <div id="iptvFormXtream" class="hidden">
+        <div class="iptv-head">
+          <h2 class="iptv-title">New Xtream Codes playlist</h2>
+          <button class="btn" id="btnXtreamCancel" type="button">Back</button>
+        </div>
+        <div class="settings-card iptv-form">
+          <label class="set-row" for="xtName">
+            <span class="set-label">Playlist name</span>
+            <span class="set-desc">Shown in the playlist list.</span>
+            <input id="xtName" class="iptv-input" type="text" placeholder="e.g. My IPTV" autocomplete="off">
+          </label>
+          <label class="set-row" for="xtUser">
+            <span class="set-label">Username</span>
+            <input id="xtUser" class="iptv-input" type="text" autocomplete="off">
+          </label>
+          <label class="set-row" for="xtPass">
+            <span class="set-label">Password</span>
+            <span class="set-desc">Stored on this computer only, never shown or logged.</span>
+            <input id="xtPass" class="iptv-input" type="password" autocomplete="off">
+          </label>
+          <label class="set-row" for="xtServer">
+            <span class="set-label">Server address</span>
+            <span class="set-desc">Provide a server address (should start with "http://" or "https://").</span>
+            <input id="xtServer" class="iptv-input" type="url" placeholder="http://example.com:8080" autocomplete="off">
+          </label>
+          <label class="set-row" for="xtDefaultUa">
+            <span class="set-label">Use default User-Agent</span>
+            <span class="set-desc">Sends the VLC User-Agent panels expect. Untick to use the playlist's own (none set here — the default applies).</span>
+            <input id="xtDefaultUa" type="checkbox" class="set-check" checked>
+          </label>
+          <label class="set-row" for="xtEnabled">
+            <span class="set-label">Turn on playlist</span>
+            <span class="set-desc">Off playlists stay listed but do not refresh or play.</span>
+            <input id="xtEnabled" type="checkbox" class="set-check" checked>
+          </label>
+          <label class="set-row" for="xtInterval">
+            <span class="set-label">How often to update?</span>
+            <span class="set-desc">The playlist re-fetches itself when this long has passed.</span>
+            <select id="xtInterval" class="set-select">
+              <option value="daily">Everyday</option>
+              <option value="3days">Every 3 days</option>
+              <option value="weekly">Weekly</option>
+              <option value="monthly">Monthly</option>
+              <option value="never">Never</option>
+            </select>
+          </label>
+          <label class="set-row" for="xtEnableChannels">
+            <span class="set-label">Enable channels</span>
+            <input id="xtEnableChannels" type="checkbox" class="set-check" checked>
+          </label>
+          <label class="set-row" for="xtEnableMovies">
+            <span class="set-label">Enable movies</span>
+            <input id="xtEnableMovies" type="checkbox" class="set-check" checked>
+          </label>
+          <label class="set-row" for="xtEnableSeries">
+            <span class="set-label">Enable series</span>
+            <input id="xtEnableSeries" type="checkbox" class="set-check" checked>
+          </label>
+          <label class="set-row" for="xtStreamType">
+            <span class="set-label">Stream type</span>
+            <span class="set-desc">MPEG-TS (.ts) plays through the built-in TS player; HLS (.m3u8) plays when the panel offers it.</span>
+            <select id="xtStreamType" class="set-select">
+              <option value="ts">MPEG-TS (.ts)</option>
+              <option value="m3u8">HLS (.m3u8)</option>
+            </select>
+          </label>
+          <label class="set-row" for="xtArchive">
+            <span class="set-label">Archive duration</span>
+            <span class="set-desc">Catch-up window the panel reports per channel (Auto follows the panel).</span>
+            <select id="xtArchive" class="set-select">
+              <option value="auto">Auto</option>
+              <option value="1">1 day</option>
+              <option value="3">3 days</option>
+              <option value="7">7 days</option>
+              <option value="14">14 days</option>
+              <option value="30">30 days</option>
+            </select>
+          </label>
+          <label class="set-row" for="xtLoadEpg">
+            <span class="set-label">Load EPG from playlist (if available)</span>
+            <span class="set-desc">Shows now/next programme names on channel rows.</span>
+            <input id="xtLoadEpg" type="checkbox" class="set-check" checked>
+          </label>
+          <label class="set-row" for="xtAllGuides">
+            <span class="set-label">Use all program guides</span>
+            <input id="xtAllGuides" type="checkbox" class="set-check" checked>
+          </label>
+          <div id="xtError" class="error hidden"></div>
+          <div class="iptv-actions">
+            <button id="btnXtreamSave" class="btn primary" type="button">Check account &amp; add playlist</button>
+          </div>
+          <p id="xtHint" class="muted">Saving checks the account with the server first and shows its expiry — a wrong username, password or server address is refused here, before anything is saved.</p>
+        </div>
+      </div>
+
+      <!-- Channel browser -->
+      <div id="iptvBrowse" class="hidden">
+        <div class="iptv-head">
+          <button class="btn" id="btnIptvBack" type="button">← Playlists</button>
+          <div class="grow">
+            <h2 class="iptv-title" id="iptvBrowseTitle">Playlist</h2>
+            <p id="iptvBrowseStatus" class="status"></p>
+          </div>
+        </div>
+        <div class="filter-row">
+          <div class="seg" id="iptvSeg" role="tablist" aria-label="Content type">
+            <button class="seg-btn active" data-kind="live" type="button">Channels</button>
+            <button class="seg-btn" data-kind="movie" type="button">Movies</button>
+            <button class="seg-btn" data-kind="series" type="button">Series</button>
+          </div>
+        </div>
+        <div id="iptvBrowseError" class="error hidden"></div>
+        <div id="iptvBrowseBody"></div>
+      </div>
+    </section>
+
     <!-- SETTINGS -->
     <section id="view-settings" class="view hidden">
       <div class="settings-wrap">
@@ -206,7 +397,7 @@
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.3.2</span></p>
+          <p class="about-line"><strong>Krira TV</strong> <span class="muted" id="aboutVersion">0.3.3</span></p>
           <p class="muted">Desktop port of the Krira TV Android app. Live events, channels, highlights and scores, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
@@ -227,13 +418,20 @@
   <div class="player-shell">
     <video id="video" playsinline></video>
 
-    <!-- In-player top bar (AniStation .p-top): back chevron, stacked
-         title + sub, Mini, PiP, settings gear. NO brand, NO window
-         controls (they live on the app #topbar above, P-01), NO CC
-         button anywhere — sports streams carry no subtitles. The
-         LIVE badge sits next to the title, not in the sub line. -->
+    <!-- In-player top bar (AniStation .p-top): back chevron, the brand
+         (v0.3.3 — same 24px logo + 19px name as the sidebar brand, so
+         the app is identified in player mode too), stacked title + sub,
+         Mini, PiP, settings gear. NO window controls (they live on the
+         app #topbar above, P-01), NO CC button anywhere — sports
+         streams carry no subtitles. The LIVE badge sits next to the
+         title, not in the sub line. The brand hides with the rest of
+         the chrome when idle (it lives inside .p-top). -->
     <div class="p-chrome p-top">
       <button id="p-back" class="p-btn" type="button" aria-label="Back"></button>
+      <div class="p-brand" aria-hidden="true">
+        <span class="brand-mark"><img class="brand-logo" src="assets/logo.svg" width="24" height="24" alt="" draggable="false"></span>
+        <span class="brand-name">Krira TV</span>
+      </div>
       <div class="p-title-block">
         <div class="p-title-row"><div class="p-title" id="p-title"></div><span id="p-live" class="live-badge" hidden>LIVE</span></div>
         <div class="p-sub" id="p-sub"></div>

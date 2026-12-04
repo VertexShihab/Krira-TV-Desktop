@@ -1,7 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>Krira TV — Corner Flag</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="49 44 168 196" width="256" height="256"><title>Krira TV — Corner Flag</title>
 <!-- In-app title-bar mark. Same geometry as redesign-mockups/logo-round-3/svg/e-corner-flag-symbol.svg;
      pole, ground line and ball seams are white (not navy) so the mark reads on the app's dark navy
-     surfaces (#0A0E1A / #0E1424). Transparent background. -->
+     surfaces (#0A0E1A / #0E1424). Transparent background.
+     (v0.3.3: viewBox tightened to the drawn content — the old 0 0 256 256 box left
+     ~35% empty margin, so the mark rendered only ~14px wide inside a 22px box.) -->
 <line x1="56" y1="233" x2="208" y2="233" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
 <rect x="88" y="48" width="13" height="168" rx="4" fill="#FFFFFF"/>
 <polygon points="101,48 213,78 101,108" fill="#FF5C29"/>
