@@ -5,6 +5,23 @@ plus your own IPTV playlists (M3U + Xtream Codes), in a Tauri v2 desktop
 app. Renamed from Krira TV Desktop in v0.4.0; saved IPTV playlists carry
 over automatically on first launch.
 
+**[Download the latest release](https://github.com/VertexShihab/VertexTV-Desktop/releases/latest)**
+— Windows setup (.exe) / MSI.
+
+## Screenshots
+
+| Home (dark) | Channels (light) |
+| --- | --- |
+| ![Home — live events, dark theme](docs/screenshots/home-dark.jpg) | ![Channels — light theme](docs/screenshots/channels-light.jpg) |
+
+| Channels (dark) | Player |
+| --- | --- |
+| ![Channels — dark theme](docs/screenshots/channels-dark.jpg) | ![Player — live match](docs/screenshots/player.jpg) |
+
+| IPTV playlists | Highlights |
+| --- | --- |
+| ![IPTV — custom league playlists and M3U sources](docs/screenshots/iptv-dark.jpg) | ![Highlights — dark theme](docs/screenshots/highlights-dark.jpg) |
+
 ## Build on Windows
 
 ```powershell

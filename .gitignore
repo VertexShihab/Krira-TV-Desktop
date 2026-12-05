@@ -19,4 +19,4 @@ PROBE-DASH.md
 SERVERS-AUDIT.md
 WIDEVINE-LICENSE-FLOW.md
 verify-vm.sh
-screenshots/
+/screenshots/
