@@ -11,3 +11,12 @@ Thumbs.db
 .idea/
 .vscode/
 *.log
+
+# Internal notes / verification output (kept locally, not in repo)
+BUFFERING-DIAGNOSIS.md
+CLEARKEY-IMPLEMENTATION.md
+PROBE-DASH.md
+SERVERS-AUDIT.md
+WIDEVINE-LICENSE-FLOW.md
+verify-vm.sh
+screenshots/
