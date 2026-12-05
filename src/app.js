@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.6');
+      return Promise.resolve('0.4.7');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.6', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.7', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -476,7 +476,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.6',
+  version: '0.4.7',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -779,11 +779,24 @@ function fmtTime(ev) {
 
 // Favourite star (AniStation ICO.star / starFill paths): outline when
 // off, filled amber when on — SVG, never a text glyph.
-function starSvg(fav) {
+function starSvg(fav, size) {
   const d = 'M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z';
+  const s = size || 19;
   return fav
-    ? `<svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`
-    : `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+    ? `<svg viewBox="0 0 24 24" width="${s}" height="${s}" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`
+    : `<svg viewBox="0 0 24 24" width="${s}" height="${s}" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+}
+// Design B favourite marker: a small filled amber star next to the
+// channel name, rendered only while favourited (the empty slot stays
+// in the DOM so toggling paints in place, no list re-render).
+function favMarkHtml(on, attr, key) {
+  return `<span class="fav-mark${on ? ' on' : ''}" ${attr}="${esc(key)}"${on ? '' : ' hidden'}>`
+    + (on ? starSvg(true, 13) : '') + '</span>';
+}
+function paintFavMark(el, on) {
+  el.classList.toggle('on', on);
+  el.hidden = !on;
+  el.innerHTML = on ? starSvg(true, 13) : '';
 }
 
 // Play triangle for card hints — drawn SVG, never the U+25B6 glyph
@@ -815,6 +828,9 @@ function toggleFavourite(key) {
       s.classList.toggle('fav', on);
       s.innerHTML = starSvg(on);
     }
+  });
+  document.querySelectorAll('[data-fav-mark]').forEach((s) => {
+    if (s.dataset.favMark === key) paintFavMark(s, on);
   });
   scheduleNavReplace();
   if (state.tab === 'home' && state.favOnly) renderEvents();
@@ -1169,6 +1185,9 @@ function paintIptvStars(playlistId, itemId, on) {
       s.setAttribute('aria-pressed', String(on));
     }
   });
+  document.querySelectorAll('[data-iptv-fav-mark]').forEach((s) => {
+    if (s.dataset.iptvFavMark === key) paintFavMark(s, on);
+  });
 }
 function toggleIptvFav(item, playlistId, playlistTitle) {
   const key = iptvFavKey(playlistId, item.id);
@@ -1191,17 +1210,6 @@ function toggleIptvFav(item, playlistId, playlistTitle) {
     if (els.mainScroll) els.mainScroll.scrollTop = scroll;
   }
   return on;
-}
-function iptvStarButton(item, playlistId, playlistTitle) {
-  const on = isIptvFav(playlistId, item.id);
-  const s = document.createElement('span');
-  s.className = 'star' + (on ? ' fav' : '');
-  s.dataset.iptvStar = iptvFavKey(playlistId, item.id);
-  s.title = on ? 'Remove from favourites' : 'Add to favourites';
-  s.setAttribute('aria-label', (on ? 'Remove from favourites: ' : 'Add to favourites: ') + (item.name || 'channel'));
-  s.setAttribute('aria-pressed', String(on));
-  s.innerHTML = starSvg(on);
-  return nestedButton(s, () => toggleIptvFav(item, playlistId, playlistTitle));
 }
 
 // --- custom playlists (league lists) -----------------------------------
@@ -1533,6 +1541,20 @@ function customPlayBuilt(entry, playlistName) {
     .filter(Boolean).join(' · ');
   return { descriptor, afterOpen: null };
 }
+// A custom entry as a multi-view queue item: same resolve the play
+// path uses (live Krira object / source playlist), never a stored URL.
+function customMultiViewItem(entry) {
+  return {
+    title: entry.name || 'Channel',
+    sub: customEntrySourceLine(entry),
+    resolve: async () => {
+      const built = customPlayBuilt(entry, null);
+      const opt = built && built.descriptor.streams[built.descriptor.index || 0];
+      if (!opt) throw new Error('This channel cannot play right now.');
+      return opt.resolve();
+    },
+  };
+}
 function customZapContext(playlist, index) {
   return {
     index,
@@ -1721,16 +1743,6 @@ function openAddToPlaylistPicker(rawEntry) {
   const first = plPickerBodyEl.querySelector('.pl-picker-row, .pl-picker-new input');
   if (first && first.focus) first.focus();
 }
-// The playlist button carried by channel cards / rows / search
-// results (nested-button pattern, like the star and multi-view).
-function addToPlaylistButton(entry) {
-  const b = document.createElement('span');
-  b.className = 'pl-add remind-btn';
-  b.title = 'Add to playlist';
-  b.setAttribute('aria-label', 'Add to playlist: ' + ((entry && entry.name) || 'channel'));
-  b.innerHTML = LIST_PLUS_SVG;
-  return nestedButton(b, () => openAddToPlaylistPicker(entry));
-}
 
 // --- custom playlists on the IPTV page ----------------------------------
 function renderCustomList() {
@@ -1904,14 +1916,35 @@ function renderCustomBrowse() {
       `Move ${entry.name} down`, idx === pl.items.length - 1, () => {
         if (moveCustomChannel(pl.id, entry.key, 1) >= 0) rerender();
       }));
-    controls.appendChild(addToPlaylistButton(entry));
-    controls.appendChild(customControlButton(TRASH_SVG,
-      `Remove ${entry.name} from ${pl.name}`, false, () => {
-        if (removeChannelFromCustomPlaylist(pl.id, entry.key)) {
-          toast(`Removed ${entry.name} from ${pl.name}.`);
-          rerender();
-        }
-      }));
+    // Design B: playlist / multi-view / favourite / remove live in
+    // the row kebab; only reorder (the row's own job) stays visible.
+    controls.appendChild(kebabButton(entry.name, () => {
+      const favOn = entry.source === 'krira'
+        ? state.favourites.has('ch:' + entry.channelId)
+        : isIptvFav(entry.playlistId, entry.itemId);
+      return [
+        { label: 'Add to playlist', icon: LIST_PLUS_SVG,
+          onSelect: () => openAddToPlaylistPicker(entry) },
+        { label: 'Add to multi-view', icon: MV_SVG,
+          onSelect: () => addToMultiView(customMultiViewItem(entry)) },
+        { label: favOn ? 'Unfavourite' : 'Favourite', icon: starSvg(favOn, 17),
+          onSelect: () => {
+            if (entry.source === 'krira') toggleFavourite('ch:' + entry.channelId);
+            else toggleIptvFav({
+              id: entry.itemId, name: entry.name, group: entry.group,
+              logo: entry.logo, hasArchive: entry.hasArchive,
+              archiveDays: entry.archiveDays,
+            }, entry.playlistId, entry.playlistTitle);
+          } },
+        { label: `Remove from ${pl.name}`, icon: TRASH_SVG, danger: true,
+          onSelect: () => {
+            if (removeChannelFromCustomPlaylist(pl.id, entry.key)) {
+              toast(`Removed ${entry.name} from ${pl.name}.`);
+              rerender();
+            }
+          } },
+      ];
+    }));
     row.addEventListener('click', () => playCustomEntry(pl, entry, idx));
     frag.appendChild(row);
   });
@@ -2271,15 +2304,6 @@ async function openCatchup(item, playlistId, playlistTitle) {
   }
 }
 
-function catchupButton(item, playlistId, playlistTitle) {
-  const days = archiveDaysOf(item);
-  const b = document.createElement('span');
-  b.className = 'remind-btn';
-  b.title = days ? `Catch-up (${days} day${days === 1 ? '' : 's'})` : 'Catch-up';
-  b.setAttribute('aria-label', 'Catch-up programmes for ' + (item.name || 'channel'));
-  b.innerHTML = HISTORY_SVG;
-  return nestedButton(b, () => openCatchup(item, playlistId, playlistTitle));
-}
 
 // --- highlight downloads (4) -------------------------------------------
 // Cards show Download / Downloading N% / Cached. Cached state is
@@ -2435,6 +2459,148 @@ function mvButton(title, makeItem) {
   const go = (e) => { e.stopPropagation(); e.preventDefault(); addToMultiView(makeItem()); };
   b.addEventListener('click', go);
   b.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') go(e); });
+  return b;
+}
+
+// --- Design B kebab menu -------------------------------------------------
+// One shared popover for every channel card / row: the card face
+// carries only logo, name, sub-line, Play pill and the latency badge;
+// playlist / multi-view / favourite / catch-up live in this menu
+// (AniStation-style floating card on the theme tokens, SVG icons).
+// Closes on outside pointer-down, Escape, any scroll, and resize.
+// Keyboard: Enter/Space/ArrowDown on the kebab opens and focuses the
+// first item; ArrowUp/Down, Home/End and Tab move inside the menu;
+// Enter/Space activates; Escape closes and refocuses the kebab.
+const KEBAB_SVG = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">'
+  + '<circle cx="12" cy="5" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="12" cy="19" r="1.9"/></svg>';
+let cardMenuEl = null;
+let cardMenuAnchor = null;
+let cardMenuItemEls = [];
+function isCardMenuOpen() {
+  return !!(cardMenuEl && !cardMenuEl.classList.contains('hidden'));
+}
+function closeCardMenu(returnFocus) {
+  if (!isCardMenuOpen()) return;
+  const anchor = cardMenuAnchor;
+  cardMenuEl.classList.add('hidden');
+  cardMenuAnchor = null;
+  cardMenuItemEls = [];
+  if (anchor) {
+    anchor.setAttribute('aria-expanded', 'false');
+    if (returnFocus && anchor.focus) anchor.focus();
+  }
+}
+function ensureCardMenu() {
+  if (cardMenuEl) return cardMenuEl;
+  const menu = document.createElement('div');
+  menu.className = 'card-menu hidden';
+  menu.setAttribute('role', 'menu');
+  menu.addEventListener('keydown', (e) => {
+    const items = cardMenuItemEls;
+    if (!items.length) return;
+    const at = items.indexOf(document.activeElement);
+    const focusAt = (i) => { e.preventDefault(); items[(i + items.length) % items.length].focus(); };
+    if (e.key === 'ArrowDown') focusAt(at + 1);
+    else if (e.key === 'ArrowUp') focusAt(at - 1);
+    else if (e.key === 'Home') focusAt(0);
+    else if (e.key === 'End') focusAt(items.length - 1);
+    else if (e.key === 'Tab') focusAt(at + (e.shiftKey ? -1 : 1));
+  });
+  document.body.appendChild(menu);
+  cardMenuEl = menu;
+  document.addEventListener('pointerdown', (e) => {
+    if (!isCardMenuOpen()) return;
+    const t = e.target;
+    if (t && t.closest && (t.closest('.card-menu') || t === cardMenuAnchor
+        || (cardMenuAnchor && cardMenuAnchor.contains && cardMenuAnchor.contains(t)))) return;
+    closeCardMenu(false);
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isCardMenuOpen()) {
+      e.stopPropagation();
+      e.preventDefault();
+      closeCardMenu(true);
+    }
+  }, true);
+  // Scrolling the list (or any scroller) dismisses the menu — it is
+  // anchored to a card that is moving away. Passive: never blocks.
+  document.addEventListener('scroll', () => closeCardMenu(false),
+    { capture: true, passive: true });
+  window.addEventListener('resize', () => closeCardMenu(false));
+  return menu;
+}
+function openCardMenu(anchor, label, items) {
+  const menu = ensureCardMenu();
+  if (cardMenuAnchor && cardMenuAnchor !== anchor) {
+    cardMenuAnchor.setAttribute('aria-expanded', 'false');
+  }
+  cardMenuAnchor = anchor;
+  anchor.setAttribute('aria-expanded', 'true');
+  menu.setAttribute('aria-label', 'Actions for ' + (label || 'channel'));
+  menu.innerHTML = '';
+  cardMenuItemEls = items.map((item) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'card-menu-item' + (item.danger ? ' danger' : '');
+    b.setAttribute('role', 'menuitem');
+    b.tabIndex = -1;
+    b.innerHTML = `<span class="card-menu-ico" aria-hidden="true">${item.icon || ''}</span>`
+      + `<span class="card-menu-label">${esc(item.label)}</span>`;
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeCardMenu(false);
+      item.onSelect();
+    });
+    menu.appendChild(b);
+    return b;
+  });
+  // Measure off-screen, then place: right-aligned under the kebab,
+  // flipping above near the viewport bottom, clamped to the edges.
+  menu.classList.remove('hidden');
+  menu.style.visibility = 'hidden';
+  const r = anchor.getBoundingClientRect();
+  const mw = menu.offsetWidth || 232;
+  const mh = menu.offsetHeight || items.length * 42 + 12;
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  let left = Math.min(r.right - mw, vw - mw - 8);
+  left = Math.max(8, left);
+  let top = r.bottom + 6;
+  if (top + mh > vh - 8 && r.top - mh - 6 >= 8) top = r.top - mh - 6;
+  menu.style.left = left + 'px';
+  menu.style.top = Math.max(8, top) + 'px';
+  menu.style.visibility = '';
+  if (cardMenuItemEls.length) cardMenuItemEls[0].focus();
+}
+// The kebab control itself (nested-button pattern inside card/row
+// <button>s). itemsFn is called at open time so stateful labels
+// (Favourite/Unfavourite) are always current.
+function kebabButton(label, itemsFn) {
+  const b = document.createElement('span');
+  b.className = 'card-kebab';
+  b.title = 'More actions';
+  b.setAttribute('aria-label', 'More actions for ' + (label || 'channel'));
+  b.setAttribute('aria-haspopup', 'menu');
+  b.setAttribute('aria-expanded', 'false');
+  b.innerHTML = KEBAB_SVG;
+  const toggle = () => {
+    if (isCardMenuOpen() && cardMenuAnchor === b) closeCardMenu(true);
+    else openCardMenu(b, label, itemsFn());
+  };
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    toggle();
+  });
+  b.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
+      e.stopPropagation();
+      e.preventDefault();
+      if (!(isCardMenuOpen() && cardMenuAnchor === b)) openCardMenu(b, label, itemsFn());
+    }
+  });
+  b.tabIndex = 0;
+  b.setAttribute('role', 'button');
   return b;
 }
 
@@ -2991,6 +3157,10 @@ if (window.VertexPlayer) window.VertexPlayer.onClose = onPlayerClosed;
 // Transient layers eat the first Back: search dropdown, player
 // settings sheet, multi-view. Only then does history move.
 function closeTransientLayer() {
+  if (isCardMenuOpen()) {
+    closeCardMenu(false);
+    return true;
+  }
   if (isCustomPickerOpen()) {
     closeCustomPicker();
     return true;
@@ -3055,6 +3225,8 @@ window.VertexFeatures = {
   hlProgressPct, scheduleHlCacheChecks, downloadHighlight,
   filteredEvents, gsLocalGroups,
   addToMultiView, renderChannels, filteredChannels, channelStatusText,
+  renderIptvBrowse, iptvChannelCard, kebabButton, openCardMenu,
+  closeCardMenu, isCardMenuOpen, toggleFavourite,
   blurActiveForPlayer,
   normalizeHealth, aggregateHealth, healthChipState, cardOfflineFor,
   healthEntryFor, latEntryStale, noteStreamHealth, ingestLatResult,
@@ -3205,6 +3377,14 @@ function streamsLabel(streams) {
   if (!total) return 'No streams listed';
   if (available === total) return total + ' stream' + (total === 1 ? '' : 's');
   return `${total} stream${total === 1 ? '' : 's'} (${available} available)`;
+}
+// Compact card sub-line variant: the long "(0 available)" form
+// squeezed the category out of the Design B sub-line entirely.
+function cardStreamsLabel(streams) {
+  const { total, available } = streamAvailability(streams);
+  if (!total) return 'No streams';
+  if (available === total) return total + ' stream' + (total === 1 ? '' : 's');
+  return `${available}/${total} streams`;
 }
 
 // Degraded-feed banner: shown when the live list has streams but none
@@ -3908,27 +4088,37 @@ function renderChannels() {
     const card = document.createElement('button');
     card.type = 'button';
     const chId = ch.id != null ? ch.id : ch.name;
-    card.className = 'card'
+    card.className = 'card card-b'
       + (cardOfflineFor('krira', '', chId, streams) ? ' is-offline' : '');
     const letter = esc((ch.name || '?').trim().charAt(0).toUpperCase());
     const logo = ch.logo
-      ? `<img class="logo" src="${esc(ch.logo)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
+      ? `<img class="logo" src="${esc(ch.logo)}" alt="" width="46" height="46" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
       : `<span class="logo logo-fallback">${letter}</span>`;
+    // Design B: logo left, name (+ favourite marker) and sub-line,
+    // kebab top-right; bottom row Play pill left, latency badge in
+    // its fixed slot right — same position on every card. The
+    // stream count is pinned in the sub-line so it never truncates.
     card.innerHTML = `
-      ${latBadgeHtml('krira', '', chId, { feedStreams: streams })}
-      <span class="star ${fav ? 'fav' : ''}" data-star="${esc(key)}" title="Favourite">${starSvg(fav)}</span>
-      <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
-      <span class="meta">${ch.category ? `<span class="badge">${esc(ch.category)}</span>` : ''}<span>${esc(streamsLabel(streams))}</span></span>
-      <span class="foot"><span class="play-hint">${PLAY_SVG} Play</span><span class="card-actions"><span class="card-pl"></span><span class="card-mv"></span></span></span>`;
-    card.querySelector('[data-star]').addEventListener('click', (e) => {
-      e.stopPropagation();
-      toggleFavourite(key);
-    });
+      <span class="card-top">${logo}<span class="card-main">
+        <span class="card-name-row"><span class="name">${esc(ch.name)}</span>${favMarkHtml(fav, 'data-fav-mark', key)}</span>
+        <span class="card-sub"><span class="card-sub-main">${esc(ch.category || 'Channel')}</span><span class="card-sub-side">${esc(cardStreamsLabel(streams))}</span></span>
+      </span><span class="card-kebab-slot"></span></span>
+      <span class="card-foot"><span class="play-pill">${PLAY_SVG} Play</span><span class="badge-slot">${latBadgeHtml('krira', '', chId, { inline: true, feedStreams: streams })}</span></span>`;
     refreshCustomFromKrira(ch);
-    const plSlot = card.querySelector('.card-pl');
-    if (plSlot) plSlot.appendChild(addToPlaylistButton(customEntryForKrira(ch)));
-    const mvSlot = card.querySelector('.card-mv');
-    if (mvSlot) mvSlot.appendChild(mvButton(ch.name, () => channelMultiViewItem(ch)));
+    const kebabSlot = card.querySelector('.card-kebab-slot');
+    if (kebabSlot) {
+      kebabSlot.appendChild(kebabButton(ch.name, () => {
+        const on = state.favourites.has(key);
+        return [
+          { label: 'Add to playlist', icon: LIST_PLUS_SVG,
+            onSelect: () => openAddToPlaylistPicker(customEntryForKrira(ch)) },
+          { label: 'Add to multi-view', icon: MV_SVG,
+            onSelect: () => addToMultiView(channelMultiViewItem(ch)) },
+          { label: on ? 'Unfavourite' : 'Favourite', icon: starSvg(on, 17),
+            onSelect: () => toggleFavourite(key) },
+        ];
+      }));
+    }
     // Zap list = the visible rendered channels, in order.
     card.addEventListener('click', () => openChannelStreams(ch, channelZapContext(shownChannels, idx)));
     frag.appendChild(card);
@@ -4491,40 +4681,61 @@ function iptvNowNext(progs) {
 function iptvChannelCard(ch, kind, playlistTitle, playlistId, zapCtx) {
   const card = document.createElement('button');
   card.type = 'button';
-  card.className = 'card'
-    + (kind === 'live' && cardOfflineFor('iptv', playlistId, ch.id) ? ' is-offline' : '');
+  const live = kind === 'live';
+  card.className = 'card card-b' + (live ? ' has-epg' : '')
+    + (live && cardOfflineFor('iptv', playlistId, ch.id) ? ' is-offline' : '');
   const letter = esc((ch.name || '?').trim().charAt(0).toUpperCase());
   const logo = ch.logo
-    ? `<img class="logo" src="${esc(ch.logo)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
+    ? `<img class="logo" src="${esc(ch.logo)}" alt="" width="46" height="46" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
     : `<span class="logo logo-fallback">${letter}</span>`;
+  const sub = ch.group || (live ? 'Live channel' : kind === 'movie' ? 'Movie' : 'Series');
+  const fav = live && isIptvFav(playlistId, ch.id);
+  // Design B, same geometry as Krira channel cards: kebab top-right,
+  // Play pill bottom-left, latency badge in its fixed slot
+  // bottom-right (live only; movies/series keep the empty slot so
+  // every card foot aligns). EPG now/next keeps its reserved line.
   card.innerHTML = `
-    ${kind === 'live' ? latBadgeHtml('iptv', playlistId, ch.id) : ''}
-    <span class="card-star"></span>
-    <span class="logo-row">${logo}<span class="name">${esc(ch.name)}</span></span>
-    <span class="meta">${ch.group ? `<span class="badge">${esc(ch.group)}</span>` : ''}<span>${PLAY_SVG} Play</span><span class="card-catchup"></span><span class="card-pl"></span><span class="card-mv"></span></span>
-    <span class="iptv-epg" id="epg-${esc(ch.id)}"></span>`;
-  if (kind === 'live') {
-    // Favourite star (same visual as Krira channels) + catch-up
-    // button on archive channels. Snapshot stays current.
+    <span class="card-top">${logo}<span class="card-main">
+      <span class="card-name-row"><span class="name">${esc(ch.name)}</span>${live ? favMarkHtml(fav, 'data-iptv-fav-mark', iptvFavKey(playlistId, ch.id)) : ''}</span>
+      <span class="card-sub"><span class="card-sub-main">${esc(sub)}</span></span>
+      ${live ? `<span class="iptv-epg" id="epg-${esc(ch.id)}"></span>` : ''}
+    </span><span class="card-kebab-slot"></span></span>
+    <span class="card-foot"><span class="play-pill">${PLAY_SVG} Play</span><span class="badge-slot">${live ? latBadgeHtml('iptv', playlistId, ch.id, { inline: true }) : ''}</span></span>`;
+  if (live) {
+    // Favourite / custom snapshots stay current.
     refreshIptvFavSnapshot(ch, playlistId, playlistTitle);
     refreshCustomFromIptv(ch, playlistId, playlistTitle);
-    const starSlot = card.querySelector('.card-star');
-    if (starSlot) starSlot.appendChild(iptvStarButton(ch, playlistId, playlistTitle));
-    const catchupSlot = card.querySelector('.card-catchup');
-    if (catchupSlot && hasArchive(ch)) catchupSlot.appendChild(catchupButton(ch, playlistId, playlistTitle));
-    const plSlot = card.querySelector('.card-pl');
-    if (plSlot) {
-      plSlot.appendChild(addToPlaylistButton(
-        customEntryForIptv(ch, playlistId, playlistTitle)));
-    }
   }
-  const mvSlot = card.querySelector('.card-mv');
-  if (mvSlot) {
-    mvSlot.appendChild(mvButton(ch.name, () => ({
-      title: ch.name || 'Channel',
-      sub: playlistTitle + (ch.group ? ' · ' + ch.group : ''),
-      resolve: () => invoke('iptv_resolve_channel', { playlistId, itemId: ch.id, kind }),
-    })));
+  const kebabSlot = card.querySelector('.card-kebab-slot');
+  if (kebabSlot) {
+    kebabSlot.appendChild(kebabButton(ch.name, () => {
+      const items = [];
+      if (live) {
+        items.push({ label: 'Add to playlist', icon: LIST_PLUS_SVG,
+          onSelect: () => openAddToPlaylistPicker(
+            customEntryForIptv(ch, playlistId, playlistTitle)) });
+      }
+      items.push({ label: 'Add to multi-view', icon: MV_SVG,
+        onSelect: () => addToMultiView({
+          title: ch.name || 'Channel',
+          sub: playlistTitle + (ch.group ? ' · ' + ch.group : ''),
+          resolve: () => invoke('iptv_resolve_channel', { playlistId, itemId: ch.id, kind }),
+        }) });
+      if (live) {
+        const on = isIptvFav(playlistId, ch.id);
+        items.push({ label: on ? 'Unfavourite' : 'Favourite', icon: starSvg(on, 17),
+          onSelect: () => toggleIptvFav(ch, playlistId, playlistTitle) });
+        if (hasArchive(ch)) {
+          const days = archiveDaysOf(ch);
+          items.push({
+            label: days ? `Catch-up (${days} day${days === 1 ? '' : 's'})` : 'Catch-up',
+            icon: HISTORY_SVG,
+            onSelect: () => openCatchup(ch, playlistId, playlistTitle),
+          });
+        }
+      }
+      return items;
+    }));
   }
   card.addEventListener('click', () => playIptvItem(ch, kind, playlistTitle, playlistId, zapCtx));
   return card;
@@ -5020,8 +5231,12 @@ function paintLatBadge(el, entry) {
   const feed = el.dataset.latFeed
     ? [...el.dataset.latFeed].map((c) => ({ has_token: c !== 'f' })) : null;
   const chip = healthChipState(entry, feed);
-  el.textContent = chip.text;
-  el.title = chip.title;
+  // Write only on change: streamed results repaint constantly, and
+  // a same-value textContent write still dirties layout for the
+  // next scroll frame. The badge slot is fixed-width, so a real
+  // change never shifts neighbouring content either.
+  if (el.textContent !== chip.text) el.textContent = chip.text;
+  if (el.title !== chip.title) el.title = chip.title;
   el.classList.toggle('fast', chip.cls === 'fast');
   el.classList.toggle('slow', chip.cls === 'slow');
   el.classList.toggle('offline', chip.cls === 'offline');
@@ -5029,10 +5244,39 @@ function paintLatBadge(el, entry) {
   el.classList.toggle('online', chip.cls === 'online');
   el.classList.toggle('unknown', chip.cls === 'unknown');
   const card = el.closest ? el.closest('.card, .gs-row, .event-row, .custom-ch-row') : null;
-  if (card && card.classList) card.classList.toggle('is-offline', chip.cardOffline);
+  if (card && card.classList
+      && card.classList.contains('is-offline') !== chip.cardOffline) {
+    card.classList.toggle('is-offline', chip.cardOffline);
+  }
+}
+// Badge element index, rebuilt by each measure pass: a streamed
+// result repaints only its own card(s) instead of scanning every
+// badge in the DOM (400 badges x 400 results was quadratic work
+// landing in the middle of scrolling).
+let latBadgeIndex = new Map(); // latKey -> [el]
+function rebuildLatBadgeIndex(badges) {
+  latBadgeIndex = new Map();
+  badges.forEach((el) => {
+    const key = latKey(el.dataset.latKind, el.dataset.latPlaylist || '', el.dataset.latId);
+    if (!latBadgeIndex.has(key)) latBadgeIndex.set(key, []);
+    latBadgeIndex.get(key).push(el);
+  });
 }
 function updateLatBadges(kind, playlistId, id) {
   const entry = healthEntryFor(kind, playlistId, id);
+  const els = latBadgeIndex.get(latKey(kind, playlistId || '', id));
+  if (els && els.length) {
+    // Prune badges a re-render detached since the index was built.
+    const live = els.filter((el) => el.isConnected !== false);
+    if (live.length !== els.length) {
+      latBadgeIndex.set(latKey(kind, playlistId || '', id), live);
+    }
+    if (live.length) {
+      live.forEach((el) => paintLatBadge(el, entry));
+      return;
+    }
+  }
+  // No index yet (result before the first measure pass): scan once.
   document.querySelectorAll('[data-lat-badge]').forEach((el) => {
     if (el.dataset.latKind === kind
         && el.dataset.latId === String(id)
@@ -5148,14 +5392,24 @@ function latencyProbeOrder(visibleIds, prefetchIds, cap) {
 // Local paint only — no cache entry is written, so the next
 // measure pass still probes for a real verdict.
 function paintLatUnknown(kind, ids) {
-  const wanted = new Set(ids.map(String));
-  document.querySelectorAll('[data-lat-badge]').forEach((el) => {
-    if (el.dataset.latKind === kind && wanted.has(el.dataset.latId)
-        && el.textContent === '—') {
+  const paint = (el) => {
+    if (el.textContent === '—') {
       el.textContent = 'Unknown';
       el.title = 'Channel health unknown — stream could not be checked';
       if (el.classList) el.classList.add('unknown');
     }
+  };
+  let indexed = false;
+  ids.forEach((id) => {
+    // Krira badges key on playlist ''; IPTV watchdog does not use
+    // this path, so the index lookup is exact where it matters.
+    const els = latBadgeIndex.get(latKey(kind, '', id));
+    if (els && els.length) { indexed = true; els.forEach(paint); }
+  });
+  if (indexed) return;
+  const wanted = new Set(ids.map(String));
+  document.querySelectorAll('[data-lat-badge]').forEach((el) => {
+    if (el.dataset.latKind === kind && wanted.has(el.dataset.latId)) paint(el);
   });
 }
 
@@ -5165,13 +5419,25 @@ async function measureLatency(force) {
   const kriraVisible = [];
   const kriraPrefetch = [];
   const iptvByPlaylist = new Map(); // pid -> { visible: [], prefetch: [] }
-  document.querySelectorAll('[data-lat-badge]').forEach((el) => {
+  // Read phase first, write phase after: interleaving badge paints
+  // (writes) with getBoundingClientRect (reads) forced a fresh
+  // layout per badge — hundreds of reflows inside one scroll pass.
+  const badges = [...document.querySelectorAll('[data-lat-badge]')];
+  rebuildLatBadgeIndex(badges);
+  const vh = window.innerHeight || 800;
+  const scanned = [];
+  badges.forEach((el) => {
     if (el.closest && el.closest('.hidden')) return;
     const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-    const visible = !r || (r.bottom >= -200 && r.top <= (window.innerHeight || 800) + 200);
-    const kind = el.dataset.latKind;
-    const pid = el.dataset.latPlaylist || '';
-    const id = el.dataset.latId;
+    scanned.push({
+      el,
+      visible: !r || (r.bottom >= -200 && r.top <= vh + 200),
+      kind: el.dataset.latKind,
+      pid: el.dataset.latPlaylist || '',
+      id: el.dataset.latId,
+    });
+  });
+  scanned.forEach(({ el, visible, kind, pid, id }) => {
     const hit = healthEntryFor(kind, pid, id);
     if (hit && !latEntryStale(hit, now, force)) {
       // Fresh cache paints instantly (page revisit) — no probe.
@@ -5456,8 +5722,15 @@ function gsRender(groups, query, iptvPending) {
             ? '<span class="lat-badge inline offline">Offline</span>' : '')
         + (item.addEntry ? '<span class="gs-pl"></span>' : '');
       if (item.addEntry) {
+        // Design B consistency: same kebab as the cards, holding
+        // Add to playlist (the row's only secondary action).
         const slot = row.querySelector('.gs-pl');
-        if (slot) slot.appendChild(addToPlaylistButton(item.addEntry));
+        if (slot) {
+          slot.appendChild(kebabButton(item.name, () => [{
+            label: 'Add to playlist', icon: LIST_PLUS_SVG,
+            onSelect: () => { gsClose(); openAddToPlaylistPicker(item.addEntry); },
+          }]));
+        }
       }
       row.addEventListener('mouseenter', () => gsSetActive(idx));
       row.addEventListener('click', () => gsActivate(idx));
@@ -5572,7 +5845,8 @@ function wireGlobalSearch() {
   });
   document.addEventListener('pointerdown', (e) => {
     if (!els.globalSearchResults || els.globalSearchResults.classList.contains('hidden')) return;
-    if (e.target && e.target.closest && e.target.closest('.tb-search')) return;
+    if (e.target && e.target.closest
+        && (e.target.closest('.tb-search') || e.target.closest('.card-menu'))) return;
     gsClose();
   });
 }

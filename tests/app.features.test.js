@@ -447,3 +447,74 @@ test('card multi-view button queues (does not open) and toasts the count', async
   F.addToMultiView(item);
   assert.equal(byId.toast.textContent, 'full toast from multiview');
 });
+
+test('Design B channel card: clean face, kebab menu holds the actions', async () => {
+  const { F, nav, byId, sandbox } = loadApp();
+  await sleep(10);
+  nav.goTab('channels');
+  await sleep(10);
+  const grid = byId.channelGrid;
+  assert.ok(grid.children.length >= 3, 'mock channels rendered');
+  const card = grid.children[0];
+  assert.match(card.className, /card-b/);
+  assert.match(card.innerHTML, /play-pill/, 'Play pill on the card face');
+  assert.match(card.innerHTML, /badge-slot/, 'fixed latency badge slot');
+  assert.match(card.innerHTML, /card-kebab-slot/, 'kebab slot top-right');
+  assert.doesNotMatch(card.innerHTML, /data-star|card-pl|card-mv/,
+    'no scattered star / add / multi-view icons on the face');
+  // Open the kebab: playlist, multi-view, favourite — in that order.
+  const kebab = card.querySelector('.card-kebab-slot').children[0];
+  assert.ok(kebab, 'kebab control built');
+  kebab.dispatch('click', { stopPropagation() {}, preventDefault() {} });
+  assert.equal(F.isCardMenuOpen(), true);
+  const menu = sandbox.document.body.children.find(
+    (el) => (el.className || '').includes('card-menu'));
+  assert.ok(menu, 'shared menu popover exists');
+  const labels = menu.children.map((b) => b.innerHTML.replace(/<[^>]+>/g, ''));
+  assert.deepEqual(labels, ['Add to playlist', 'Add to multi-view', 'Favourite']);
+  // Activating Favourite toggles and closes; reopening flips the label.
+  menu.children[2].dispatch('click', { stopPropagation() {} });
+  assert.equal(F.isCardMenuOpen(), false, 'menu closes on select');
+  kebab.dispatch('click', { stopPropagation() {}, preventDefault() {} });
+  const labels2 = menu.children.map((b) => b.innerHTML.replace(/<[^>]+>/g, ''));
+  assert.equal(labels2[2], 'Unfavourite');
+  F.closeCardMenu(false);
+});
+
+test('Design B IPTV card: catch-up only with archive, badge slot aligned', async () => {
+  const { F, sandbox } = loadApp();
+  await sleep(10);
+  const withArchive = F.iptvChannelCard(
+    { id: 'ch-2', name: 'Sample Sports 1', logo: '', group: 'Sports', hasArchive: true, archiveDays: 7 },
+    'live', 'Sample IPTV', 'mock-pl', null);
+  assert.match(withArchive.className, /card-b has-epg/);
+  assert.match(withArchive.innerHTML, /badge-slot/);
+  assert.doesNotMatch(withArchive.innerHTML, /card-star|card-catchup|card-pl|card-mv/);
+  const kebab = withArchive.querySelector('.card-kebab-slot').children[0];
+  kebab.dispatch('click', { stopPropagation() {}, preventDefault() {} });
+  const menu = sandbox.document.body.children.find(
+    (el) => (el.className || '').includes('card-menu'));
+  const labels = menu.children.map((b) => b.innerHTML.replace(/<[^>]+>/g, ''));
+  assert.deepEqual(labels,
+    ['Add to playlist', 'Add to multi-view', 'Favourite', 'Catch-up (7 days)']);
+  F.closeCardMenu(false);
+  // No archive -> no catch-up item; movies get multi-view only.
+  const plain = F.iptvChannelCard(
+    { id: 'ch-0', name: 'Sample News 1', logo: '', group: 'News' },
+    'live', 'Sample IPTV', 'mock-pl', null);
+  plain.querySelector('.card-kebab-slot').children[0]
+    .dispatch('click', { stopPropagation() {}, preventDefault() {} });
+  assert.deepEqual(
+    menu.children.map((b) => b.innerHTML.replace(/<[^>]+>/g, '')),
+    ['Add to playlist', 'Add to multi-view', 'Favourite']);
+  F.closeCardMenu(false);
+  const movie = F.iptvChannelCard(
+    { id: 'mv-1', name: 'A Movie', logo: '', group: 'Drama' },
+    'movie', 'Sample IPTV', 'mock-pl', null);
+  movie.querySelector('.card-kebab-slot').children[0]
+    .dispatch('click', { stopPropagation() {}, preventDefault() {} });
+  assert.deepEqual(
+    menu.children.map((b) => b.innerHTML.replace(/<[^>]+>/g, '')),
+    ['Add to multi-view']);
+  F.closeCardMenu(false);
+});

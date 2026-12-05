@@ -254,9 +254,11 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .badge.live { color: #fff; background: var(--live); border-color: transparent; }
 .badge.ended { color: var(--muted); }
 .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--live); flex: none; animation: pulse 1.4s ease-in-out infinite; }
+/* Transform/opacity only: a box-shadow pulse repaints every frame
+   for as long as Home is on screen. */
 @keyframes pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 45, 85, 0.55); }
-  50% { box-shadow: 0 0 0 5px rgba(255, 45, 85, 0); }
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .45; transform: scale(.78); }
 }
 
 /* --- event list: mini-cards, 2-per-row grid inside league groups --- */
@@ -318,8 +320,12 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
   padding: 16px; cursor: pointer; position: relative; text-align: left; color: var(--text);
   display: flex; flex-direction: column; gap: 9px; min-height: 122px;
-  box-shadow: var(--card-shadow);
-  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+  /* No per-card shadow: hundreds of blurred shadows repaint on
+     every scroll frame (light theme especially). The border on
+     the page background carries the card edge; floating layers
+     (menu, picker, toast) keep their shadows. */
+  box-shadow: none;
+  transition: border-color var(--fast) var(--ease);
 }
 .card:hover { background: var(--card2); }
 .card .logo-row { display: flex; align-items: center; gap: 11px; min-height: 46px; }
@@ -334,6 +340,79 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .card .foot { margin-top: auto; display: flex; justify-content: space-between; align-items: center; }
 .play-hint { color: var(--muted); font-size: 12.5px; font-weight: 700; }
 .card .star { position: absolute; top: 10px; right: 10px; }
+
+/* --- Design B channel card: logo left, name + sub-line, kebab
+   top-right; bottom row Play pill left, latency badge in its fixed
+   slot right. Fixed height per variant so every card in the grid
+   is identical geometry (and content-visibility estimates are
+   exact, so the scrollbar never jumps while scrolling). --- */
+.card-b { height: 128px; min-height: 128px; padding: 14px; gap: 10px; }
+.card-b.has-epg { height: 140px; min-height: 140px; }
+.card-top { display: flex; align-items: flex-start; gap: 11px; min-width: 0; }
+.card-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding-top: 1px; }
+/* Reserved two-line name area: long names wrap instead of cutting
+   mid-word, short names keep the sub-line at the same height. */
+.card-name-row { display: flex; align-items: flex-start; gap: 6px; min-width: 0; min-height: 38px; }
+.card-b .name {
+  font-size: 15px; line-height: 1.25;
+  overflow: hidden; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow-wrap: break-word;
+}
+.card-sub {
+  color: var(--muted); font-size: 12.5px; line-height: 1.35;
+  display: flex; align-items: baseline; gap: 6px; min-width: 0;
+}
+.card-sub-main { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-sub-side { flex: none; }
+.fav-mark { flex: none; display: inline-flex; color: var(--amber); line-height: 0; margin-top: 4px; }
+.fav-mark[hidden] { display: none; }
+.card-kebab-slot { flex: none; margin: -4px -6px 0 0; }
+.card-kebab {
+  width: 30px; height: 30px; border-radius: 50%; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); cursor: pointer; line-height: 0;
+}
+.card-kebab:hover, .card-kebab[aria-expanded="true"] { background: var(--accent-dim); color: var(--text); }
+.card-foot {
+  margin-top: auto; display: flex; align-items: center;
+  justify-content: space-between; gap: 10px;
+}
+.play-pill {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  background: var(--pill); color: var(--pill-text);
+  font-size: 13px; font-weight: 700; line-height: 1;
+  padding: 8px 14px; border-radius: 999px;
+}
+.play-pill svg { width: 10px; height: 10px; }
+/* Fixed badge slot: latency text changes (dash -> 38ms -> Offline)
+   never move anything; the badge is centred in the same box on
+   every card. */
+.badge-slot {
+  flex: none; width: 84px; display: flex; justify-content: flex-end;
+}
+.badge-slot .lat-badge {
+  position: static; min-width: 64px; text-align: center;
+  padding: 4px 10px; font-size: 11.5px;
+}
+/* Kebab popover: AniStation floating card on the theme tokens. */
+.card-menu {
+  position: fixed; z-index: 160; width: 232px; padding: 6px;
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: 0 16px 44px var(--shadow);
+}
+.card-menu-item {
+  display: flex; align-items: center; gap: 11px; width: 100%;
+  padding: 10px 11px; background: none; border: none; border-radius: 9px;
+  color: var(--text); text-align: left; font-size: 14px; font-weight: 600;
+}
+.card-menu-item:hover, .card-menu-item:focus-visible { background: var(--accent-dim); outline: none; }
+.card-menu-item.danger { color: var(--danger); }
+.card-menu-ico { flex: none; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
+.card-menu-item.danger .card-menu-ico { color: var(--danger); }
+.card-menu-ico svg { width: 17px; height: 17px; }
+.card-menu-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* highlights: 3 per row wide, 2 below 1160px (explicit counts) */
 .hl-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -533,7 +612,13 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .iptv-cat-count { color: var(--muted); font-variant-numeric: tabular-nums; }
 .iptv-cat-chev { color: var(--muted); font-size: 18px; }
 .iptv-cat.open .iptv-cat-chev { transform: rotate(90deg); }
-.iptv-epg { color: var(--green); font-size: 12.5px; display: block; margin-top: 2px; line-height: 1.45; }
+/* Reserved line: now/next text fills in without moving the card
+   foot (empty and filled cards are the same height). */
+.iptv-epg {
+  color: var(--green); font-size: 12.5px; display: block; margin-top: 1px;
+  line-height: 1.35; min-height: 17px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .iptv-ep-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px; }
 .iptv-ep-row {
   display: flex; align-items: center; gap: 12px; width: 100%;
@@ -564,13 +649,9 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 }
 .custom-row-ico svg { width: 19px; height: 19px; }
 .badge.custom-badge { background: var(--pill); color: var(--pill-text); border-color: transparent; }
-/* Card foot / meta action cluster (add-to-playlist next to the
-   multi-view queue icon). */
-.card-actions { display: inline-flex; align-items: center; gap: 2px; }
-.pl-add svg { width: 17px; height: 17px; }
-/* Search rows: the same add button, quiet until hover. */
-.gs-row .pl-add { flex: none; opacity: .75; }
-.gs-row:hover .pl-add, .gs-row.active .pl-add { opacity: 1; }
+/* Search + custom rows carry the Design B kebab at row scale. */
+.gs-row .card-kebab { width: 28px; height: 28px; }
+.custom-ch-controls .card-kebab { width: 30px; height: 30px; }
 /* Custom playlist channel rows: position, logo, name + source,
    latency badge, reorder / add / remove controls. */
 .custom-ch-list { display: flex; flex-direction: column; gap: 9px; }
@@ -584,7 +665,7 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 }
 .custom-ch-row:hover { background: var(--card2); }
 .custom-ch-row.is-offline { background: var(--card2); }
-.custom-ch-row.is-offline .custom-ch-logo { filter: grayscale(1); opacity: .55; }
+.custom-ch-row.is-offline .custom-ch-logo { opacity: .45; }
 .custom-ch-row.is-offline .custom-ch-name { color: var(--muted); }
 .custom-ch-pos {
   flex: none; width: 26px; text-align: center; color: var(--muted);
@@ -1237,7 +1318,16 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .lat-badge.unknown { color: #A8A8B0; }
 .lat-badge.inline.offline {
   background: var(--card2); color: var(--muted); border-color: var(--line);
+  text-transform: uppercase; letter-spacing: .4px; font-size: 10.5px;
 }
+/* In the Design B slot the badge sits on the card surface (and on
+   the muted card2 surface when offline): a translucent fill reads
+   on both, in both themes. Fast stays green, the rest monochrome. */
+.badge-slot .lat-badge {
+  background: var(--accent-dim); color: var(--muted); border-color: var(--line);
+}
+.badge-slot .lat-badge.fast { color: var(--green); }
+.badge-slot .lat-badge.offline { color: var(--text); }
 .lat-badge.inline.mixed, .lat-badge.inline.online,
 .lat-badge.inline.unknown { color: var(--muted); }
 /* Offline cards/rows: muted grey treatment — logo desaturated,
@@ -1245,12 +1335,14 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
    stay fully readable and clickable (offline is a verdict, not
    a lock: the card still opens and tries). */
 .card.is-offline, .event-row.is-offline { background: var(--card2); }
-.card.is-offline .logo, .event-row.is-offline .mc-crest {
-  filter: grayscale(1); opacity: .55;
-}
+/* Opacity only, no grayscale filter: a filter forces an offscreen
+   render of the logo on every repaint while scrolling past. */
+.card.is-offline .logo, .event-row.is-offline .mc-crest { opacity: .45; }
 .card.is-offline .name, .event-row.is-offline .team-name,
 .event-row.is-offline .mc-score { color: var(--muted); }
-.card.is-offline .meta, .card.is-offline .play-hint { opacity: .75; }
+.card.is-offline .meta, .card.is-offline .play-hint,
+.card.is-offline .card-sub { opacity: .75; }
+.card.is-offline .play-pill { background: var(--card); color: var(--muted); }
 .gs-row.is-offline .gs-row-name { color: var(--muted); }
 .gs-row .lat-badge { flex: none; }
 /* Player server picker: offline rows muted, Offline badge grey
@@ -1377,15 +1469,23 @@ body.player-mode #multiview { top: 40px; }
 }
 
 /* --- optimization: skip rendering off-screen cards/rows.
-   contain-intrinsic-size keeps scroll height stable (estimates
-   from the fixed paddings/min-heights above); `auto` remembers the
-   real size after first render. --- */
+   contain-intrinsic-size keeps scroll height stable; Design B
+   cards are fixed-height so their estimate is exact. `auto`
+   remembers the real size after first render for the rest. --- */
 .card { content-visibility: auto; contain-intrinsic-size: auto 150px; }
+.card-b { contain-intrinsic-size: auto 128px; }
+.card-b.has-epg { contain-intrinsic-size: auto 140px; }
 .event-row { content-visibility: auto; contain-intrinsic-size: auto 82px; }
 .score-row { content-visibility: auto; contain-intrinsic-size: auto 54px; }
 .iptv-row { content-visibility: auto; contain-intrinsic-size: auto 76px; }
 .iptv-cat { content-visibility: auto; contain-intrinsic-size: auto 54px; }
 .iptv-ep-row { content-visibility: auto; contain-intrinsic-size: auto 48px; }
+.custom-ch-row { content-visibility: auto; contain-intrinsic-size: auto 68px; }
+/* Long scrolling lists carry no blurred shadow (see .card): the
+   border + surface step is the edge. Sidebar/settings keep theirs
+   — a handful of static boxes, never a scroll repaint cost. */
+.event-row, .score-row, .iptv-row, .iptv-restore, .iptv-cat,
+.custom-ch-row { box-shadow: none; }
 
 /* --- in-app update dialog (src/updater.js) ---
    AniStation monochrome tokens only: no red/orange, no emoji.
